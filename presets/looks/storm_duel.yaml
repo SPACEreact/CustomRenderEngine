@@ -1,0 +1,55 @@
+name: storm_duel
+version: 1
+inherits: default
+description: >-
+  Ghost of Tsushima 2-color biome look (Storm Duel): cold desaturated steel-blue
+  rainstorm and deep indigo-charcoal distant silhouettes contrasted against stark
+  silver-white pampas plumes and crisp rim light, ACES Filmic, and 35mm grain.
+lighting:
+  exposure_ev: -0.40
+  sun_intensity_mul: 0.95
+  rim_intensity_mul: 1.25
+  ibl_intensity_mul: 0.88
+  shadow_softness: 1.20
+  contact_shadow_strength: 0.95
+  gtao_strength: 1.18
+  ssgi_strength: 0.95
+atmosphere:
+  fog_density_mul: 1.45
+  mie_g: 0.76
+  mie_intensity: 0.55
+  god_rays_strength: 0.95
+  god_rays_density: 1.20
+materials:
+  micro_detail_strength: 0.18
+  waterline_wetness: 1.10
+  wet_clearcoat_strength: 1.10
+  specular_aa_strength: 1.15
+  subsurface_strength: 1.10
+color:
+  tonemap: aces
+  temperature: -0.22
+  tint: 0.01
+  contrast: 1.24
+  saturation: 0.82
+  vibrance: 0.20
+  lift: [-0.024, -0.016, -0.006]
+  gamma: [0.97, 0.99, 1.03]
+  gain: [0.98, 1.00, 1.04]
+  shadow_tint: [0.72, 0.86, 1.14]
+  highlight_tint: [0.96, 1.00, 1.08]
+post:
+  bloom_strength_mul: 0.72
+  halation_strength: 0.36
+  halation_threshold: 2.8
+  anamorphic_bloom: 0.45
+  chromatic_aberration: 0.0014
+  vignette: 0.28
+  grain: 0.028
+  sharpen: 0.16
+tsushima:
+  painterly_strength: 0.45
+  godray_steps: 48
+  fog_mid_dist: 55.0
+  distant_silhouette_color: [0.09, 0.13, 0.21]
+  distant_silhouette_strength: 0.88

@@ -49,13 +49,14 @@ vec3 sampleGlobalWind(vec3 worldPos, float time) {
 }
 
 // Shared canopy/bough wind displacement for gbuffer.vert & shadow.vert (exact no-op when windSway <= 0.001).
+// Uses coherent branch-scale spatial frequency so leaf cards sway intact without shearing individual triangles.
 vec3 evalFoliageWindOffset(vec3 worldPos, float localY, float time, float windSway) {
     if (windSway <= 0.001) return vec3(0.0);
-    float hWeight = smoothstep(1.5, 4.5, localY);
+    float hWeight = smoothstep(1.5, 5.0, localY);
     if (hWeight <= 1e-4) return vec3(0.0);
-    vec3 w = sampleGlobalWind(worldPos, time);
-    float scale = windSway * F.windParamsB.w * hWeight * 0.045;
-    float flutter = sin(time * 7.5 + dot(worldPos, vec3(2.3, 1.7, 2.9))) * 0.16;
+    vec3 w = sampleGlobalWind(worldPos * 0.45, time);
+    float scale = windSway * F.windParamsB.w * hWeight * 0.026;
+    float flutter = sin(time * 4.2 + dot(worldPos, vec3(0.45, 0.35, 0.55))) * 0.14;
     return w * scale * (1.0 + flutter);
 }
 

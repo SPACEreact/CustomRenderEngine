@@ -1,0 +1,52 @@
+name: golden_temple
+version: 1
+inherits: default
+description: >-
+  Ghost of Tsushima 2-color biome look (Golden Temple): deep emerald-teal shadows
+  and misty distant ridges paired with luminous golden ginkgo canopies, warm hazy
+  sunset god rays, subtle edge-preserving painterly finish, ACES Filmic, and Vision3 halation.
+lighting:
+  exposure_ev: -0.30
+  sun_intensity_mul: 1.20
+  ibl_intensity_mul: 0.95
+  shadow_softness: 1.15
+  contact_shadow_strength: 0.90
+  gtao_strength: 1.08
+  ssgi_strength: 1.10
+atmosphere:
+  fog_density_mul: 1.25
+  mie_g: 0.80
+  mie_intensity: 0.85
+  god_rays_strength: 1.65
+  god_rays_density: 1.30
+materials:
+  micro_detail_strength: 0.15
+  specular_aa_strength: 1.15
+  subsurface_strength: 1.30
+color:
+  tonemap: aces
+  temperature: 0.14
+  tint: -0.03
+  contrast: 1.15
+  saturation: 1.05
+  vibrance: 0.16
+  lift: [-0.018, -0.012, -0.008]
+  gamma: [0.99, 1.00, 1.01]
+  gain: [1.04, 1.01, 0.94]
+  shadow_tint: [0.76, 0.98, 1.02]
+  highlight_tint: [1.18, 1.02, 0.76]
+post:
+  bloom_strength_mul: 0.82
+  halation_strength: 0.52
+  halation_threshold: 2.4
+  anamorphic_bloom: 0.40
+  chromatic_aberration: 0.0012
+  vignette: 0.22
+  grain: 0.020
+  sharpen: 0.12
+tsushima:
+  painterly_strength: 0.40
+  godray_steps: 48
+  fog_mid_dist: 62.0
+  distant_silhouette_color: [0.14, 0.24, 0.28]
+  distant_silhouette_strength: 0.80

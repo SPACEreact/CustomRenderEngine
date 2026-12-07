@@ -91,9 +91,16 @@ DEFAULT_LOOK: dict[str, Any] = {
         "grain": None,
         "sharpen": 0.15,
     },
+    "tsushima": {
+        "painterly_strength": 0.0,
+        "godray_steps": 48,
+        "fog_mid_dist": 68.0,
+        "distant_silhouette_color": [0.13, 0.20, 0.34],
+        "distant_silhouette_strength": 0.0,
+    },
 }
 
-SECTIONS = ("lighting", "atmosphere", "materials", "ocean", "color", "post")
+SECTIONS = ("lighting", "atmosphere", "materials", "ocean", "color", "post", "tsushima")
 
 # Optional numeric clamps: (section, key) -> (min, max)
 _CLAMPS: dict[tuple[str, str], tuple[float, float]] = {
@@ -141,6 +148,10 @@ _CLAMPS: dict[tuple[str, str], tuple[float, float]] = {
     ("post", "vignette"): (0.0, 1.0),
     ("post", "grain"): (0.0, 0.3),
     ("post", "sharpen"): (0.0, 1.0),
+    ("tsushima", "painterly_strength"): (0.0, 1.0),
+    ("tsushima", "godray_steps"): (32.0, 64.0),
+    ("tsushima", "fog_mid_dist"): (20.0, 200.0),
+    ("tsushima", "distant_silhouette_strength"): (0.0, 1.0),
 }
 
 _NULLABLE_FLOATS = {
@@ -156,6 +167,7 @@ _VEC3_KEYS = {
     ("color", "gain"),
     ("color", "shadow_tint"),
     ("color", "highlight_tint"),
+    ("tsushima", "distant_silhouette_color"),
 }
 
 
@@ -236,6 +248,11 @@ def _auto_select_look(root: Path, scene: dict | None) -> str:
     explicit = str(post.get("look") or "").strip()
     if explicit:
         return explicit
+    biome = str(scene.get("biome") or "").strip().lower()
+    if biome and _locate_preset(root, biome) is not None:
+        return biome
+    if str(scene.get("render_style") or "").strip().lower() == "tsushima":
+        return "crimson_autumn" if _locate_preset(root, "crimson_autumn") is not None else "default"
     grade = str(post.get("grade") or "").strip().lower()
     shots = scene.get("shots") or []
     mood = str(shots[0].get("lighting", {}).get("mood", "")).lower() if shots else ""
@@ -274,7 +291,7 @@ def _parse_override_value(sec: str, key: str, raw_val: str) -> Any:
         if len(parts) != 3:
             raise ValueError(f"Expected 3 comma-separated floats for {sec}.{key}, got '{raw_val}'")
         return [float(x) for x in parts]
-    if (sec, key) == ("lighting", "shadow_map_size"):
+    if (sec, key) in (("lighting", "shadow_map_size"), ("tsushima", "godray_steps")):
         return int(float(s))
     if (sec, key) in (("color", "tonemap"), ("color", "lut_path")):
         return s
@@ -337,6 +354,9 @@ def _validate_look(look: dict[str, Any]) -> dict[str, Any]:
                     if iv not in VALID_SHADOW_SIZES:
                         raise ValueError(f"lighting.shadow_map_size must be one of {VALID_SHADOW_SIZES}, got {iv}")
                     out[sec][k] = iv
+            elif (sec, k) == ("tsushima", "godray_steps"):
+                iv = int(round(float(default_v if val is None else val)))
+                out[sec][k] = max(32, min(64, iv))
             elif (sec, k) in _VEC3_KEYS:
                 if not isinstance(val, (list, tuple)) or len(val) != 3:
                     val = list(default_v)

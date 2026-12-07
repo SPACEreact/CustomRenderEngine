@@ -37,13 +37,19 @@ vec3 blendRNM(vec3 n1, vec3 n2) {
 }
 
 void main() {
-    vec4 albedoTex = texture(texAlbedo, vUV);
+    // Tsushima Module 5: Always test alpha at LOD 0 so foliage/maple silhouettes stay razor-sharp,
+    // while optionally simplifying interior texture frequency via subtle mip bias in Tsushima style.
+    bool isTsushima = F.tsushimaStyle.x > 0.5;
+    float alpha0 = textureLod(texAlbedo, vUV, 0.0).a;
+    vec4 albedoTex = isTsushima ? vec4(texture(texAlbedo, vUV, clamp(F.tsushimaStyle.y, 0.0, 1.0) * 0.65).rgb, alpha0)
+                                : texture(texAlbedo, vUV);
     if (albedoTex.a < 0.5) discard;   // supports glTF alphaMode: MASK (torn sails, foliage, rigging)
 
     vec3 albedo = albedoTex.rgb * pc.tint.rgb;
     vec3 orm = texture(texORM, vUV).rgb;
     vec3 nt = texture(texNormal, vUV).xyz * 2.0 - 1.0;
-    nt.xy *= pc.pbrParams.z;
+    float painterly = isTsushima ? clamp(F.tsushimaStyle.y, 0.0, 1.0) : 0.0;
+    nt.xy *= pc.pbrParams.z * mix(1.0, 0.72, painterly);
     nt = normalize(vec3(nt.xy, max(nt.z, 0.05)));
 
     // Distance-faded micro-detail normal & roughness breakup (crisp close-up tactile grain)
@@ -94,6 +100,10 @@ void main() {
     float porous = 1.0 - metal * 0.85;
     albedo *= mix(1.0, 0.48, wet * porous);
     rough = mix(rough, min(rough, 0.14), wet * 0.85);
+    // Tsushima Module 5: Damp noisy micro-specular grit on dry bark/stone for broad painterly planes
+    if (painterly > 0.01) {
+        rough = max(rough, mix(0.045, 0.16, painterly * (1.0 - wet)));
+    }
 
     // Plastic impact char & hot ember damage hook (#15 deform.glsl; exact no-op when vDamage == 0)
     if (vDamage.x > 0.001 || vDamage.y > 0.001) {

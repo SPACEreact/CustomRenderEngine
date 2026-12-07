@@ -235,5 +235,30 @@ vec3 applyFog(vec3 col, vec3 ro, vec3 rd, float dist) {
     // Subtle altitude gradient in fog color so upper masts/rigging keep aerial contrast
     vec3 baseFog = mix(F.fogColor.rgb, mix(F.fogColor.rgb, F.skyZenith.rgb, 0.35), clamp(rd.y * 2.0, 0.0, 1.0));
     vec3 fc = baseFog + (sunIn + rimIn) * mieScale + vec3(0.4, 0.45, 0.6) * F.sunColor.w * 0.28;
+
+    // Tsushima Module 4: Strict 3-plane atmospheric separation (crisp foreground -> sunlit midground valley mist
+    // -> cool slate-indigo distant ridge silhouette wash; preserves luminous sky/clouds above horizon)
+    if (F.tsushimaStyle.x > 0.5) {
+        float fgFactor = mix(0.15, 1.0, smoothstep(4.0, 24.0, dist));
+        float midFogAmt = 1.0 - exp(-max(dens * exp(-k * max(ro.y, 0.0)) * dist * fogIntegralG(k * rd.y * dist) * fgFactor, 0.0));
+        vec3 warmMistCol = fc + (sunIn + rimIn) * (mieScale * 0.35);
+        vec3 midCol = mix(col, warmMistCol, midFogAmt * 0.82);
+
+        float silStr = clamp(F.tsushimaFog.w, 0.0, 1.0);
+        if (silStr > 0.001) {
+            float midDist = max(F.tsushimaStyle.w, 25.0);
+            float farW = smoothstep(midDist * 0.72, midDist * 2.65, dist) * silStr;
+            float isGeom = 1.0 - smoothstep(1000.0, 1800.0, dist);
+            float elevFade = 1.0 - smoothstep(0.04, 0.36, rd.y);
+            // Distant geometry pulls strongly into cool slate-indigo silhouette wash; sky gets only soft horizon band
+            float geomSil = clamp(farW * (0.68 + 0.32 * elevFade), 0.0, 0.92);
+            float skyHorizonSil = exp(-max(rd.y, 0.0) * 14.0) * silStr * 0.42;
+            float silAmt = mix(skyHorizonSil, geomSil, isGeom);
+            vec3 silCol = F.tsushimaFog.rgb + (sunIn + rimIn) * (mieScale * 0.20);
+            return mix(midCol, silCol, silAmt);
+        }
+        return midCol;
+    }
+
     return mix(col, fc, fogAmt);
 }

@@ -113,10 +113,11 @@ private:
                           sparkSetLayout = VK_NULL_HANDLE;
     VkPipelineLayout gfxLayout = VK_NULL_HANDLE, oceanPipeLayout = VK_NULL_HANDLE, sparkPipeLayout = VK_NULL_HANDLE;
     VkPipeline gbufferPipe = VK_NULL_HANDLE, oceanPipe = VK_NULL_HANDLE, shadowPipe = VK_NULL_HANDLE,
-               sparkPipe = VK_NULL_HANDLE;
+               shadowAlphaPipe = VK_NULL_HANDLE, sparkPipe = VK_NULL_HANDLE;
     VkDescriptorSet sparkSet = VK_NULL_HANDLE;
-    ComputePass gtao, gtaoBlur, volFog, volFogBlur, lighting, volume, ssgiPass, ssgiBlendPass, ssrWater, ssrBlend,
-                shockwavePass, mbTile, mbGather, accumPass, bloomDown, bloomBlur, halationPass, autoExposure, composite;
+    ComputePass gtao, gtaoBlur, volFog, volumetricGodrays, volFogBlur, lighting, volume, ssgiPass, ssgiBlendPass,
+                ssrWater, ssrBlend, shockwavePass, mbTile, mbGather, accumPass, postTsushima, bloomDown, bloomBlur,
+                halationPass, autoExposure, composite;
     ComputePass oceanSpectrum, oceanFFT, oceanFinalize, debris, sparkSim;
 
     // Module 4: Tier-2 GPU micro-debris, Tier-3 HDR sparks, water-crossing splashes, and 6-frame shockwaves

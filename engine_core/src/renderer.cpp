@@ -187,13 +187,14 @@ Renderer::~Renderer() {
     vk.destroyFence(simFence);
     vk.freeCommandBuffer(oceanCb);
     vk.freeCommandBuffer(simCb);
-    for (ComputePass* p : {&gtao, &gtaoBlur, &volFog, &volFogBlur, &lighting, &volume, &ssgiPass, &ssgiBlendPass,
-                           &ssrWater, &ssrBlend, &shockwavePass, &mbTile, &mbGather, &accumPass, &bloomDown, &bloomBlur,
-                           &halationPass, &autoExposure, &composite, &oceanSpectrum, &oceanFFT, &oceanFinalize, &debris,
-                           &sparkSim})
+    for (ComputePass* p : {&gtao, &gtaoBlur, &volFog, &volumetricGodrays, &volFogBlur, &lighting, &volume, &ssgiPass,
+                           &ssgiBlendPass, &ssrWater, &ssrBlend, &shockwavePass, &mbTile, &mbGather, &accumPass,
+                           &postTsushima, &bloomDown, &bloomBlur, &halationPass, &autoExposure, &composite,
+                           &oceanSpectrum, &oceanFFT, &oceanFinalize, &debris, &sparkSim})
         p->destroy(vk);
     clusterCull.destroy(vk);
-    for (VkPipeline p : {gbufferPipe, oceanPipe, shadowPipe, sparkPipe, impostorPipe, impostorShadowPipe, meshletPipe})
+    for (VkPipeline p : {gbufferPipe, oceanPipe, shadowPipe, shadowAlphaPipe, sparkPipe, impostorPipe,
+                         impostorShadowPipe, meshletPipe})
         if (p) vkDestroyPipeline(vk.device, p, nullptr);
     vkDestroyPipelineLayout(vk.device, gfxLayout, nullptr);
     if (oceanPipeLayout) vkDestroyPipelineLayout(vk.device, oceanPipeLayout, nullptr);
@@ -656,11 +657,14 @@ VkPipeline Renderer::createGraphicsPipeline(const std::string& vsName, const std
         {1, 0, VK_FORMAT_R32G32B32_SFLOAT, offsetof(Vertex, normal)},
         {2, 0, VK_FORMAT_R32G32_SFLOAT, offsetof(Vertex, uv)},
         {3, 0, VK_FORMAT_R32G32B32A32_SFLOAT, offsetof(Vertex, tangent)}};
+    VkVertexInputAttributeDescription posUvAttrs[2] = {
+        {0, 0, VK_FORMAT_R32G32B32_SFLOAT, offsetof(Vertex, pos)},
+        {2, 0, VK_FORMAT_R32G32_SFLOAT, offsetof(Vertex, uv)}};
     VkPipelineVertexInputStateCreateInfo vi{VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
     vi.vertexBindingDescriptionCount = vertexMode ? 1 : 0;
     vi.pVertexBindingDescriptions = &bind;
-    vi.vertexAttributeDescriptionCount = vertexMode == 2 ? 4 : vertexMode == 1 ? 1 : 0;
-    vi.pVertexAttributeDescriptions = attrs;
+    vi.vertexAttributeDescriptionCount = vertexMode == 3 ? 2 : (vertexMode == 2 ? 4 : (vertexMode == 1 ? 1 : 0));
+    vi.pVertexAttributeDescriptions = vertexMode == 3 ? posUvAttrs : attrs;
     VkPipelineInputAssemblyStateCreateInfo ia{VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO};
     ia.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
     VkPipelineViewportStateCreateInfo vp{VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO};
@@ -763,6 +767,7 @@ void Renderer::createPipelines() {
     gbufferPipe = createGraphicsPipeline("gbuffer.vert.spv", "gbuffer.frag.spv", false, 2);
     oceanPipe = createGraphicsPipeline("ocean.vert.spv", "ocean.frag.spv", false, 1, oceanPipeLayout);
     shadowPipe = createGraphicsPipeline("shadow.vert.spv", "", true, 1);
+    shadowAlphaPipe = createGraphicsPipeline("shadow_alpha.vert.spv", "shadow_alpha.frag.spv", true, 3);
 
     auto alloc = [&](VkDescriptorSetLayout l) {
         VkDescriptorSetAllocateInfo ai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
@@ -803,10 +808,13 @@ void Renderer::createPipelines() {
                          {CIS, gNormal.view, nearestClamp}, {SI, aoTemp.view}});
     gtaoBlur.addSet(vk, {{UB, 0, 0, {}, ubo.buffer}, {CIS, aoTemp.view, linearClamp}, {CIS, gDepth.view, nearestClamp},
                          {CIS, gNormal.view, nearestClamp}, {SI, aoRaw.view}});
-    // Half-res volumetric CSM god rays + 2-pass bilateral blur
+    // Half-res volumetric CSM god rays (legacy 24-step & Tsushima 32..64-step wind-advected shafts) + bilateral blur
     volFog.create(vk, d + "vol_fog.comp.spv", {UB, CIS, CIS, SI});
     volFog.addSet(vk, {{UB, 0, 0, {}, ubo.buffer}, {CIS, gDepth.view, nearestClamp}, {CIS, shadowMap.view, shadowSampler},
                        {SI, volFogA.view}});
+    volumetricGodrays.create(vk, d + "volumetric_godrays.comp.spv", {UB, CIS, CIS, SI});
+    volumetricGodrays.addSet(vk, {{UB, 0, 0, {}, ubo.buffer}, {CIS, gDepth.view, nearestClamp},
+                                  {CIS, shadowMap.view, shadowSampler}, {SI, volFogA.view}});
     volFogBlur.create(vk, d + "vol_fog_blur.comp.spv", {UB, CIS, SI}, 16);
     volFogBlur.addSet(vk, {{UB, 0, 0, {}, ubo.buffer}, {CIS, volFogA.view, linearClamp}, {SI, volFogB.view}});
     volFogBlur.addSet(vk, {{UB, 0, 0, {}, ubo.buffer}, {CIS, volFogB.view, linearClamp}, {SI, volFogA.view}});
@@ -854,6 +862,10 @@ void Renderer::createPipelines() {
                           {SI, hdrB.view}});
     accumPass.addSet(vk, {{UB, 0, 0, {}, ubo.buffer}, {CIS, hdrB.view, nearestClamp}, {SI, accumHdr.view},
                           {SI, hdrA.view}});
+    // Tsushima Module 5: Subtle silhouette-protected painterly Kuwahara pass (hdrB -> hdrA -> hdrB on isFinal)
+    postTsushima.create(vk, d + "post_tsushima.comp.spv", {UB, CIS, CIS, CIS, SI});
+    postTsushima.addSet(vk, {{UB, 0, 0, {}, ubo.buffer}, {CIS, hdrB.view, nearestClamp}, {CIS, gDepth.view, nearestClamp},
+                             {CIS, gNormal.view, nearestClamp}, {SI, hdrA.view}});
     // 13-tap Karis anti-firefly bloom down chain + 9-tap tent up chain (with anamorphic horizontal stretch)
     bloomDown.create(vk, d + "kawase_down.comp.spv", {UB, CIS, SI}, 16);
     for (int i = 0; i < BLOOM_LEVELS; ++i)
@@ -2179,6 +2191,16 @@ void Renderer::renderFrame(const ShotDesc& shot, int frame, std::vector<DrawRunt
                 GfxMaterialPC pc = makeMaterialPC(material, glm::vec3(1.f));
                 vkCmdPushConstants(cb, gfxLayout, gfxPcStages, 0, sizeof(GfxMaterialPC), &pc);
             };
+            auto isAlphaShadowMat = [&](const std::string& material) -> bool {
+                auto mi = scene.materials.find(material);
+                return mi != scene.materials.end() && (mi->second.windSway > 0.001f || mi->second.subsurface > 0.4f);
+            };
+            bool curShadowAlpha = false;
+            auto setShadowPipe = [&](bool alpha) {
+                if (!shadowPass || alpha == curShadowAlpha) return;
+                curShadowAlpha = alpha;
+                vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, alpha ? shadowAlphaPipe : shadowPipe);
+            };
             auto drawMesh = [&](const GpuMesh& m, const std::string& material, uint32_t firstInst, uint32_t count) {
                 if (!count) return;
                 vkCmdBindVertexBuffers(cb, 0, 1, &m.vbo.buffer, &zero);
@@ -2186,7 +2208,11 @@ void Renderer::renderFrame(const ShotDesc& shot, int frame, std::vector<DrawRunt
                 if (m.parts.empty()) {
                     if (!shadowPass) {
                         bindMaterial(material);
+                    } else if (isAlphaShadowMat(material)) {
+                        setShadowPipe(true);
+                        bindMaterial(material);
                     } else {
+                        setShadowPipe(false);
                         GfxMaterialPC pc = makeMaterialPC(material, glm::vec3(1.f));
                         vkCmdPushConstants(cb, gfxLayout, gfxPcStages, 0, sizeof(GfxMaterialPC), &pc);
                     }
@@ -2194,21 +2220,29 @@ void Renderer::renderFrame(const ShotDesc& shot, int frame, std::vector<DrawRunt
                     return;
                 }
                 if (shadowPass) {
-                    bool anySway = false;
+                    bool anySpecial = false;
                     for (size_t p = 0; p < m.parts.size(); ++p) {
                         std::string key = material + "#" + std::to_string(p);
-                        auto mi = scene.materials.find(scene.materials.count(key) ? key : material);
-                        if (mi != scene.materials.end() && mi->second.windSway > 0.001f) { anySway = true; break; }
+                        const std::string& matKey = scene.materials.count(key) ? key : material;
+                        if (isAlphaShadowMat(matKey)) { anySpecial = true; break; }
                     }
-                    if (!anySway) {
+                    if (!anySpecial) {
+                        setShadowPipe(false);
                         pushDefaultPC();
                         vkCmdDrawIndexed(cb, m.indexCount, count, 0, 0, firstInst);
                         return;
                     }
                     for (size_t p = 0; p < m.parts.size(); ++p) {
                         std::string key = material + "#" + std::to_string(p);
-                        GfxMaterialPC pc = makeMaterialPC(scene.materials.count(key) ? key : material, glm::vec3(1.f));
-                        vkCmdPushConstants(cb, gfxLayout, gfxPcStages, 0, sizeof(GfxMaterialPC), &pc);
+                        const std::string& matKey = scene.materials.count(key) ? key : material;
+                        if (isAlphaShadowMat(matKey)) {
+                            setShadowPipe(true);
+                            bindMaterial(matKey);
+                        } else {
+                            setShadowPipe(false);
+                            GfxMaterialPC pc = makeMaterialPC(matKey, glm::vec3(1.f));
+                            vkCmdPushConstants(cb, gfxLayout, gfxPcStages, 0, sizeof(GfxMaterialPC), &pc);
+                        }
                         vkCmdDrawIndexed(cb, m.parts[p].indexCount, count, m.parts[p].firstIndex, 0, firstInst);
                     }
                     return;
@@ -2233,21 +2267,27 @@ void Renderer::renderFrame(const ShotDesc& shot, int frame, std::vector<DrawRunt
                 if (tSim < r.desc->visibleFrom || tSim >= r.desc->visibleUntil) continue;
                 drawMesh(meshes.at(r.desc->mesh), r.desc->material, r.firstInstance, (uint32_t)r.base.size());
             }
-            if (shadowPass) pushDefaultPC();
+            if (shadowPass) { setShadowPipe(false); pushDefaultPC(); }
             destruction.drawDestructibles(cb, shadowPass, bindMaterial);
             if (shot.debris.enabled && meshes.count(shot.debris.mesh))
                 drawMesh(meshes.at(shot.debris.mesh), shot.debris.material, debrisOffset, (uint32_t)shot.debris.count);
             if (microDebrisCount > 0 && meshes.count(microMesh))
                 drawMesh(meshes.at(microMesh), microMat, microOffset, microDebrisCount);
+            if (shadowPass) setShadowPipe(false);
             // hero meshes: GPU-culled meshlet LOD through vkCmdDrawIndexedIndirect (plain mesh when small)
             for (auto& h : heroes) {
                 if (!h.meshlet) {
                     drawMesh(h.plain, h.desc->material, h.instanceBase, h.instanceCount);
                     continue;
                 }
-                vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, shadowPass ? shadowPipe : meshletPipe);
+                bool heroAlphaSh = shadowPass && isAlphaShadowMat(h.desc->material);
+                if (shadowPass) {
+                    setShadowPipe(heroAlphaSh);
+                } else {
+                    vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, meshletPipe);
+                }
                 GfxMaterialPC pc = makeMaterialPC(h.desc->material, h.desc->tint);
-                if (!shadowPass) {
+                if (!shadowPass || heroAlphaSh) {
                     auto it = materialSets.find(h.desc->material);
                     VkDescriptorSet ms = it != materialSets.end() ? it->second : materialSets.begin()->second;
                     vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, gfxLayout, 1, 1, &ms, 0, nullptr);
@@ -2359,7 +2399,8 @@ void Renderer::renderFrame(const ShotDesc& shot, int frame, std::vector<DrawRunt
         // Half-res CSM volumetric sun shafts + 2-pass separable bilateral blur
         {
             uint32_t vw = volFogA.extent.width, vh = volFogA.extent.height;
-            volFog.bind(cb);
+            if (scene.renderStyle == 1) volumetricGodrays.bind(cb);
+            else volFog.bind(cb);
             vkCmdDispatch(cb, groups(vw, 8), groups(vh, 8), 1);
             fullBarrier(cb);
             if (K.godRaysStrength > 0.001f) {
@@ -2490,6 +2531,18 @@ void Renderer::renderFrame(const ShotDesc& shot, int frame, std::vector<DrawRunt
                 accumPass.bind(cb, 0);
                 vkCmdPushConstants(cb, accumPass.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, 16, &rpc);
                 vkCmdDispatch(cb, groups(W, 8), groups(H, 8), 1);
+                fullBarrier(cb);
+            }
+            // Tsushima Module 5: Subtle silhouette-protected painterly finish (runs ONCE on isFinal, +0 MB VRAM)
+            if (scene.renderStyle == 1 && K.painterlyStrength > 0.01f) {
+                postTsushima.bind(cb);
+                vkCmdDispatch(cb, groups(W, 8), groups(H, 8), 1);
+                fullBarrier(cb);
+                VkImageCopy ic{};
+                ic.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+                ic.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+                ic.extent = {W, H, 1};
+                vkCmdCopyImage(cb, hdrA.image, VK_IMAGE_LAYOUT_GENERAL, hdrB.image, VK_IMAGE_LAYOUT_GENERAL, 1, &ic);
                 fullBarrier(cb);
             }
             for (int i = 0; i < BLOOM_LEVELS; ++i) {

@@ -1,0 +1,53 @@
+name: crimson_autumn
+version: 1
+inherits: default
+description: >-
+  Ghost of Tsushima 2-color biome look (Crimson Autumn): deep cool slate-indigo
+  shadow floor and distant impostor ridge silhouettes contrasted against blazing
+  crimson Japanese maple foliage, warm low-sun golden-amber crepuscular rays,
+  subtle edge-preserving painterly finish, ACES Filmic, Vision3 halation, and 35mm grain.
+lighting:
+  exposure_ev: -0.35
+  sun_intensity_mul: 1.15
+  ibl_intensity_mul: 0.90
+  shadow_softness: 1.10
+  contact_shadow_strength: 0.92
+  gtao_strength: 1.12
+  ssgi_strength: 1.05
+atmosphere:
+  fog_density_mul: 1.15
+  mie_g: 0.78
+  mie_intensity: 0.75
+  god_rays_strength: 1.45
+  god_rays_density: 1.25
+materials:
+  micro_detail_strength: 0.15
+  specular_aa_strength: 1.15
+  subsurface_strength: 1.25
+color:
+  tonemap: aces
+  temperature: 0.04
+  tint: -0.02
+  contrast: 1.18
+  saturation: 1.06
+  vibrance: 0.18
+  lift: [-0.020, -0.014, -0.004]
+  gamma: [0.98, 0.99, 1.02]
+  gain: [1.03, 1.00, 0.96]
+  shadow_tint: [0.76, 0.90, 1.12]
+  highlight_tint: [1.14, 0.96, 0.80]
+post:
+  bloom_strength_mul: 0.78
+  halation_strength: 0.48
+  halation_threshold: 2.6
+  anamorphic_bloom: 0.35
+  chromatic_aberration: 0.0012
+  vignette: 0.24
+  grain: 0.022
+  sharpen: 0.14
+tsushima:
+  painterly_strength: 0.42
+  godray_steps: 48
+  fog_mid_dist: 66.0
+  distant_silhouette_color: [0.13, 0.20, 0.34]
+  distant_silhouette_strength: 0.85
