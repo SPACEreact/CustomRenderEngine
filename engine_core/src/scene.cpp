@@ -14,6 +14,13 @@
 
 using json = nlohmann::json;
 
+static glm::vec2 v2(const json& j, glm::vec2 d = glm::vec2(0.f)) {
+    if (!j.is_array()) return d;
+    if (j.size() == 2) return {j[0].get<float>(), j[1].get<float>()};
+    if (j.size() >= 3) return {j[0].get<float>(), j[2].get<float>()}; // [x, y, z] -> XZ
+    return d;
+}
+
 static glm::vec3 v3(const json& j, glm::vec3 d = glm::vec3(0.f)) {
     if (!j.is_array() || j.size() < 3) return d;
     return {j[0].get<float>(), j[1].get<float>(), j[2].get<float>()};
@@ -124,6 +131,15 @@ static LookDesc parseLook(const json& jl) {
         lk.grain = optFloat(o, "grain", -1.f);
         lk.sharpen = optFloat(o, "sharpen", lk.sharpen);
     }
+    if (jl.contains("tsushima") && jl["tsushima"].is_object()) {
+        const auto& o = jl["tsushima"];
+        lk.painterlyStrength = optFloat(o, "painterly_strength", lk.painterlyStrength);
+        lk.godraySteps = optFloat(o, "godray_steps", lk.godraySteps);
+        lk.fogMidDist = optFloat(o, "fog_mid_dist", lk.fogMidDist);
+        if (o.contains("distant_silhouette_color"))
+            lk.distantSilhouetteColor = v3(o["distant_silhouette_color"], lk.distantSilhouetteColor);
+        lk.distantSilhouetteStrength = optFloat(o, "distant_silhouette_strength", lk.distantSilhouetteStrength);
+    }
     return lk;
 }
 
@@ -153,9 +169,72 @@ SceneDesc loadScene(const std::string& path) {
         m.metallicScale = optFloat(v, "metallic_scale", hasOrm ? 1.f : 0.f);
         m.normalStrength = optFloat(v, "normal_strength", 1.f);
         m.subsurface = optFloat(v, "subsurface", 0.f);
+        m.windSway = std::max(0.f, optFloat(v, "wind_sway", 0.f));
         s.materials[k] = m;
     }
     if (j.contains("look") && j["look"].is_object()) s.look = parseLook(j["look"]);
+    {
+        std::string rs = optStr(j, "render_style", "");
+        if (rs == "tsushima") s.renderStyle = 1;
+        else if (j.contains("render_style") && j["render_style"].is_number_integer())
+            s.renderStyle = j["render_style"].get<int>();
+        s.biome = optStr(j, "biome", "");
+    }
+    if (j.contains("terrain_heightmap") && j["terrain_heightmap"].is_object()) {
+        const auto& tm = j["terrain_heightmap"];
+        s.terrainMap.path = optStr(tm, "path");
+        s.terrainMap.size = std::max(1.f, optFloat(tm, "size", s.terrainMap.size));
+        if (tm.contains("center")) s.terrainMap.center = v2(tm["center"], s.terrainMap.center);
+    }
+    if (j.contains("wind") && j["wind"].is_object()) {
+        const auto& w = j["wind"];
+        s.wind.specified = true;
+        if (w.contains("dir")) {
+            if (w["dir"].is_array() && w["dir"].size() == 2)
+                s.wind.dir = glm::vec3(w["dir"][0].get<float>(), 0.f, w["dir"][1].get<float>());
+            else
+                s.wind.dir = v3(w["dir"], s.wind.dir);
+            float dl = glm::length(s.wind.dir);
+            s.wind.dir = dl > 1e-4f ? (s.wind.dir / dl) : glm::vec3(0.85f, 0.f, 0.52f);
+        }
+        s.wind.speed = std::max(0.f, optFloat(w, "speed", s.wind.speed));
+        s.wind.gustSpeed = std::max(0.f, optFloat(w, "gust_speed", s.wind.gustSpeed));
+        s.wind.gustFreq = std::max(1e-4f, optFloat(w, "gust_freq", s.wind.gustFreq));
+        s.wind.gustStrength = std::max(0.f, optFloat(w, "gust_strength", s.wind.gustStrength));
+        s.wind.foliageSway = std::max(0.f, optFloat(w, "foliage_sway", s.wind.foliageSway));
+    }
+    if (j.contains("grass") && j["grass"].is_object()) {
+        const auto& g = j["grass"];
+        s.grass.enabled = g.value("enabled", false);
+        s.grass.count = std::max(0, optInt(g, "count", s.grass.count));
+        s.grass.area = std::max(1.f, optFloat(g, "area", s.grass.area));
+        if (g.contains("center")) s.grass.center = v2(g["center"], s.grass.center);
+        s.grass.heightMin = std::max(0.05f, optFloat(g, "height_min", s.grass.heightMin));
+        s.grass.heightMax = std::max(s.grass.heightMin, optFloat(g, "height_max", s.grass.heightMax));
+        if (g.contains("base_color")) s.grass.baseColor = v3(g["base_color"], s.grass.baseColor);
+        if (g.contains("tip_color")) s.grass.tipColor = v3(g["tip_color"], s.grass.tipColor);
+        if (g.contains("sss_color")) s.grass.sssColor = v3(g["sss_color"], s.grass.sssColor);
+    }
+    if (j.contains("foliage_particles") && j["foliage_particles"].is_object()) {
+        const auto& fp = j["foliage_particles"];
+        s.foliageParticles.enabled = fp.value("enabled", false);
+        s.foliageParticles.count = std::max(0, optInt(fp, "count", s.foliageParticles.count));
+        s.foliageParticles.leafType = optStr(fp, "leaf_type", s.foliageParticles.leafType);
+        if (fp.contains("volume_size")) {
+            if (fp["volume_size"].is_number()) {
+                float vs = std::max(2.f, fp["volume_size"].get<float>());
+                s.foliageParticles.volumeSize = glm::vec3(vs, vs * 0.36f, vs);
+            } else {
+                s.foliageParticles.volumeSize = v3(fp["volume_size"], s.foliageParticles.volumeSize);
+            }
+        }
+        if (fp.contains("color_a")) s.foliageParticles.colorA = v3(fp["color_a"], s.foliageParticles.colorA);
+        if (fp.contains("color_b")) s.foliageParticles.colorB = v3(fp["color_b"], s.foliageParticles.colorB);
+        if (fp.contains("sss_color")) s.foliageParticles.sssColor = v3(fp["sss_color"], s.foliageParticles.sssColor);
+        if (fp.contains("canopy_origin"))
+            s.foliageParticles.canopyOrigin = v3(fp["canopy_origin"], s.foliageParticles.canopyOrigin);
+        s.foliageParticles.canopyRadius = std::max(0.5f, optFloat(fp, "canopy_radius", s.foliageParticles.canopyRadius));
+    }
     if (j.contains("fractured_assets") && j["fractured_assets"].is_object()) {
         for (auto& [k, v] : j["fractured_assets"].items()) {
             FracturedAssetDesc fa;

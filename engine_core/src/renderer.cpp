@@ -31,7 +31,7 @@ static constexpr VkFormat FMT_HDR = VK_FORMAT_R16G16B16A16_SFLOAT;
 static constexpr VkFormat FMT_HDR_COLOR = VK_FORMAT_B10G11R11_UFLOAT_PACK32;
 
 struct GfxMaterialPC {
-    glm::vec4 tint;       // rgb = albedo tint, w = reserved
+    glm::vec4 tint;       // rgb = albedo tint, w = windSway (Tsushima Module 1 canopy wind sway)
     glm::vec4 emissive;   // rgb = emissive radiance, w = reserved
     glm::vec4 pbrParams;  // x = roughnessScale, y = metallicScale, z = normalStrength, w = subsurface [0..1]
 };
@@ -71,6 +71,11 @@ struct FrameUBO {
     glm::ivec4 sampleInfo;         // monotonic sampleIndex, 0, 0, 0
     // Module 3/6: SSGI + Vision3 Halation + Anamorphic Bloom
     glm::vec4 cinemaParams;        // ssgiStrength, halationThreshold, anamorphicBloom, 0
+    // Tsushima Module 1/4/5: Global Wind Field & Stylized Atmosphere/Post (+64 B)
+    glm::vec4 windParamsA;         // xyz = unit prevailing wind dir, w = base wind speed (m/s)
+    glm::vec4 windParamsB;         // gustSpeed, gustFreq, gustStrength, foliageSwayScale
+    glm::vec4 tsushimaStyle;       // renderStyle (0/1), painterlyStrength, godraySteps, fogMidDist
+    glm::vec4 tsushimaFog;         // rgb = distantSilhouetteColor, w = distantSilhouetteStrength
 };
 
 struct InstanceGPU {
@@ -741,7 +746,7 @@ void Renderer::createPipelines() {
     instanceLayout = layout({SB}, VK_SHADER_STAGE_VERTEX_BIT);            // 1-binding: impostorLayout
     gfxInstanceLayout = layout({SB, SB}, VK_SHADER_STAGE_VERTEX_BIT);     // 2-binding: instances + deformBuffer
     VkDescriptorSetLayout sets[3] = {frameLayout, materialLayout, gfxInstanceLayout};
-    VkPushConstantRange pr{VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(GfxMaterialPC)};
+    VkPushConstantRange pr{VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(GfxMaterialPC)};
     VkPipelineLayoutCreateInfo pli{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
     pli.setLayoutCount = 3;
     pli.pSetLayouts = sets;
@@ -1988,6 +1993,21 @@ void Renderer::renderFrame(const ShotDesc& shot, int frame, std::vector<DrawRunt
         u.sampleInfo = glm::ivec4((int)sampleIdx, 0, 0, 0);
         u.cinemaParams = glm::vec4(K.ssgiStrength, K.halationThreshold, K.anamorphicBloom, 0.f);
         {
+            glm::vec3 wDir = scene.wind.specified
+                                 ? scene.wind.dir
+                                 : (shot.ocean.enabled ? glm::vec3(shot.ocean.windDir.x, 0.f, shot.ocean.windDir.y)
+                                                       : scene.wind.dir);
+            float wLen = glm::length(wDir);
+            wDir = wLen > 1e-4f ? (wDir / wLen) : glm::vec3(0.85f, 0.f, 0.52f);
+            float wSpeed = scene.wind.specified ? scene.wind.speed
+                                                : (shot.ocean.enabled ? shot.ocean.windSpeed : scene.wind.speed);
+            u.windParamsA = glm::vec4(wDir, wSpeed);
+            u.windParamsB = glm::vec4(scene.wind.gustSpeed, scene.wind.gustFreq, scene.wind.gustStrength,
+                                      scene.wind.foliageSway);
+            u.tsushimaStyle = glm::vec4((float)scene.renderStyle, K.painterlyStrength, K.godraySteps, K.fogMidDist);
+            u.tsushimaFog = glm::vec4(K.distantSilhouetteColor, K.distantSilhouetteStrength);
+        }
+        {
             std::vector<const VolumeDesc*> vols;
             for (auto& v : shot.volumes) {
                 bool hybridCore = (v.kind == 1 && smoke.enabled());
@@ -2129,31 +2149,68 @@ void Renderer::renderFrame(const ShotDesc& shot, int frame, std::vector<DrawRunt
         auto drawScene = [&](bool shadowPass) {
             VkDescriptorSet sets[3] = {frameSet, VK_NULL_HANDLE, instanceSet};
             VkDeviceSize zero = 0;
-            auto bindMaterial = [&](const std::string& material) {
-                auto it = materialSets.find(material);
-                VkDescriptorSet ms = it != materialSets.end() ? it->second : materialSets.begin()->second;
-                vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, gfxLayout, 1, 1, &ms, 0, nullptr);
+            const VkShaderStageFlags gfxPcStages = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT;
+            auto makeMaterialPC = [&](const std::string& material, const glm::vec3& tintMul) -> GfxMaterialPC {
                 auto mi = scene.materials.find(material);
                 GfxMaterialPC pc{};
                 if (mi != scene.materials.end()) {
-                    pc.tint = glm::vec4(mi->second.tint, 0.f);
+                    pc.tint = glm::vec4(mi->second.tint * tintMul, mi->second.windSway);
                     pc.emissive = glm::vec4(mi->second.emissive, 0.f);
                     pc.pbrParams = glm::vec4(mi->second.roughnessScale, mi->second.metallicScale,
                                              mi->second.normalStrength, mi->second.subsurface);
                 } else {
-                    pc.tint = glm::vec4(1.f, 1.f, 1.f, 0.f);
+                    pc.tint = glm::vec4(tintMul, 0.f);
                     pc.emissive = glm::vec4(0.f);
                     pc.pbrParams = glm::vec4(0.784f, 0.f, 1.f, 0.f);
                 }
-                vkCmdPushConstants(cb, gfxLayout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(GfxMaterialPC), &pc);
+                return pc;
+            };
+            auto pushDefaultPC = [&]() {
+                GfxMaterialPC pc{};
+                pc.tint = glm::vec4(1.f, 1.f, 1.f, 0.f);
+                pc.emissive = glm::vec4(0.f);
+                pc.pbrParams = glm::vec4(0.784f, 0.f, 1.f, 0.f);
+                vkCmdPushConstants(cb, gfxLayout, gfxPcStages, 0, sizeof(GfxMaterialPC), &pc);
+            };
+            auto bindMaterial = [&](const std::string& material) {
+                auto it = materialSets.find(material);
+                VkDescriptorSet ms = it != materialSets.end() ? it->second : materialSets.begin()->second;
+                vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, gfxLayout, 1, 1, &ms, 0, nullptr);
+                GfxMaterialPC pc = makeMaterialPC(material, glm::vec3(1.f));
+                vkCmdPushConstants(cb, gfxLayout, gfxPcStages, 0, sizeof(GfxMaterialPC), &pc);
             };
             auto drawMesh = [&](const GpuMesh& m, const std::string& material, uint32_t firstInst, uint32_t count) {
                 if (!count) return;
                 vkCmdBindVertexBuffers(cb, 0, 1, &m.vbo.buffer, &zero);
                 vkCmdBindIndexBuffer(cb, m.ibo.buffer, 0, VK_INDEX_TYPE_UINT32);
-                if (shadowPass || m.parts.empty()) {
-                    if (!shadowPass) bindMaterial(material);
+                if (m.parts.empty()) {
+                    if (!shadowPass) {
+                        bindMaterial(material);
+                    } else {
+                        GfxMaterialPC pc = makeMaterialPC(material, glm::vec3(1.f));
+                        vkCmdPushConstants(cb, gfxLayout, gfxPcStages, 0, sizeof(GfxMaterialPC), &pc);
+                    }
                     vkCmdDrawIndexed(cb, m.indexCount, count, 0, 0, firstInst);
+                    return;
+                }
+                if (shadowPass) {
+                    bool anySway = false;
+                    for (size_t p = 0; p < m.parts.size(); ++p) {
+                        std::string key = material + "#" + std::to_string(p);
+                        auto mi = scene.materials.find(scene.materials.count(key) ? key : material);
+                        if (mi != scene.materials.end() && mi->second.windSway > 0.001f) { anySway = true; break; }
+                    }
+                    if (!anySway) {
+                        pushDefaultPC();
+                        vkCmdDrawIndexed(cb, m.indexCount, count, 0, 0, firstInst);
+                        return;
+                    }
+                    for (size_t p = 0; p < m.parts.size(); ++p) {
+                        std::string key = material + "#" + std::to_string(p);
+                        GfxMaterialPC pc = makeMaterialPC(scene.materials.count(key) ? key : material, glm::vec3(1.f));
+                        vkCmdPushConstants(cb, gfxLayout, gfxPcStages, 0, sizeof(GfxMaterialPC), &pc);
+                        vkCmdDrawIndexed(cb, m.parts[p].indexCount, count, m.parts[p].firstIndex, 0, firstInst);
+                    }
                     return;
                 }
                 // .glb: one draw per glTF material, material key "<material>#<part>"
@@ -2171,10 +2228,12 @@ void Renderer::renderFrame(const ShotDesc& shot, int frame, std::vector<DrawRunt
                 vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, gfxLayout, 0, 1, &frameSet, 0, nullptr);
                 vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, gfxLayout, 2, 1, &instanceSet, 0, nullptr);
             }
+            if (shadowPass) pushDefaultPC();
             for (auto& r : draws) {
                 if (tSim < r.desc->visibleFrom || tSim >= r.desc->visibleUntil) continue;
                 drawMesh(meshes.at(r.desc->mesh), r.desc->material, r.firstInstance, (uint32_t)r.base.size());
             }
+            if (shadowPass) pushDefaultPC();
             destruction.drawDestructibles(cb, shadowPass, bindMaterial);
             if (shot.debris.enabled && meshes.count(shot.debris.mesh))
                 drawMesh(meshes.at(shot.debris.mesh), shot.debris.material, debrisOffset, (uint32_t)shot.debris.count);
@@ -2187,24 +2246,13 @@ void Renderer::renderFrame(const ShotDesc& shot, int frame, std::vector<DrawRunt
                     continue;
                 }
                 vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, shadowPass ? shadowPipe : meshletPipe);
+                GfxMaterialPC pc = makeMaterialPC(h.desc->material, h.desc->tint);
                 if (!shadowPass) {
                     auto it = materialSets.find(h.desc->material);
                     VkDescriptorSet ms = it != materialSets.end() ? it->second : materialSets.begin()->second;
                     vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, gfxLayout, 1, 1, &ms, 0, nullptr);
-                    auto mi = scene.materials.find(h.desc->material);
-                    GfxMaterialPC pc{};
-                    if (mi != scene.materials.end()) {
-                        pc.tint = glm::vec4(mi->second.tint * h.desc->tint, 0.f);
-                        pc.emissive = glm::vec4(mi->second.emissive, 0.f);
-                        pc.pbrParams = glm::vec4(mi->second.roughnessScale, mi->second.metallicScale,
-                                                 mi->second.normalStrength, mi->second.subsurface);
-                    } else {
-                        pc.tint = glm::vec4(h.desc->tint, 0.f);
-                        pc.emissive = glm::vec4(0.f);
-                        pc.pbrParams = glm::vec4(0.784f, 0.f, 1.f, 0.f);
-                    }
-                    vkCmdPushConstants(cb, gfxLayout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(GfxMaterialPC), &pc);
                 }
+                vkCmdPushConstants(cb, gfxLayout, gfxPcStages, 0, sizeof(GfxMaterialPC), &pc);
                 vkCmdBindVertexBuffers(cb, 0, 1, &h.gpu.vbo.buffer, &zero);
                 vkCmdBindIndexBuffer(cb, h.gpu.ibo.buffer, 0, VK_INDEX_TYPE_UINT32);
                 vkCmdDrawIndexedIndirect(cb, (shadowPass ? h.drawsShadow : h.drawsCamera).buffer, 0, h.gpu.slots * h.instanceCount,

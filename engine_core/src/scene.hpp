@@ -27,6 +27,7 @@ struct MaterialDesc {
     float metallicScale = 1.f;    // multiplied with texORM.g
     float normalStrength = 1.f;   // tangent-space normal XY scale
     float subsurface = 0.f;       // [0..1] backlit transmission (sails/foliage)
+    float windSway = 0.f;         // [0..2] Tsushima Module 1 canopy wind sway amplitude
 };
 
 struct LookDesc {
@@ -57,6 +58,12 @@ struct LookDesc {
     float bloomStrengthMul = 1.f, bloomStrength = -1.f, bloomThreshold = -1.f, bloomKnee = 0.5f;
     float halationStrength = 0.2f, halationThreshold = 3.f, anamorphicBloom = 0.f, chromaticAberration = 0.0012f;
     float vignette = -1.f, grain = -1.f, sharpen = 0.15f;
+    // tsushima stylized rendering parameters ("tsushima" look section)
+    float painterlyStrength = 0.f;
+    float godraySteps = 48.f;
+    float fogMidDist = 68.f;
+    glm::vec3 distantSilhouetteColor{0.13f, 0.20f, 0.34f};
+    float distantSilhouetteStrength = 0.f;
 };
 
 struct CamKey {
@@ -232,6 +239,45 @@ struct HeroMeshDesc {
     glm::vec3 tint{1.f};
 };
 
+struct TerrainMapDesc {
+    std::string path;               // raw 512x512 RG16F height (R) + grass density (G) .hmap
+    float size = 360.f;             // world XZ span (m)
+    glm::vec2 center{0.f, 0.f};     // world XZ center (m)
+};
+
+struct WindDesc {
+    glm::vec3 dir{0.85f, 0.f, 0.52f};
+    float speed = 6.5f;
+    float gustSpeed = 9.0f;
+    float gustFreq = 0.055f;
+    float gustStrength = 1.0f;
+    float foliageSway = 1.0f;
+    bool specified = false;
+};
+
+struct GrassDesc {
+    bool enabled = false;
+    int count = 196608;
+    float area = 84.f;
+    glm::vec2 center{0.f, 0.f};
+    float heightMin = 0.55f, heightMax = 1.35f;
+    glm::vec3 baseColor{0.11f, 0.14f, 0.06f};
+    glm::vec3 tipColor{0.86f, 0.78f, 0.58f};
+    glm::vec3 sssColor{0.96f, 0.72f, 0.34f};
+};
+
+struct FoliageParticlesDesc {
+    bool enabled = false;
+    int count = 16384;
+    std::string leafType = "maple"; // "maple" | "ginkgo" | "ash"
+    glm::vec3 volumeSize{72.f, 26.f, 72.f};
+    glm::vec3 colorA{0.78f, 0.07f, 0.03f};
+    glm::vec3 colorB{0.94f, 0.24f, 0.04f};
+    glm::vec3 sssColor{1.00f, 0.26f, 0.05f};
+    glm::vec3 canopyOrigin{0.f, 6.f, -24.f};
+    float canopyRadius = 8.f;
+};
+
 struct SceneDesc {
     int width = 960, height = 540, fps = 24, totalFrames = 0, shadowMapSize = 2048;
     std::string framesDir;
@@ -247,6 +293,13 @@ struct SceneDesc {
     std::map<std::string, std::string> flipbooks;   // "smoke"/"fire" -> baked flipbook dir (overhaul Task 5)
     LookDesc look;
     std::map<std::string, FracturedAssetDesc> fracturedAssets;
+    // Tsushima stylized pipeline schema (Module 1 frozen contract)
+    int renderStyle = 0;             // 0 = default photoreal, 1 = "tsushima"
+    std::string biome;
+    TerrainMapDesc terrainMap;
+    WindDesc wind;
+    GrassDesc grass;
+    FoliageParticlesDesc foliageParticles;
 };
 
 SceneDesc loadScene(const std::string& path);

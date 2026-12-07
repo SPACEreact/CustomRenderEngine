@@ -57,6 +57,11 @@ layout(set = 0, binding = 0, std140) uniform Frame {
     ivec4 sampleInfo;       // x = monotonic sampleIndex (frame*subCount + subIdx), y..w = reserved
     // ---- Module 3/6: SSGI + Vision3 Halation + Anamorphic Bloom
     vec4 cinemaParams;      // x = ssgiStrength, y = halationThreshold, z = anamorphicBloom, w = reserved
+    // ---- Tsushima Module 1/4/5: Global Wind Field & Stylized Atmosphere/Post (+64 B)
+    vec4 windParamsA;       // xyz = unit prevailing wind dir, w = base wind speed (m/s)
+    vec4 windParamsB;       // x = gustSpeed (m/s), y = gustFreq (1/m), z = gustStrength, w = foliageSwayScale
+    vec4 tsushimaStyle;     // x = renderStyle (0=default, 1=tsushima), y = painterlyStrength, z = godraySteps, w = fogMidDist
+    vec4 tsushimaFog;       // rgb = distantSilhouetteColor, w = distantSilhouetteStrength
 } F;
 
 const float PI = 3.14159265359;
