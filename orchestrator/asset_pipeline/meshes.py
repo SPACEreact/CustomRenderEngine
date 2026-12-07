@@ -7,6 +7,7 @@ Meshes are kept low-poly / decimated on purpose: the renderer instances them.
 from __future__ import annotations
 
 import math
+import struct
 from pathlib import Path
 
 import numpy as np
@@ -454,6 +455,148 @@ def gen_wall(seed=15, width=14.0, height=6.5, thickness=1.5):
     return merge(*parts)
 
 
+def tsushima_terrain_field(x: np.ndarray | float, z: np.ndarray | float, seed: int = 42):
+    """Deterministic rolling Tsushima valley + rocky hero promontory + twin forested mountain ridges.
+    Returns (height_y, grass_density [0..1]) matching both the OBJ mesh and the 512x512 RG16F GPU .hmap."""
+    scalar = np.isscalar(x) and np.isscalar(z)
+    xa = np.asarray(x, dtype=np.float64)
+    za = np.asarray(z, dtype=np.float64)
+
+    # 1. Gentle multi-octave rolling meadow undulation (pure deterministic trig so CPU/GPU agree cleanly)
+    undul = (0.58 * np.sin(xa * 0.055 + 0.4) * np.cos(za * 0.048 - 0.3)
+             + 0.34 * np.sin((xa * 0.095 - za * 0.082) + 1.1)
+             + 0.16 * np.cos((xa * 0.17 + za * 0.14) - 0.7))
+
+    # 2. Foreground valley bowl (z ~ +2..+18) gently cradling the low-angle pampas grass glide
+    fg_bowl = -0.55 * np.exp(-((xa + 0.5) / 28.0) ** 2 - ((za - 9.0) / 15.0) ** 2)
+
+    # 3. Hero rocky promontory at (0.5, -26.0) rising smoothly +3.35 m for Torii gate & gnarled crimson maple
+    rx = (xa - 0.5) / 14.5
+    rz = (za + 26.0) / 12.0
+    rise_r2 = rx * rx + rz * rz
+    hero_rise = 3.35 * np.exp(-rise_r2 * 1.05) + 0.45 * np.exp(-((xa - 5.0) / 7.0) ** 2 - ((za + 25.5) / 6.5) ** 2)
+
+    # 4. Twin sweeping distant forested mountain ridges framing a sunlit central valley saddle behind the Torii
+    ridge_z = np.clip((-za - 42.0) / 78.0, 0.0, 1.45)
+    ridge_z_s = ridge_z * ridge_z * (3.0 - 2.0 * np.minimum(ridge_z, 1.0))
+    # Central valley saddle opening at x ~ +3 m so low golden sun pours straight through the maple & Torii
+    saddle = 1.0 - 0.62 * np.exp(-((xa - 3.5) / 26.0) ** 2)
+    left_peak = 22.0 * np.exp(-((xa + 68.0) / 48.0) ** 2 - ((za + 95.0) / 52.0) ** 2)
+    right_peak = 26.0 * np.exp(-((xa - 74.0) / 52.0) ** 2 - ((za + 102.0) / 54.0) ** 2)
+    far_range = 17.0 * np.clip((-za - 95.0) / 75.0, 0.0, 1.2) ** 1.35 * (
+        0.72 + 0.28 * np.sin(xa * 0.042 + 0.6) + 0.16 * np.cos(xa * 0.09 - 0.4)
+    )
+    # Soft side containment hills so wide 35mm panning never sees flat horizon cutoffs
+    side_hills = 9.5 * np.clip((np.abs(xa) - 48.0) / 75.0, 0.0, 1.5) ** 1.5 * (0.65 + 0.35 * np.sin(za * 0.04 + 0.5))
+
+    ridge_detail = (2.1 * np.sin(xa * 0.075 + za * 0.06) + 1.1 * np.cos(xa * 0.13 - za * 0.11)) * np.clip(ridge_z, 0.0, 1.0)
+    y = undul + fg_bowl + hero_rise + (left_peak + right_peak) * saddle + far_range * (0.55 + 0.45 * saddle) + side_hills + ridge_detail
+
+    # 5. Grass density mask [0..1]: lush pampas across foreground/midground hills, naturally thinned on
+    #    the subtle dirt footpath to the Torii, on the stone crown around Torii/maple, and on far ridges
+    path_cx = -2.2 + 1.0 * np.sin((za + 10.0) * 0.09) - 1.2 * np.clip((10.0 - za) / 36.0, 0.0, 1.0)
+    path_d = np.abs(xa - path_cx)
+    in_path_z = np.clip((za + 27.0) / 3.0, 0.0, 1.0) * np.clip((18.0 - za) / 4.0, 0.0, 1.0)
+    path_clear = (1.0 - np.clip((path_d - 0.65) / 1.55, 0.0, 1.0)) * in_path_z * 0.78
+
+    # Clearings right under Torii plinths (-3.2, -25.5) and gnarled maple trunk (+4.2, -26.2)
+    torii_d = np.sqrt((xa + 3.2) ** 2 + (za + 25.5) ** 2)
+    maple_d = np.sqrt((xa - 4.2) ** 2 + (za + 26.2) ** 2)
+    torii_clear = np.clip(1.0 - (torii_d - 1.8) / 2.8, 0.0, 1.0) * 0.90
+    maple_clear = np.clip(1.0 - (maple_d - 1.6) / 2.6, 0.0, 1.0) * 0.92
+    # Fade grass past far ridges so blade budget stays packed on visible slopes
+    dist_fade = np.clip(1.0 - (np.sqrt(xa * xa + (za + 10.0) ** 2) - 48.0) / 22.0, 0.0, 1.0)
+    clump_var = 0.82 + 0.18 * np.sin(xa * 0.35 + 0.5) * np.cos(za * 0.32 - 0.8)
+    density = np.clip((1.0 - np.maximum(path_clear, np.maximum(torii_clear, maple_clear))) * dist_fade * clump_var, 0.0, 1.0)
+
+    if scalar:
+        return float(y), float(density)
+    return y, density
+
+
+def gen_tsushima_terrain(seed=42, size=360.0, segments=192):
+    """Rolling Tsushima valley + rocky Torii/maple rise + distant forested mountain ridges."""
+    p, _, u, i = plane(size, segments, uv_scale=size / 6.0)
+    y, _ = tsushima_terrain_field(p[:, 0], p[:, 2], seed=seed)
+    p[:, 1] = y
+    return p, compute_normals(p, i), u, i
+
+
+def write_tsushima_heightmap(path: Path, seed: int = 42, size: float = 360.0, res: int = 512) -> dict:
+    """Write matching 512x512 RG16F binary .hmap (R=worldY, G=grassDensity) for GPU GrassRenderer & FoliageParticles."""
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    # Texel centers (i + 0.5) / res match Vulkan textureLod(map, (xz - center)/size + 0.5, 0.0) identically
+    coords = ((np.arange(res, dtype=np.float64) + 0.5) / res - 0.5) * size
+    xx, zz = np.meshgrid(coords, coords)
+    hy, gd = tsushima_terrain_field(xx, zz, seed=seed)
+    rg = np.stack([hy, gd], axis=-1).astype("<f2")
+    hdr = struct.pack("<4sIIfffff", b"HMAP", res, res, float(size), 0.0, 0.0, float(hy.min()), float(hy.max()))
+    with open(path, "wb") as f:
+        f.write(hdr)
+        f.write(rg.tobytes())
+    return {"path": str(path), "width": res, "height": res, "size": float(size), "center": [0.0, 0.0],
+            "min_y": round(float(hy.min()), 4), "max_y": round(float(hy.max()), 4)}
+
+
+def gen_torii(seed=17, height=8.4, span=5.8):
+    """Authentic weathered Myojin wooden Torii gate: battered hashira pillars on stone kamebara plinths,
+    nuki tie beam with kusabi wedges, central gakuzuka tablet, and gracefully upturned curved kasagi/shimaki lintel."""
+    parts = []
+    half_s = span * 0.5
+    top_x = half_s * 0.94  # subtle inward batter (korobi) for monumental stability
+
+    for side in (-1.0, 1.0):
+        # Mossy stone pedestal (kamebara) + collar ring (nemaki)
+        parts.append(transform(cylinder(0.62, 0.72, 16, 0.52), (side * half_s, -0.15, 0.0)))
+        parts.append(transform(cylinder(0.46, 0.42, 16, 0.40), (side * half_s, 0.55, 0.0)))
+        # Main battered cylindrical wooden pillar (hashira)
+        parts.append(oriented_cylinder((side * half_s, 0.45, 0.0), (side * top_x, height - 0.55, 0.0),
+                                       radius=0.35, segments=18, top_radius=0.29))
+        # Capital block (daiwa) ringing top of pillar
+        parts.append(transform(cylinder(0.36, 0.28, 16, 0.36), (side * top_x, height - 0.78, 0.0)))
+        # Wedge blocks (kusabi) piercing nuki joints
+        parts.append(transform(box(0.88, 0.24, 0.46), (side * (half_s * 0.955), height - 1.85, 0.0)))
+
+    # Lower horizontal tie beam (nuki) extending past both pillars
+    nuki_y = height - 1.85
+    parts.append(transform(_subdiv_box(span + 2.6, 0.40, 0.32, 12, 2, 2), (0.0, nuki_y, 0.0)))
+
+    # Central strut & name tablet (gakuzuka) connecting nuki to shimaki
+    parts.append(transform(_subdiv_box(0.56, 1.35, 0.26, 2, 4, 2), (0.0, nuki_y + 0.78, 0.0)))
+    parts.append(transform(_subdiv_box(0.76, 1.12, 0.14, 2, 3, 1), (0.0, nuki_y + 0.78, 0.16)))
+
+    # Gracefully curved upturned double lintel (shimaki lower rail + kasagi overhanging cap with sorimashi)
+    lintel_span = span + 3.9
+    n_seg = 18
+    seg_w = lintel_span / n_seg + 0.06
+    for k in range(n_seg):
+        u = (k + 0.5) / n_seg - 0.5   # -0.5 .. +0.5
+        x = u * lintel_span
+        au = abs(u) * 2.0             # 0 at center, 1 at tips
+        curve_y = 0.72 * (au ** 2.6)
+        slope = math.atan2(0.72 * 2.6 * (max(au, 1e-4) ** 1.6) * (2.0 / lintel_span), 1.0) * (1.0 if u >= 0 else -1.0)
+        cz, sz = math.cos(slope), math.sin(slope)
+        Rz = np.array([[cz, -sz, 0.0], [sz, cz, 0.0], [0.0, 0.0, 1.0]])
+
+        def _rot_box(bx, by, bz, cy):
+            bp, bn, bu, bi = box(bx, by, bz)
+            bp = bp @ Rz.T + np.array([x, cy, 0.0])
+            bn = bn @ Rz.T
+            return bp, bn, bu, bi
+
+        # Lower shimaki rail
+        parts.append(_rot_box(seg_w, 0.36, 0.56, height - 0.42 + curve_y * 0.82))
+        # Overhanging top kasagi cap (slightly wider & taller toward upturned ends)
+        cap_h = 0.44 + 0.12 * (au ** 2)
+        cap_d = 0.88 + 0.14 * (au ** 2)
+        parts.append(_rot_box(seg_w * 1.04, cap_h, cap_d, height - 0.02 + curve_y))
+        # Dark copper/iron ridge cap along very top of kasagi
+        parts.append(_rot_box(seg_w * 1.05, 0.14, cap_d * 1.06, height + cap_h * 0.5 + 0.02 + curve_y))
+
+    return merge(*parts)
+
+
 GENERATORS = {
     "rock": gen_rock, "shard": gen_shard, "debris": gen_shard, "crate": gen_crate, "box": gen_crate,
     "pillar": gen_pillar, "column": gen_pillar, "lighthouse": gen_lighthouse, "tower": gen_lighthouse,
@@ -463,6 +606,7 @@ GENERATORS = {
     "warship": gen_galleon, "frigate": gen_galleon, "splinter": gen_splinter,
     "monument": gen_pillar, "statue": gen_pillar, "monolith": gen_pillar, "meadow": gen_meadow,
     "bridge": gen_bridge, "viaduct": gen_bridge, "wall": gen_wall, "rampart": gen_wall, "bastion": gen_wall,
+    "tsushima_terrain": gen_tsushima_terrain, "torii": gen_torii, "shrine_gate": gen_torii,
 }
 
 

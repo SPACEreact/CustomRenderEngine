@@ -24,6 +24,8 @@ import re
 from .scene_schema import load_director_kb, normalize_scene, slug
 
 CAMERA_KW = [
+    ("pampas_glide", ["pampas glide", "pampas grass", "gliding dolly", "low-angle gliding",
+                      "skimming just above", "pampas_glide"]),
     ("through_breach", ["through the hull", "through the breach", "through the shattered", "through midships",
                         "through the blast", "hull breach fly-through", "through_breach"]),
     ("mast_orbit", ["mast orbit", "around the mast", "through the mast", "falling mast", "snapping mast",
@@ -65,10 +67,14 @@ MOOD_KW = [
 ASSET_KW = {
     "galleon": ["galleon", "galleons", "warship", "warships", "frigate", "frigates", "man-of-war", "men-of-war",
                 "fleet", "armada", "tall ships", "tall ship"],
+    "torii": ["torii", "torii gate", "shrine gate"],
+    "maple": ["crimson maple", "maple tree", "japanese maple", "gnarled maple", "maple"],
+    "japanese_pine": ["japanese pine", "pine forest", "ridge forest", "ridge forests", "pine trees", "pines", "cedar forest"],
+    "autumn_maple": ["autumn maples", "ridge maples", "autumn ridge"],
     "bridge": ["bridge", "bridges", "viaduct", "overpass", "aqueduct"],
     "wall": ["fortress wall", "stone wall", "rampart", "bastion", "wall", "walls"],
     "lighthouse": ["lighthouse", "beacon tower"], "ship": ["ship", "boat", "vessel", "trawler", "schooner"],
-    "rock": ["rock", "rocks", "boulder", "cliff", "reef"], "crate": ["crate", "crates", "cargo", "box"],
+    "rock": ["rock", "rocks", "boulder", "boulders", "cliff", "reef"], "crate": ["crate", "crates", "cargo", "box"],
     "pillar": ["pillar", "pillars", "column", "columns", "ruins"], "tree": ["tree", "trees", "forest", "pine", "woods"],
     "monument": ["monument", "statue", "monolith", "obelisk"],
     "buoy": ["buoy", "buoys"], "shard": ["debris", "splinter", "wreckage", "shards", "fragments", "planks"],
@@ -202,6 +208,8 @@ def parse_script(text: str) -> dict:
 
     scene: dict = {"assets": [], "shots": [], "audio": {}, "post": {}}
     hdr_optics_raw: dict[str, str] = {}
+    ts_overrides: dict = {}
+    explicit_title_card = False
     hdr_text = "\n".join(header)
     for line in header:
         m = DIRECTIVE_RE.match(line)
@@ -211,9 +219,47 @@ def parse_script(text: str) -> dict:
         low = val.lower()
         if key == "TITLE":
             scene["title"] = val
-            scene["post"]["title_card"] = val
+            if not explicit_title_card:
+                scene["post"]["title_card"] = val
+        elif key == "RENDER STYLE":
+            scene["render_style"] = low.split(",")[0].strip()
+        elif key == "BIOME":
+            scene["biome"] = low.split(",")[0].strip()
+        elif key in ("OVERLAYS", "NO OVERLAYS"):
+            if low in ("none", "off", "false", "0", "disabled") or (key == "NO OVERLAYS" and low in ("true", "1", "yes", "on")):
+                scene["post"]["no_overlays"] = True
+                scene["post"]["title_card"] = ""
+                explicit_title_card = True
+        elif key == "TITLE CARD":
+            explicit_title_card = True
+            if low in ("none", "off", "false", ""):
+                scene["post"]["title_card"] = ""
+                scene["post"]["no_overlays"] = True
+            else:
+                scene["post"]["title_card"] = val.strip('"“”')
         elif key == "LOOK":
             scene["post"]["look"] = val.split(",")[0].strip()
+        elif key == "WIND":
+            nums = [float(x) for x in re.findall(r"[+-]?\d+(?:\.\d+)?", val)]
+            spd = re.search(r"speed\s*=?\s*(\d+(?:\.\d+)?)", low)
+            gst = re.search(r"gust\s*=?\s*(\d+(?:\.\d+)?)", low)
+            wcfg: dict = {}
+            if len(nums) >= 2:
+                wcfg["dir"] = [nums[0], 0.0, nums[1]]
+            if spd:
+                wcfg["speed"] = float(spd.group(1))
+            if gst:
+                wcfg["gust_strength"] = float(gst.group(1))
+            if wcfg:
+                ts_overrides["wind"] = wcfg
+        elif key == "GRASS":
+            gm = re.search(r"(\d+)", val)
+            if gm:
+                ts_overrides["grass_count"] = int(gm.group(1))
+        elif key == "LEAVES":
+            lm = re.search(r"(\d+)", val)
+            if lm:
+                ts_overrides["leaf_count"] = int(lm.group(1))
         elif key in ("STYLE", "GRADE"):
             scene["post"]["grade"] = _first(low, GRADE_KW, "teal_orange")
             if "grain" in low:
@@ -237,6 +283,13 @@ def parse_script(text: str) -> dict:
         elif key in ("LENS", "FOCUS", "DUTCH", "SUBFRAMES", "SHUTTER", "SUN JITTER",
                      "SPRING SHAKE", "OCEAN ROLL", "CAMERA PRESET"):
             hdr_optics_raw[key] = val
+
+    # Tsushima style defaults to zero title cards / overlays / watermarks unless explicitly requested
+    if scene.get("render_style") == "tsushima" and not explicit_title_card:
+        scene["post"]["title_card"] = ""
+        scene["post"]["no_overlays"] = True
+    if ts_overrides:
+        scene["tsushima_overrides"] = ts_overrides
 
     hdr_optics = _extract_optics_directives(hdr_optics_raw)
     for i, b in enumerate(blocks):
@@ -534,17 +587,30 @@ def _parse_shot(i: int, block: dict, scene: dict, hdr_optics: dict | None = None
                 (6 if _has(full, "fleet", "armada", "galleons", "warships", "frigates") else 1)
             elements.append({"asset": "galleon", "count": cnt, "placement": "fleet" if cnt > 1 else "center"})
             continue
+        if asset == "tree" and ("japanese_pine" in seen or "maple" in seen):
+            continue
+        if asset == "japanese_pine":
+            cnt = max(cnt, 4200)
+            elements.append({"asset": "japanese_pine", "count": cnt, "placement": "scatter"})
+            continue
+        if asset == "autumn_maple":
+            cnt = max(cnt, 1200)
+            elements.append({"asset": "autumn_maple", "count": cnt, "placement": "scatter"})
+            continue
+        if asset in ("torii", "maple"):
+            elements.append({"asset": asset, "count": 1, "placement": "center"})
+            continue
         placement = "center" if cnt == 1 else "floating" if asset in ("crate", "buoy") and _has(full, "sea", "ocean",
                                                                                                    "waves") else "scatter"
         if asset == "tree" and _has(full, "forest", "woods") and cnt < 50:
             cnt = max(cnt, 5000)
         if asset == "tree" and cnt > 1:
             placement = "scatter"
-        if asset == "rock" and "lighthouse" in seen:
-            placement, cnt = "cluster", max(cnt, 8)
+        if asset == "rock" and ("lighthouse" in seen or "torii" in seen or "maple" in seen):
+            placement, cnt = "cluster", max(cnt, 7)
         elements.append({"asset": asset, "count": cnt, "placement": placement})
     # hero first: single, large subjects lead
-    priority = ["galleon", "bridge", "wall", "monument", "lighthouse", "ship", "pillar", "tree", "crate", "buoy", "rock", "sphere", "terrain"]
+    priority = ["galleon", "torii", "maple", "bridge", "wall", "monument", "lighthouse", "ship", "pillar", "tree", "japanese_pine", "autumn_maple", "crate", "buoy", "rock", "sphere", "terrain"]
     elements.sort(key=lambda e: (e["count"] != 1, priority.index(e["asset"]) if e["asset"] in priority else 99))
     subject = ""
     m = re.search(r"\b(?:toward|towards|on|around|at|of)\s+(?:the\s+)?(\w+)", cam)
@@ -572,7 +638,9 @@ def _parse_shot(i: int, block: dict, scene: dict, hdr_optics: dict | None = None
         destruction_events = _infer_destruction_events(full, dur, elements, scene)
     has_destruction = bool(destruction_events)
     debris = has_destruction and any(e["kind"] != "dent" for e in destruction_events)
-    ocean = _has(full, "ocean", "sea", "waves", "swell", "surf", "reef", "tide", "harbor", "harbour", "river")
+    # Avoid metaphorical "sea of grass / reeds / leaves / flowers" triggering ocean water simulation
+    full_no_sea_metaphor = re.sub(r"\b(?:sea|ocean)\s+of\s+(?:tall\s+|swaying\s+|golden\s+|silver\s+|pampas\s+)?(?:grass|reeds|leaves|flowers|trees|mist)\b", "field", full)
+    ocean = _has(full_no_sea_metaphor, "ocean", "sea", "waves", "swell", "surf", "reef", "tide", "harbor", "harbour", "river")
     storm = 0.15 if _has(full, "calm", "calmer", "breaks", "subsides") else 0.9 if _has(full, "hurricane", "tempest", "violent") else 0.7 if _has(full, "storm", "stormy") \
         else 0.3 if _has(full, "wind", "choppy") else 0.1
     debris = debris or _has(full, "debris", "explodes", "explosion", "shatters", "shattering", "splinters", "wreckage",

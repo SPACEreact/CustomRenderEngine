@@ -88,22 +88,23 @@ def build_filter(post: dict, width: int, height: int, duration: float) -> str:
         if bar > 0:
             f.append(f"drawbox=x=0:y=0:w=iw:h={bar}:color=black:t=fill")
             f.append(f"drawbox=x=0:y=ih-{bar}:w=iw:h={bar}:color=black:t=fill")
-    font = _font()
-    fontopt = f"fontfile='{_ffpath(Path(font))}':" if font else ""
-    size = max(14, height // 26)
-    for ov in post.get("overlays", []):
-        a, b = float(ov["start"]), float(ov["end"])
-        alpha = f"if(lt(t\\,{a + 0.5:.3f})\\,(t-{a:.3f})/0.5\\,if(gt(t\\,{b - 0.5:.3f})\\,({b:.3f}-t)/0.5\\,1))"
-        f.append(f"drawtext={fontopt}text='{_esc(ov['text'])}':fontsize={size}:fontcolor=white:"
-                 f"x=w*0.06:y=h*0.78:alpha='{alpha}':enable='between(t,{a:.3f},{b:.3f})':"
-                 f"shadowcolor=black@0.6:shadowx=2:shadowy=2")
-    title = post.get("title_card") or ""
-    if title:
-        a = max(0.0, duration - 2.6)
-        b = duration
-        alpha = f"min(1\\,(t-{a:.3f})/0.8)"
-        f.append(f"drawtext={fontopt}text='{_esc(title.upper())}':fontsize={int(size * 2.1)}:fontcolor=white:"
-                 f"x=(w-text_w)/2:y=(h-text_h)/2:alpha='{alpha}':enable='between(t,{a:.3f},{b:.3f})'")
+    if not post.get("no_overlays"):
+        font = _font()
+        fontopt = f"fontfile='{_ffpath(Path(font))}':" if font else ""
+        size = max(14, height // 26)
+        for ov in post.get("overlays", []):
+            a, b = float(ov["start"]), float(ov["end"])
+            alpha = f"if(lt(t\\,{a + 0.5:.3f})\\,(t-{a:.3f})/0.5\\,if(gt(t\\,{b - 0.5:.3f})\\,({b:.3f}-t)/0.5\\,1))"
+            f.append(f"drawtext={fontopt}text='{_esc(ov['text'])}':fontsize={size}:fontcolor=white:"
+                     f"x=w*0.06:y=h*0.78:alpha='{alpha}':enable='between(t,{a:.3f},{b:.3f})':"
+                     f"shadowcolor=black@0.6:shadowx=2:shadowy=2")
+        title = post.get("title_card") or ""
+        if title:
+            a = max(0.0, duration - 2.6)
+            b = duration
+            alpha = f"min(1\\,(t-{a:.3f})/0.8)"
+            f.append(f"drawtext={fontopt}text='{_esc(title.upper())}':fontsize={int(size * 2.1)}:fontcolor=white:"
+                     f"x=(w-text_w)/2:y=(h-text_h)/2:alpha='{alpha}':enable='between(t,{a:.3f},{b:.3f})'")
     fi, fo = float(post.get("fade_in", 0)), float(post.get("fade_out", 0))
     if fi > 0:
         f.append(f"fade=t=in:st=0:d={fi:.3f}")

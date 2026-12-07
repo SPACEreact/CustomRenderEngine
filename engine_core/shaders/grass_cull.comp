@@ -1,0 +1,96 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+// Tsushima Module 2: GPU Frustum, Density & Distance-Thinning Compute Cull for 196,608+ Pampas Grass Blades.
+// Samples the 512x512 RG16F terrainMap (R = worldY, G = grassDensity), frustum-culls with generous wind margin,
+// smoothly distance-thins 70..115m, and compacts surviving blades into Visible[] + atomic VkDrawIndirectCommand.
+layout(local_size_x = 64) in;
+
+struct GrassSeed {
+    float x;
+    float z;
+    uint packed0; // low 16: yaw [0..65535 -> 0..2pi], high 16: heightNorm [0..65535 -> 0..1]
+    uint packed1; // bits 0..7: stiffness, 8..15: tintSeed, 16..23: restLean, 24..31: widthScale
+};
+
+// binding 0 = FrameUBO (declared in common.glsl)
+layout(set = 0, binding = 1, std430) readonly buffer Seeds { GrassSeed S[]; };
+layout(set = 0, binding = 2, std430) writeonly buffer Visible { vec4 V[]; }; // xyz = rootPos, w = uintBitsToFloat(packedMeta)
+layout(set = 0, binding = 3, std430) buffer Indirect {
+    uint vertexCount;
+    uint instanceCount;
+    uint firstVertex;
+    uint firstInstance;
+} cmd;
+layout(set = 0, binding = 4) uniform sampler2D terrainMap; // R = worldY, G = grassDensity [0..1]
+
+layout(push_constant) uniform PC {
+    vec4 terrainParams; // xy = centerXZ, z = worldSize, w = hasMap
+    vec4 grassParams;   // x = totalCount, y = heightMax, z = fadeStart (70m), w = maxDist (115m)
+} pc;
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    uint total = uint(pc.grassParams.x + 0.5);
+    if (i >= total) return;
+
+    GrassSeed s = S[i];
+    vec2 xz = vec2(s.x, s.z);
+
+    // Sample exact terrain height (R) and grass density mask (G)
+    float y = 0.0;
+    float density = 1.0;
+    if (pc.terrainParams.w > 0.5) {
+        vec2 uv = (xz - pc.terrainParams.xy) / max(pc.terrainParams.z, 1.0) + 0.5;
+        if (any(lessThan(uv, vec2(0.002))) || any(greaterThan(uv, vec2(0.998)))) return;
+        vec2 td = textureLod(terrainMap, uv, 0.0).rg;
+        y = td.r;
+        density = clamp(td.g, 0.0, 1.0);
+    }
+
+    // Natural feathered rejection on footpaths & rocky clearings (zero hard geometric mask edges)
+    if (density < 0.05) return;
+    float hRand = hash12(xz * 13.37 + vec2(float(i & 255u) * 0.013, 4.7));
+    if (hRand > density) return;
+
+    vec3 root = vec3(xz.x, y, xz.y);
+    float dist = length(root - F.camPos.xyz);
+    if (dist > pc.grassParams.w) return;
+
+    // Smooth stochastic distance thinning between fadeStart (70m) and maxDist (115m)
+    if (dist > pc.grassParams.z) {
+        float keepProb = 1.0 - smoothstep(pc.grassParams.z, pc.grassParams.w, dist);
+        if (hash12(xz * 7.91 + vec2(19.3, 3.1)) > keepProb) return;
+    }
+
+    // 6-plane frustum cull using Vulkan [0, 1] clip depth with generous +/-2.6m wind sway margin
+    vec3 sphereC = root + vec3(0.0, pc.grassParams.y * 0.5, 0.0);
+    float sphereR = pc.grassParams.y * 0.65 + 2.5;
+    mat4 mt = transpose(F.viewProj);
+    vec4 planes[6];
+    planes[0] = mt[3] + mt[0];
+    planes[1] = mt[3] - mt[0];
+    planes[2] = mt[3] + mt[1];
+    planes[3] = mt[3] - mt[1];
+    planes[4] = mt[2];
+    planes[5] = mt[3] - mt[2];
+    for (int p = 0; p < 6; ++p) {
+        float l = length(planes[p].xyz);
+        if (l > 1e-6 && (dot(planes[p].xyz, sphereC) + planes[p].w) < -sphereR * l) return;
+    }
+
+    // Pack per-blade metadata into 32-bit uint: [yaw:8 | heightNorm:8 | tintStiff:8 | leanWidth:8]
+    uint yaw8 = (s.packed0 >> 8u) & 255u;
+    float hNorm = float(s.packed0 >> 16u) / 65535.0;
+    // Slightly shorter blades along footpath & rocky margins for organic ground transition
+    hNorm *= mix(0.45, 1.0, smoothstep(0.08, 0.72, density));
+    uint h8 = clamp(uint(hNorm * 255.0 + 0.5), 0u, 255u);
+    uint tint8 = (s.packed1 >> 8u) & 255u;
+    uint width8 = (s.packed1 >> 24u) & 255u;
+    uint meta = yaw8 | (h8 << 8u) | (tint8 << 16u) | (width8 << 24u);
+
+    uint dst = atomicAdd(cmd.instanceCount, 1u);
+    if (dst < total) {
+        V[dst] = vec4(root, uintBitsToFloat(meta));
+    }
+}

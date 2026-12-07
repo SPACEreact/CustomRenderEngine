@@ -7,6 +7,8 @@
 #include "MeshletManager.hpp"
 #include "DebrisPhysics.hpp"
 #include "DestructionRenderer.hpp"
+#include "FoliageParticles.hpp"
+#include "GrassRenderer.hpp"
 #include "OidnLoader.hpp"
 #include "SmokeParticles.hpp"
 #include "scene.hpp"
@@ -90,7 +92,8 @@ private:
     VkCommandBuffer oceanCb = VK_NULL_HANDLE, simCb = VK_NULL_HANDLE;
     VkFence oceanFence = VK_NULL_HANDLE, simFence = VK_NULL_HANDLE;
     VkSampler linearRepeat, linearClamp, nearestClamp, shadowSampler;
-    Image texWhite, texFlatNormal, texDefaultORM, texMicroDetail, volumeTex, volumeDummy, lutTex;
+    Image texWhite, texFlatNormal, texDefaultORM, texMicroDetail, volumeTex, volumeDummy, lutTex, terrainMap;
+    glm::vec4 terrainParams{0.f, 0.f, 360.f, 0.f}; // xy = center XZ, z = world size, w = 1 if heightmap valid
     bool lutLoaded = false;
     Image gAlbedo, gNormal, gEmissive, gMotion, gDepth, shadowMap;
     Image aoRaw, aoTemp, volFogA, volFogB, ssgiRT, ssrRT;
@@ -150,6 +153,8 @@ private:
     DebrisPhysics physics;   // Jolt rigid-body debris + structural fracture
     DestructionRenderer destruction;
     SmokeParticles smoke;   // flipbook smoke / fire for explosion bursts (Task 5)
+    GrassRenderer grass;    // Tsushima Module 2: GPU-culled instanced pampas grass
+    FoliageParticles foliage; // Tsushima Module 3: GPU drifting maple/ginkgo leaves + wind streaks
     ImpostorRenderer impostors;
     std::vector<HeroRuntime> heroes;
     VkPipelineLayout impostorLayout = VK_NULL_HANDLE;
@@ -172,6 +177,7 @@ private:
     void bakeRipples();
     void bakeMicroDetail();
     void loadColorLut();
+    void loadTerrainMap();
     Image& texture(const std::string& path, bool srgb, Image& fallback);
     // vertexMode: 0 = no vertex buffer, 1 = position only, 2 = full Vertex
     VkPipeline createGraphicsPipeline(const std::string& vs, const std::string& fs, bool depthOnly, int vertexMode,
@@ -181,7 +187,7 @@ private:
     void dispatchOcean(const ShotDesc& shot, float oceanTime, float dtSim);
     void initDebris(const DebrisDesc& d, uint32_t offset);
     void initMicroAndSparks(const ShotDesc& shot, uint32_t offset);
-    void stepGpuParticles(const ShotDesc& shot, float tSim, float dtSim, const glm::vec3& camPos);
+    void stepGpuParticles(const ShotDesc& shot, float tSim, float dtSim, const glm::vec3& camPos, const glm::vec3& camFwd);
     void loadVolume(const std::string& name);
     void stepSim(const ShotDesc& shot, int frame, std::vector<DrawRuntime>& draws, uint32_t debrisOffset, float tSim,
                  float dtSim, float tOcean, bool firstStep, bool recordStats, bool updateOcean, const glm::vec3& camPos,

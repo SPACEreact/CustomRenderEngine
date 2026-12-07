@@ -229,7 +229,287 @@ def hero_glb(path: Path, seed: int = 21, height: float = 22.0, rings: int = 508,
     return write_glb(path, prims, mats)
 
 
-GLB_GENERATORS = {"tree": tree_glb, "hero": hero_glb, "monument": hero_glb}
+def _dilate_rgba(img: Image.Image, passes: int = 8) -> Image.Image:
+    """Bleed opaque RGB into alpha=0 pixels so bilinear filtering & BC7 mips never pull dark halos."""
+    arr = np.array(img, dtype=np.uint8)
+    rgb = arr[..., :3].astype(np.float32)
+    cov = arr[..., 3] > 20
+    for _ in range(passes):
+        if cov.all():
+            break
+        acc = np.zeros_like(rgb)
+        cnt = np.zeros(cov.shape, dtype=np.float32)
+        for dy in (-1, 0, 1):
+            for dx in (-1, 0, 1):
+                if dx == 0 and dy == 0:
+                    continue
+                sc = np.roll(np.roll(cov, dy, axis=0), dx, axis=1)
+                sr = np.roll(np.roll(rgb, dy, axis=0), dx, axis=1)
+                acc += sr * sc[..., None]
+                cnt += sc.astype(np.float32)
+        fill = (~cov) & (cnt > 0.5)
+        rgb[fill] = acc[fill] / cnt[fill, None]
+        cov = cov | fill
+    arr[..., :3] = np.clip(rgb + 0.5, 0, 255).astype(np.uint8)
+    return Image.fromarray(arr, "RGBA")
+
+
+def _draw_maple_leaf(d: ImageDraw.ImageDraw, cx: float, cy: float, radius: float, rot: float, col: tuple):
+    """Draw a crisp 5-lobed Japanese maple (Acer palmatum) star-shaped leaf silhouette."""
+    lobes = [(-1.42, 0.52), (-0.72, 0.86), (0.0, 1.08), (0.72, 0.86), (1.42, 0.52)]
+    pts = [(cx, cy)]
+    for i, (la, lr) in enumerate(lobes):
+        a_tip = rot + la
+        # Sinus notch before lobe
+        if i > 0:
+            a_mid = rot + 0.5 * (lobes[i - 1][0] + la)
+            pts.append((cx + math.cos(a_mid) * radius * 0.28, cy + math.sin(a_mid) * radius * 0.28))
+        # Left shoulder, pointed tip, right shoulder
+        pts.append((cx + math.cos(a_tip - 0.16) * radius * lr * 0.64, cy + math.sin(a_tip - 0.16) * radius * lr * 0.64))
+        pts.append((cx + math.cos(a_tip) * radius * lr, cy + math.sin(a_tip) * radius * lr))
+        pts.append((cx + math.cos(a_tip + 0.16) * radius * lr * 0.64, cy + math.sin(a_tip + 0.16) * radius * lr * 0.64))
+    d.polygon(pts, fill=col)
+    # Delicate dark stem
+    d.line([(cx, cy), (cx - math.cos(rot) * radius * 0.42, cy - math.sin(rot) * radius * 0.42)],
+           fill=(54, 24, 18, 255), width=2)
+
+
+def maple_leaf_texture_image(seed: int = 19, size: int = 512, palette: str = "crimson") -> Image.Image:
+    """512x512 RGBA alpha-masked spray of 5-lobed Japanese maple leaves with RGB dilation for clean BC7 mips."""
+    rng = np.random.default_rng(seed)
+    bg = (165, 28, 16, 0) if palette == "crimson" else (210, 145, 24, 0)
+    img = Image.new("RGBA", (size, size), bg)
+    d = ImageDraw.Draw(img)
+
+    # Fine branching dark twigs connecting leaf sprays
+    for _ in range(7):
+        x0, y0 = rng.uniform(0.25, 0.75) * size, rng.uniform(0.65, 0.92) * size
+        x1, y1 = rng.uniform(0.14, 0.86) * size, rng.uniform(0.14, 0.55) * size
+        d.line([(x0, y0), (x1, y1)], fill=(44, 24, 18, 255), width=max(2, size // 180))
+
+    # Rich painter's clusters of 96 Japanese maple leaves (deep crimson -> blazing scarlet -> fiery vermilion)
+    for _ in range(96):
+        ang_c = rng.uniform(0, 2 * math.pi)
+        rad_c = (rng.uniform(0.0, 1.0) ** 0.65) * 0.37 * size
+        cx = size * 0.5 + math.cos(ang_c) * rad_c
+        cy = size * 0.5 + math.sin(ang_c) * rad_c
+        r_leaf = rng.uniform(0.085, 0.165) * size
+        rot = rng.uniform(-math.pi, math.pi)
+        t = float(rng.uniform(0.0, 1.0))
+        if palette == "golden":
+            c = (int(195 + 55 * t), int(125 + 88 * t), int(16 + 26 * t), 255)
+        elif palette == "storm":
+            c = (int(138 + 75 * t), int(20 + 28 * t), int(18 + 18 * t), 255)
+        else:
+            # Signature Ghost of Tsushima crimson_autumn lacquer-red to sunlit vermilion
+            c = (int(148 + 98 * t), int(16 + 52 * (t ** 1.4)), int(12 + 16 * t), 255)
+        _draw_maple_leaf(d, cx, cy, r_leaf, rot, c)
+    return _dilate_rgba(img, passes=10)
+
+
+def _pine_needle_texture_image(seed: int = 23, size: int = 512) -> Image.Image:
+    """512x512 RGBA layered dark Japanese Black Pine (kuromatsu) needle pads."""
+    rng = np.random.default_rng(seed)
+    img = Image.new("RGBA", (size, size), (24, 46, 28, 0))
+    d = ImageDraw.Draw(img)
+    for _ in range(110):
+        ang_c = rng.uniform(0, 2 * math.pi)
+        rad_c = (rng.uniform(0.0, 1.0) ** 0.65) * 0.39 * size
+        cx = size * 0.5 + math.cos(ang_c) * rad_c
+        cy = size * 0.5 + math.sin(ang_c) * rad_c
+        t = float(rng.uniform(0.0, 1.0))
+        col = (int(20 + 24 * t), int(46 + 44 * t), int(26 + 24 * t), 255)
+        for _n in range(9):
+            a = rng.uniform(0, 2 * math.pi)
+            L = rng.uniform(0.06, 0.14) * size
+            d.line([(cx, cy), (cx + math.cos(a) * L, cy + math.sin(a) * L)], fill=col, width=max(3, size // 120))
+    return _dilate_rgba(img, passes=8)
+
+
+def _curved_limb(pts: list[np.ndarray], r0: float, r1: float, segments: int = 10):
+    """Build a gnarled curved branch chain through control points."""
+    parts = []
+    n = len(pts) - 1
+    for i in range(n):
+        ra = r0 + (r1 - r0) * (i / n)
+        rb = r0 + (r1 - r0) * ((i + 1) / n)
+        parts.append(oriented_cylinder(pts[i], pts[i + 1], radius=ra, segments=segments, top_radius=rb))
+    return parts
+
+
+def gen_maple_hero(path: Path, seed: int = 19, height: float = 11.2, palette: str = "crimson") -> Path:
+    """Hero wind-sculpted gnarled Japanese maple (Acer palmatum): twisted trunk, cantilevered spreading boughs,
+    and flat-layered cloud-pad crimson leaf clusters with negative-space windows for volumetric god rays."""
+    rng = np.random.default_rng(seed)
+    wood = []
+
+    # 1. Twisted wind-sculpted trunk leaning gently downwind (+X) with root buttresses gripping the rocky rise
+    trunk_pts = [
+        np.array([0.0, -0.45, 0.0]),
+        np.array([0.28, height * 0.14, 0.18]),
+        np.array([0.65, height * 0.30, 0.05]),
+        np.array([0.42, height * 0.46, -0.22]),
+        np.array([0.82, height * 0.60, -0.08]),
+    ]
+    wood += _curved_limb(trunk_pts, 0.56, 0.25, segments=12)
+    # 5 gnarled surface root buttresses
+    for k in range(5):
+        a = k * (2 * math.pi / 5.0) + rng.uniform(-0.25, 0.25)
+        r_pts = [
+            np.array([math.cos(a) * 0.28, height * 0.08, math.sin(a) * 0.28]),
+            np.array([math.cos(a) * 1.15, 0.12, math.sin(a) * 1.15]),
+            np.array([math.cos(a) * 2.10, -0.48, math.sin(a) * 2.10]),
+        ]
+        wood += _curved_limb(r_pts, 0.24, 0.07, segments=7)
+
+    # 2. Iconic asymmetric cantilevered boughs reaching toward the Torii (-X) and sweeping downwind (+X)
+    bough_specs = [
+        # (start_idx, azimuth_rad, reach_m, rise_m, r0)
+        (2, math.pi * 0.96, 6.2, 2.2, 0.24),   # dramatic low sweeping arm reaching toward Torii gate!
+        (3, math.pi * 0.18, 6.6, 2.8, 0.23),   # main wind-swept downwind bough (+X)
+        (3, -math.pi * 0.42, 5.4, 3.0, 0.21),  # rear-right bough
+        (4, math.pi * 0.62, 5.2, 3.3, 0.20),   # upper-left crown bough
+        (4, -math.pi * 0.08, 5.8, 3.6, 0.19),  # upper-right apex bough
+        (4, -math.pi * 0.80, 4.6, 3.4, 0.18),  # back-left crown bough
+    ]
+    pad_centers: list[tuple[np.ndarray, float]] = []
+    for idx, az, reach, rise, r0 in bough_specs:
+        p0 = trunk_pts[idx].copy()
+        d_xz = np.array([math.cos(az), 0.0, math.sin(az)])
+        perp = np.array([-d_xz[2], 0.0, d_xz[0]])
+        p1 = p0 + d_xz * (reach * 0.38) + perp * rng.uniform(-0.5, 0.5) + np.array([0.0, rise * 0.42, 0.0])
+        p2 = p0 + d_xz * (reach * 0.74) + perp * rng.uniform(-0.6, 0.6) + np.array([0.0, rise * 0.85, 0.0])
+        p3 = p0 + d_xz * reach + np.array([0.0, rise, 0.0])
+        wood += _curved_limb([p0, p1, p2, p3], r0, 0.045, segments=8)
+        pad_centers.append((p3, 2.35))
+        # Forked secondary limbs forming horizontal Japanese tamamono foliage strata
+        for fork_s in (-1.0, 1.0):
+            fa = az + fork_s * rng.uniform(0.38, 0.68)
+            fd = np.array([math.cos(fa), 0.0, math.sin(fa)])
+            fp1 = p1 + fd * rng.uniform(1.8, 2.8) + np.array([0.0, rng.uniform(0.6, 1.4), 0.0])
+            fp2 = p2 + fd * rng.uniform(1.6, 2.6) + np.array([0.0, rng.uniform(0.4, 1.1), 0.0])
+            wood += _curved_limb([p1, fp1], r0 * 0.58, 0.035, segments=6)
+            wood += _curved_limb([p2, fp2], r0 * 0.45, 0.030, segments=6)
+            pad_centers.append((fp1, 1.85))
+            pad_centers.append((fp2, 1.75))
+
+    wp, wn, wu, wi = merge(*wood)
+    wu = wu * [1.5, 4.0]
+
+    # 3. Layered cloud-pad crimson maple leaf cards (~2,600 cards = 5,200 tris) leaving dramatic sun-beam windows
+    P, N, U, I = [], [], [], []
+    canopy_mid = np.array([0.6, height * 0.72, 0.0])
+    cards_per_pad = 145
+    for pad_c, pad_r in pad_centers:
+        for _ in range(cards_per_pad):
+            # Flattened horizontal cloud pad ellipsoid (radius_xz = pad_r, radius_y = pad_r * 0.42)
+            v = rng.normal(size=3)
+            v /= max(np.linalg.norm(v), 1e-6)
+            rr = (rng.uniform(0.18, 1.0) ** 0.55)
+            c = pad_c + np.array([v[0] * pad_r, v[1] * pad_r * 0.42, v[2] * pad_r]) * rr
+            out = c - canopy_mid
+            out /= max(np.linalg.norm(out), 1e-6)
+            # Soft spherical-upward canopy shading normals (classic stylized painterly foliage lighting!)
+            nrm = out * 0.58 + np.array([0.0, 0.42, 0.0])
+            nrm /= max(np.linalg.norm(nrm), 1e-6)
+            s = rng.uniform(0.72, 1.28)
+            # Isotropic 3D card orientation decoupled from spherical shading normal so silhouette
+            # cards never collapse edge-on into slivers during low hero close-ups!
+            card_n = rng.normal(size=3)
+            card_n /= max(np.linalg.norm(card_n), 1e-6)
+            ax = rng.normal(size=3)
+            ax -= card_n * ax.dot(card_n)
+            ax /= max(np.linalg.norm(ax), 1e-6)
+            ay = np.cross(card_n, ax)
+            base = len(P)
+            for du, dv in ((-1, -1), (1, -1), (1, 1), (-1, 1)):
+                P.append(c + (ax * du + ay * dv) * s * 0.5)
+                N.append(nrm)
+                U.append(((du + 1) * 0.5, (1 - dv) * 0.5))
+            I += [(base, base + 1, base + 2), (base, base + 2, base + 3)]
+
+    leaf_img = maple_leaf_texture_image(seed=seed, size=512, palette=palette)
+    prims = [
+        {"pos": wp, "nrm": wn, "uv": wu, "idx": wi, "material": 0},
+        {"pos": np.array(P), "nrm": np.array(N), "uv": np.array(U), "idx": np.array(I), "material": 1},
+    ]
+    mats = [
+        {"name": "maple_bark", "base_color": (0.16, 0.12, 0.10, 1.0), "roughness": 0.90},
+        {"name": "maple_leaves", "base_color": (1.0, 1.0, 1.0, 1.0), "roughness": 0.62,
+         "texture_png": _png(leaf_img), "alpha_mask": True, "double_sided": True},
+    ]
+    return write_glb(path, prims, mats)
+
+
+def gen_japanese_pine(path: Path, seed: int = 23, height: float = 13.5) -> Path:
+    """Wind-sculpted dark Japanese Black Pine (kuromatsu) for distant ridge octahedral impostor forests."""
+    rng = np.random.default_rng(seed)
+    trunk_pts = [
+        np.array([0.0, -0.4, 0.0]),
+        np.array([0.22, height * 0.30, 0.12]),
+        np.array([-0.14, height * 0.62, -0.10]),
+        np.array([0.18, height * 0.88, 0.05]),
+    ]
+    wood = _curved_limb(trunk_pts, 0.42, 0.10, segments=8)
+    pads = [(trunk_pts[-1] + np.array([0.0, 0.9, 0.0]), 2.6)]
+    for k in range(11):
+        u = 0.36 + 0.56 * (k / 10.0)
+        a = k * 2.39996 + rng.uniform(-0.2, 0.2)
+        reach = height * (0.34 - 0.16 * (k / 10.0))
+        p0 = np.array([0.0, height * u, 0.0])
+        p1 = p0 + np.array([math.cos(a) * reach, rng.uniform(-0.3, 0.6), math.sin(a) * reach])
+        wood += _curved_limb([p0, p1], 0.14, 0.035, segments=6)
+        pads.append((p1 + np.array([0.0, 0.35, 0.0]), 2.2 - 0.7 * (k / 10.0)))
+    wp, wn, wu, wi = merge(*wood)
+
+    P, N, U, I = [], [], [], []
+    crown_c = np.array([0.0, height * 0.68, 0.0])
+    for pc, pr in pads:
+        for _ in range(210):
+            v = rng.normal(size=3)
+            v /= max(np.linalg.norm(v), 1e-6)
+            c = pc + np.array([v[0] * pr, v[1] * pr * 0.34, v[2] * pr]) * (rng.uniform(0.15, 1.0) ** 0.55)
+            out = c - crown_c
+            out /= max(np.linalg.norm(out), 1e-6)
+            nrm = out * 0.65 + np.array([0.0, 0.35, 0.0])
+            nrm /= max(np.linalg.norm(nrm), 1e-6)
+            s = rng.uniform(0.85, 1.45)
+            ax = rng.normal(size=3); ax -= nrm * ax.dot(nrm); ax /= max(np.linalg.norm(ax), 1e-6)
+            ay = np.cross(nrm, ax)
+            base = len(P)
+            for du, dv in ((-1, -1), (1, -1), (1, 1), (-1, 1)):
+                P.append(c + (ax * du + ay * dv) * s * 0.5)
+                N.append(nrm)
+                U.append(((du + 1) * 0.5, (1 - dv) * 0.5))
+            I += [(base, base + 1, base + 2), (base, base + 2, base + 3)]
+
+    prims = [
+        {"pos": wp, "nrm": wn, "uv": wu, "idx": wi, "material": 0},
+        {"pos": np.array(P), "nrm": np.array(N), "uv": np.array(U), "idx": np.array(I), "material": 1},
+    ]
+    mats = [
+        {"name": "pine_bark", "base_color": (0.16, 0.12, 0.09, 1.0), "roughness": 0.92},
+        {"name": "pine_needles", "base_color": (1.0, 1.0, 1.0, 1.0), "roughness": 0.80,
+         "texture_png": _png(_pine_needle_texture_image(seed)), "alpha_mask": True, "double_sided": True},
+    ]
+    return write_glb(path, prims, mats)
+
+
+def gen_autumn_maple(path: Path, seed: int = 29, height: float = 10.2) -> Path:
+    """Vibrant crimson/vermilion autumn hill maple for distant ridge octahedral impostor forests."""
+    return gen_maple_hero(path, seed=seed, height=height, palette="crimson")
+
+
+GLB_GENERATORS = {
+    "tree": tree_glb,
+    "hero": hero_glb,
+    "monument": hero_glb,
+    "maple_hero": gen_maple_hero,
+    "maple": gen_maple_hero,
+    "autumn_maple": gen_autumn_maple,
+    "japanese_pine": gen_japanese_pine,
+    "pine": gen_japanese_pine,
+}
 
 
 def generate_glb(generator: str, out_path: Path, seed: int = 1) -> Path:

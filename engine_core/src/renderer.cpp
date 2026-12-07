@@ -203,6 +203,8 @@ Renderer::~Renderer() {
     impostors.destroy(vk);
     ibl.destroy(vk);
     smoke.destroy(vk);
+    grass.destroy(vk);
+    foliage.destroy(vk);
     destruction.destroy(vk);
     for (auto& h : heroes) {
         MeshletManager::destroy(vk, h.gpu);
@@ -220,7 +222,7 @@ Renderer::~Renderer() {
     vk.destroyBuffer(oceanGrid.ibo);
     for (auto& [k, t] : textures) vk.destroyImage(t);
     for (Image* i : {&texWhite, &texFlatNormal, &texDefaultORM, &texMicroDetail, &volumeTex, &volumeDummy, &lutTex,
-                     &gAlbedo, &gNormal, &gEmissive, &gMotion, &gDepth, &shadowMap,
+                     &terrainMap, &gAlbedo, &gNormal, &gEmissive, &gMotion, &gDepth, &shadowMap,
                      &aoRaw, &aoTemp, &volFogA, &volFogB, &ssgiRT, &ssrRT,
                      &hdrA, &hdrB, &accumHdr, &halA, &halB, &tileMax, &ldr, &oceanDisp, &oceanNormal,
                      &oceanDispB, &oceanNormalB, &rippleTex})
@@ -606,6 +608,46 @@ void Renderer::loadColorLut() {
     vk.uploadImage(lutTex, data.data(), data.size() * sizeof(uint16_t), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
 }
 
+void Renderer::loadTerrainMap() {
+    terrainParams = glm::vec4(scene.terrainMap.center.x, scene.terrainMap.center.y,
+                              std::max(scene.terrainMap.size, 1.f), 0.f);
+    if (!scene.terrainMap.path.empty()) {
+        fs::path p = fs::path(scene.terrainMap.path).is_absolute() ? fs::path(scene.terrainMap.path)
+                                                                   : fs::path(opt.root) / scene.terrainMap.path;
+        std::ifstream f(p, std::ios::binary);
+        struct HmapHeader {
+            char magic[4];
+            uint32_t w, h;
+            float size, cx, cz, minY, maxY;
+        };
+        static_assert(sizeof(HmapHeader) == 32, "HmapHeader must be 32 bytes");
+        HmapHeader hdr{};
+        if (f && f.read(reinterpret_cast<char*>(&hdr), sizeof(hdr)) && std::memcmp(hdr.magic, "HMAP", 4) == 0 &&
+            hdr.w >= 2 && hdr.w <= 4096 && hdr.h >= 2 && hdr.h <= 4096) {
+            const size_t bytes = (size_t)hdr.w * hdr.h * 4;
+            std::vector<uint8_t> raw(bytes);
+            if (f.read(reinterpret_cast<char*>(raw.data()), (std::streamsize)bytes)) {
+                terrainMap = vk.createImage({hdr.w, hdr.h, 1}, VK_FORMAT_R16G16_SFLOAT,
+                                            VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+                                            VK_IMAGE_TYPE_2D, 1, "material_textures");
+                vk.uploadImage(terrainMap, raw.data(), bytes, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+                terrainParams = glm::vec4(hdr.cx, hdr.cz, std::max(hdr.size, 1.f), 1.f);
+                std::printf("[engine] terrain heightmap: %s (%ux%u RG16F, %.0fm, y=[%.1f..%.1f], %.2f MB)\n",
+                            p.string().c_str(), hdr.w, hdr.h, hdr.size, hdr.minY, hdr.maxY,
+                            (double)bytes / 1048576.0);
+                return;
+            }
+        }
+        std::fprintf(stderr, "[engine] warning: failed to load terrain heightmap %s (using flat fallback)\n",
+                     p.string().c_str());
+    }
+    uint16_t dummy[2] = {floatToHalf(0.f), floatToHalf(1.f)};
+    terrainMap = vk.createImage({1, 1, 1}, VK_FORMAT_R16G16_SFLOAT,
+                                VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+                                VK_IMAGE_TYPE_2D, 1, "material_textures");
+    vk.uploadImage(terrainMap, dummy, sizeof(dummy), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+}
+
 void Renderer::loadAssets() {
     // Only assets referenced by the manifest are loaded: the script decides the GPU budget.
     for (auto& [name, path] : scene.meshes) {
@@ -642,6 +684,7 @@ void Renderer::loadAssets() {
     if (!scene.hdri.empty()) hdri = (fs::path(scene.hdri).is_absolute() ? fs::path(scene.hdri) : fs::path(opt.root) / scene.hdri).string();
     ibl.init(vk, hdri, scene.hdriRange, 0.f, opt.shaderDir);   // per-shot rotation is applied at lookup
     destruction.loadFracturedAssets(vk, scene, opt.root);
+    loadTerrainMap();
 }
 
 VkPipeline Renderer::createGraphicsPipeline(const std::string& vsName, const std::string& fsName, bool depthOnly,
@@ -976,6 +1019,38 @@ void Renderer::createPipelines() {
     smoke.init(vk, opt.root, scene.flipbooks, opt.shaderDir,
                {&gDepth, &hdrA, &ibl.irradiance.img, &shadowMap, nearestClamp, linearClamp, ibl.cubeSampler, shadowSampler,
                 ubo.buffer, frameLayout, frameSet, W, H});
+    {
+        VkFormat gFormats[4] = {gAlbedo.format, gNormal.format, gEmissive.format, gMotion.format};
+        GrassRenderer::InitInfo gi{};
+        gi.desc = &scene.grass;
+        gi.gbufferFormats = gFormats;
+        gi.depthFormat = gDepth.format;
+        gi.frameLayout = frameLayout;
+        gi.frameSet = frameSet;
+        gi.uboBuffer = ubo.buffer;
+        gi.terrainView = terrainMap.view;
+        gi.linearClamp = linearClamp;
+        gi.terrainParams = terrainParams;
+        gi.shaderDir = opt.shaderDir;
+        grass.init(vk, gi);
+
+        FoliageParticles::InitInfo fi{};
+        fi.desc = &scene.foliageParticles;
+        fi.hdrFormat = hdrA.format;
+        fi.depthFormat = gDepth.format;
+        fi.frameLayout = frameLayout;
+        fi.frameSet = frameSet;
+        fi.uboBuffer = ubo.buffer;
+        fi.terrainView = terrainMap.view;
+        fi.linearClamp = linearClamp;
+        fi.shadowView = shadowMap.view;
+        fi.shadowSampler = shadowSampler;
+        fi.irradianceView = ibl.irradiance.img.view;
+        fi.cubeSampler = ibl.cubeSampler;
+        fi.terrainParams = terrainParams;
+        fi.shaderDir = opt.shaderDir;
+        foliage.init(vk, fi);
+    }
 }
 
 // ============================================================================ geometry scaling
@@ -1235,6 +1310,42 @@ void Renderer::setupShot(const ShotDesc& shot, std::vector<DrawRuntime>& draws, 
     shotOceanTime = (float)shot.startFrame / (float)scene.fps;
     shotIblReady = false;
 
+    // Seed FrameUBO wind & Tsushima style fields BEFORE prewarm/pre-roll so FoliageParticles compute sees exact wind
+    // on both frame 0 and --workers 2 pre-roll frames (when outputFrame == false skips the full UBO write).
+    if (ubo.mapped) {
+        auto* u = reinterpret_cast<FrameUBO*>(ubo.mapped);
+        glm::vec3 wDir = scene.wind.specified
+                             ? scene.wind.dir
+                             : (shot.ocean.enabled ? glm::vec3(shot.ocean.windDir.x, 0.f, shot.ocean.windDir.y)
+                                                   : scene.wind.dir);
+        float wLen = glm::length(wDir);
+        wDir = wLen > 1e-4f ? (wDir / wLen) : glm::vec3(0.85f, 0.f, 0.52f);
+        float wSpeed = scene.wind.specified ? scene.wind.speed
+                                            : (shot.ocean.enabled ? shot.ocean.windSpeed : scene.wind.speed);
+        u->windParamsA = glm::vec4(wDir, wSpeed);
+        u->windParamsB = glm::vec4(scene.wind.gustSpeed, scene.wind.gustFreq, scene.wind.gustStrength,
+                                   scene.wind.foliageSway);
+        u->tsushimaStyle = glm::vec4((float)scene.renderStyle, scene.look.painterlyStrength,
+                                     scene.look.godraySteps, scene.look.fogMidDist);
+        u->tsushimaFog = glm::vec4(scene.look.distantSilhouetteColor, scene.look.distantSilhouetteStrength);
+    }
+
+    // Tsushima Module 3: deterministic leaf reset + 1.2s streamline warm-up so leaves swirl naturally from frame 0
+    if (foliage.enabled()) {
+        CameraState c0 = evalCamera(shot, 0.f);
+        glm::vec3 f0 = glm::length(c0.target - c0.pos) > 1e-4f ? glm::normalize(c0.target - c0.pos) : glm::vec3(0.f, 0.f, -1.f);
+        foliage.reset(vk, c0.pos, f0, 0x54535533u + (uint32_t)shot.camSeed * 7919u);
+        vk.beginCommandBuffer(simCb);
+        for (int k = 0; k < 24; ++k) {
+            foliage.step(simCb, -1.2f + (float)k * 0.05f, 0.05f, c0.pos, f0);
+            VkCore::memoryBarrier(simCb, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_WRITE_BIT,
+                                  VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT,
+                                  VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT);
+        }
+        vk.submitWithFence(simCb, simFence);
+        vk.waitFence(simFence);
+    }
+
     // Register camera fly-through spline corridor so prewarm & slow-mo keep debris clear of the near-plane
     if (shot.camClearance > 0.f && !shot.camKeys.empty()) {
         constexpr int kSamples = 64;
@@ -1273,8 +1384,10 @@ void Renderer::setupShot(const ShotDesc& shot, std::vector<DrawRuntime>& draws, 
                                 shot.ocean.enabled, /*isPrewarm=*/true);
                 physics.write(&inst[debrisOffset].model);
             }
-            stepGpuParticles(shot, shotSimTime, preDt, glm::vec3(1e6f));
-            stepCameraSpring(shot, shotSimTime, preDt, evalCamera(shot, 0.f).pos);
+            CameraState cPre = evalCamera(shot, 0.f);
+            glm::vec3 fPre = glm::length(cPre.target - cPre.pos) > 1e-4f ? glm::normalize(cPre.target - cPre.pos) : glm::vec3(0.f, 0.f, -1.f);
+            stepGpuParticles(shot, shotSimTime, preDt, glm::vec3(1e6f), fPre);
+            stepCameraSpring(shot, shotSimTime, preDt, cPre.pos);
         }
         for (auto& r : draws)
             for (size_t i = 0; i < r.base.size(); ++i) {
@@ -1402,8 +1515,9 @@ void Renderer::initMicroAndSparks(const ShotDesc& shot, uint32_t offset) {
     }
 }
 
-void Renderer::stepGpuParticles(const ShotDesc& shot, float tSim, float dtSim, const glm::vec3& camPos) {
-    if (microDebrisCount == 0 && sparkCount == 0) return;
+void Renderer::stepGpuParticles(const ShotDesc& shot, float tSim, float dtSim, const glm::vec3& camPos,
+                                const glm::vec3& camFwd) {
+    if (microDebrisCount == 0 && sparkCount == 0 && !foliage.enabled()) return;
     vk.beginCommandBuffer(simCb);
     if (microDebrisCount > 0) {
         struct {
@@ -1427,6 +1541,10 @@ void Renderer::stepGpuParticles(const ShotDesc& shot, float tSim, float dtSim, c
         sparkSim.bind(simCb);
         vkCmdPushConstants(simCb, sparkSim.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(spc), &spc);
         vkCmdDispatch(simCb, groups(sparkCount, 64), 1, 1);
+    }
+    if (foliage.enabled()) {
+        glm::vec3 fCam = (glm::dot(camPos, camPos) < 1e10f) ? camPos : evalCamera(shot, 0.f).pos;
+        foliage.step(simCb, tSim, dtSim, fCam, camFwd);
     }
     VkCore::memoryBarrier(simCb, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_WRITE_BIT,
                           VK_PIPELINE_STAGE_2_HOST_BIT | VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT,
@@ -1649,7 +1767,7 @@ void Renderer::stepSim(const ShotDesc& shot, int frame, std::vector<DrawRuntime>
             std::printf("[debris] t=%.2f active=%d air=%d water=%d meanY=%.2f\n", tSim, n, air, waterCnt, n ? ym / n : 0.0);
         }
     }
-    stepGpuParticles(shot, tSim, dtSim, camPos);
+    stepGpuParticles(shot, tSim, dtSim, camPos, camFwd);
     stepCameraSpring(shot, tSim, dtSim, camPos);
 }
 
@@ -2157,6 +2275,8 @@ void Renderer::renderFrame(const ShotDesc& shot, int frame, std::vector<DrawRunt
                                   VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT | VK_PIPELINE_STAGE_2_HOST_BIT,
                                   VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT | VK_ACCESS_2_HOST_READ_BIT);
         }
+        // Tsushima Module 2: GPU frustum + terrain density cull for 196,608 pampas grass blades
+        if (grass.enabled()) grass.cull(cb);
 
         auto drawScene = [&](bool shadowPass) {
             VkDescriptorSet sets[3] = {frameSet, VK_NULL_HANDLE, instanceSet};
@@ -2306,6 +2426,9 @@ void Renderer::renderFrame(const ShotDesc& shot, int frame, std::vector<DrawRunt
                 vkCmdBindIndexBuffer(cb, oceanGrid.ibo.buffer, 0, VK_INDEX_TYPE_UINT32);
                 vkCmdDrawIndexed(cb, oceanGrid.indexCount, 1, 0, 0, 0);
             }
+            if (!shadowPass && grass.enabled()) {
+                grass.draw(cb, tOcean, std::max(0.f, tOcean - dtSim));
+            }
             // octahedral impostors last: their pipeline layout differs, so set 0 is rebound here
             if (!impostors.empty()) {
                 vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, shadowPass ? impostorShadowPipe : impostorPipe);
@@ -2454,6 +2577,11 @@ void Renderer::renderFrame(const ShotDesc& shot, int frame, std::vector<DrawRunt
             vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, sparkPipeLayout, 0, 2, sSets, 0, nullptr);
             vkCmdDraw(cb, 6, sparkCount, 0, 0);
             vkCmdEndRendering(cb);
+            fullBarrier(cb);
+        }
+        // Tsushima Module 3: 16,384 GPU drifting maple/ginkgo leaves + sunlit pollen + guiding wind streaks
+        if (foliage.enabled()) {
+            foliage.draw(cb, hdrA.view, gDepth.view, W, H, tSim);
             fullBarrier(cb);
         }
         // Module 3: 1-Bounce Stochastic SSGI (after Lighting + Volume + Smoke + Sparks so fire & embers bounce GI!)

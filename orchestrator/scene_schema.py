@@ -14,7 +14,10 @@ from pathlib import Path
 
 CAMERA_MOVES = ["static", "dolly_in", "dolly_out", "orbit", "crane_up", "crane_down", "pan_left",
                 "pan_right", "tracking", "flyover", "push_in_low", "reveal", "through_fleet",
-                "through_breach", "mast_orbit", "through_bridge", "low_debris_glide", "through_debris"]
+                "through_breach", "mast_orbit", "through_bridge", "low_debris_glide", "through_debris",
+                "pampas_glide"]
+RENDER_STYLES = ["realistic", "tsushima"]
+BIOMES = ["", "crimson_autumn", "golden_temple", "storm_duel"]
 
 
 @lru_cache(maxsize=1)
@@ -36,7 +39,8 @@ TAGS = ["foliage", "background_prop", "hero", "destructible"]
 FRACTURE_STYLES = ["auto", "wood", "ship", "stone", "masonry", "bridge", "metal"]
 DESTRUCTION_KINDS = ["shatter", "split", "collapse", "dismast", "breach", "dent", "crush"]
 DESTRUCTION_REGIONS = ["center", "midships", "bow", "stern", "mast", "center_span", "pier", "top", "base", "left", "right"]
-DEFAULT_TAGS = {"tree": ["foliage"], "bush": ["foliage"], "monument": ["hero"]}
+DEFAULT_TAGS = {"tree": ["foliage"], "bush": ["foliage"], "monument": ["hero"],
+                "japanese_pine": ["foliage"], "pine": ["foliage"], "autumn_maple": ["foliage"]}
 MAX_ELEMENT_COUNT = 100000
 MUSIC_MOODS = ["ominous", "tense", "epic", "calm", "hopeful", "melancholic"]
 BEDS = ["ocean", "wind", "rain"]
@@ -57,6 +61,8 @@ def _obj(props: dict) -> dict:
 
 SCENE_SCHEMA = _obj({
     "title": _str,
+    "render_style": _enum(RENDER_STYLES),
+    "biome": _enum(BIOMES),
     "fps": _int,
     "width": _int,
     "height": _int,
@@ -101,7 +107,7 @@ SCENE_SCHEMA = _obj({
     "audio": _obj({"mood": _enum(MUSIC_MOODS), "beds": {"type": "array", "items": _enum(BEDS)},
                    "user_file": _str}),
     "post": _obj({"grade": _enum(GRADES), "look": _str, "vignette": _num, "grain": _num, "letterbox": _bool,
-                  "fade_in": _num, "fade_out": _num, "title_card": _str}),
+                  "no_overlays": _bool, "fade_in": _num, "fade_out": _num, "title_card": _str}),
 })
 
 DEFAULT_DESTRUCTION_EVENT = {
@@ -125,10 +131,11 @@ DEFAULT_SHOT = {
     "audio_cues": [], "overlay_text": "",
 }
 DEFAULT_SCENE = {
-    "title": "untitled", "fps": 24, "width": 960, "height": 540, "shots": [], "assets": [],
+    "title": "untitled", "render_style": "realistic", "biome": "",
+    "fps": 24, "width": 960, "height": 540, "shots": [], "assets": [],
     "audio": {"mood": "ominous", "beds": [], "user_file": ""},
     "post": {"grade": "teal_orange", "look": "", "vignette": 0.35, "grain": 0.04, "letterbox": True,
-             "fade_in": 0.6, "fade_out": 1.0, "title_card": ""},
+             "no_overlays": False, "fade_in": 0.6, "fade_out": 1.0, "title_card": ""},
 }
 
 
@@ -164,6 +171,10 @@ def slug(s: str) -> str:
 def normalize_scene(scene: dict) -> dict:
     """Fill defaults, clamp ranges, coerce enums and make every referenced asset exist."""
     out = _merge(DEFAULT_SCENE, scene)
+    out["render_style"] = _pick(out.get("render_style"), RENDER_STYLES, "realistic")
+    out["biome"] = _pick(out.get("biome"), BIOMES, "")
+    if out["render_style"] == "tsushima" and not out["biome"]:
+        out["biome"] = "crimson_autumn"
     out["fps"] = max(1, min(out["fps"], 120))
     out["width"] = max(64, min(out["width"], 7680)) // 2 * 2
     out["height"] = max(64, min(out["height"], 4320)) // 2 * 2
@@ -290,7 +301,9 @@ def normalize_scene(scene: dict) -> dict:
                     "lighthouse": "painted", "ship": "wood", "tree": "foliage", "buoy": "red_paint",
                     "terrain": "rock", "sphere": "metal", "galleon": "dark_wood",
                     "galleon_sails": "canvas", "splinter": "raw_wood", "monument": "stone",
-                    "bridge": "concrete", "wall": "stone"}
+                    "bridge": "concrete", "wall": "stone",
+                    "torii": "vermilion_wood", "maple": "maple_bark", "tsushima_terrain": "tsushima_meadow",
+                    "japanese_pine": "foliage", "pine": "foliage", "autumn_maple": "foliage"}
     default_interior = {"galleon": "raw_wood", "ship": "raw_wood", "crate": "raw_wood",
                         "bridge": "concrete", "wall": "stone", "pillar": "concrete",
                         "lighthouse": "stone", "monument": "stone", "rock": "rock", "sphere": "metal"}
@@ -312,4 +325,7 @@ def normalize_scene(scene: dict) -> dict:
     out["assets"] = list(assets.values())
     if isinstance(scene.get("look"), dict):
         out["look"] = copy.deepcopy(scene["look"])
+    for extra_k in ("tsushima_overrides",):
+        if isinstance(scene.get(extra_k), dict):
+            out[extra_k] = copy.deepcopy(scene[extra_k])
     return out

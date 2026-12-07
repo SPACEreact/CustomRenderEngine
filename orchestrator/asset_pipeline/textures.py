@@ -246,9 +246,13 @@ PRESETS = {
     "foliage":   ((0.12, 0.28, 0.09), (0.04, 0.14, 0.04), (0.68, 0.92), 0.0,  3.0, "fbm"),
     "glass":     ((0.84, 0.90, 0.95), (0.68, 0.77, 0.85), (0.05, 0.15), 0.0,  0.5, "fbm"),
     "canvas":    ((0.58, 0.54, 0.46), (0.32, 0.29, 0.24), (0.80, 0.96), 0.0,  2.2, "canvas"),
-    "raw_wood":  ((0.72, 0.43, 0.20), (0.44, 0.23, 0.09), (0.58, 0.84), 0.0,  3.4, "wood"),
-    "dark_wood": ((0.22, 0.14, 0.07), (0.08, 0.05, 0.025), (0.52, 0.82), 0.0, 4.4, "planks"),
-    "emissive":  ((1.00, 0.85, 0.55), (0.90, 0.70, 0.40), (0.45, 0.60), 0.0,  0.5, "fbm"),
+    "raw_wood":        ((0.72, 0.43, 0.20), (0.44, 0.23, 0.09), (0.58, 0.84), 0.0,  3.4, "wood"),
+    "dark_wood":       ((0.22, 0.14, 0.07), (0.08, 0.05, 0.025), (0.52, 0.82), 0.0, 4.4, "planks"),
+    "vermilion_wood":  ((0.56, 0.09, 0.04), (0.14, 0.07, 0.04), (0.46, 0.86), 0.0,  4.0, "vermilion_wood"),
+    "mossy_stone":     ((0.24, 0.25, 0.22), (0.09, 0.13, 0.07), (0.76, 0.96), 0.0,  6.2, "mossy_stone"),
+    "tsushima_meadow": ((0.22, 0.20, 0.10), (0.09, 0.09, 0.05), (0.82, 0.97), 0.0,  3.4, "fbm"),
+    "maple_bark":      ((0.18, 0.13, 0.10), (0.07, 0.06, 0.05), (0.74, 0.95), 0.0,  5.2, "wood"),
+    "emissive":        ((1.00, 0.85, 0.55), (0.90, 0.70, 0.40), (0.45, 0.60), 0.0,  0.5, "fbm"),
 }
 
 
@@ -271,6 +275,20 @@ def generate_material(material: str, out_dir: Path, mat_id: str, size: int = 102
 
     if pattern == "wood":
         h, mask = _grain_wood(size, seed)
+    elif pattern == "vermilion_wood":
+        # Peeled aged vermilion shrine lacquer revealing dark weathered cedar grain underneath
+        wh, wm = _grain_wood(size, seed)
+        peel_n = tileable_noise(size, 1.7, seed + 41) * 0.65 + tileable_noise(size, 0.95, seed + 59) * 0.35
+        lacquer = np.clip((peel_n - 0.28) / 0.24, 0.0, 1.0)
+        h = np.clip(wh * 0.78 + lacquer * 0.22, 0.0, 1.0)
+        mask = np.clip(lacquer * (0.76 + 0.24 * wm), 0.0, 1.0)
+        cavity = np.clip((1.0 - lacquer) * 0.45, 0.0, 1.0)
+    elif pattern == "mossy_stone":
+        sh, sm, cavity = _stone_pattern(size, seed, craggy=True)
+        moss_n = tileable_noise(size, 1.6, seed + 71)
+        moss = np.clip((moss_n - 0.52 + cavity * 0.45) / 0.30, 0.0, 1.0)
+        h = np.clip(sh + moss * 0.08, 0.0, 1.0)
+        mask = np.clip(sm * (1.0 - moss * 0.85), 0.0, 1.0)
     elif pattern == "planks":
         h, mask, cavity = _planks(size, seed)
     elif pattern == "stone":

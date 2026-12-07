@@ -1,0 +1,22 @@
+TITLE: Tsushima Test V1
+RENDER STYLE: tsushima
+BIOME: crimson_autumn
+LOOK: crimson_autumn
+OVERLAYS: none
+AUDIO: calm score, wind
+RESOLUTION: 1280x720
+FPS: 24
+SUBFRAMES: 8
+SHUTTER: 180
+WIND: 0.96, 0.28, speed=9.5, gust=1.4
+GRASS: 196608
+LEAVES: 16384
+ASSET: japanese_pine = tag: foliage
+ASSET: autumn_maple = tag: foliage
+
+SHOT 1 - EXT. TSUSHIMA AUTUMN RIDGE - GOLDEN HOUR
+DURATION: 5.0s
+LENS: 35mm f/2.0
+CAMERA: pampas glide toward the torii and crimson maple, wide
+LIGHTING: golden hour
+A slow, low-angle gliding dolly skims just above a vast field of tall silver-gold pampas grass rolling in wind gusts toward a weathered wooden Torii gate and a lone gnarled crimson maple tree perched on a rise of mossy boulders. Low golden-hour sunlight pours through the maple branches in volumetric god rays, illuminating thousands of swirling crimson maple leaves and glowing pampas grass tips against cool slate-indigo Japanese pine and autumn maple ridge forests.

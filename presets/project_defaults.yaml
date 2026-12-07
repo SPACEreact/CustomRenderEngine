@@ -18,6 +18,7 @@ post:
   upscale_filter: "lanczos_cas"  # lanczos_cas | lanczos | zscale | none
   crf: 18                        # libx264 CRF (16 = high-bitrate cinema mastering, 18 = standard)
   x264_preset: "medium"          # libx264 speed/quality preset (medium, slow, fast)
+  no_overlays: false             # Suppress FFmpeg drawtext overlays, title cards, and watermarks
 
 look:
   preset: ""                     # Default look preset name/path ("" = scene/mood default)

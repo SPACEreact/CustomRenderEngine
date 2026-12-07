@@ -68,6 +68,7 @@ def load_project_defaults(root: Path, config_path: Path | None = None) -> dict:
             "upscale_filter": "lanczos_cas",
             "crf": 18,
             "x264_preset": "medium",
+            "no_overlays": False,
         },
         "look": {"preset": "", "overrides": []},
         "pipeline": {"overlap_audio": True, "cpu_asset_workers": 0},
@@ -324,7 +325,12 @@ def estimate_scene_vram_mb(manifest: dict, scale: float = 1.0, readback_slots: i
     frac_mb = len(manifest.get("fractured_assets") or []) * 10.0
     imp_mb = len(manifest.get("impostors") or []) * 18.0
     hero_mb = len(manifest.get("hero_meshes") or []) * 30.0
-    est = max(180.0, rt_mb + mat_mb + flip_mb + hdri_mb + mesh_mb + frac_mb + imp_mb + hero_mb)
+    tsushima_mb = 30.0 if (
+        str(manifest.get("render_style") or "").lower() == "tsushima"
+        or bool((manifest.get("grass") or {}).get("enabled"))
+        or bool((manifest.get("foliage_particles") or {}).get("enabled"))
+    ) else 0.0
+    est = max(180.0, rt_mb + mat_mb + flip_mb + hdri_mb + mesh_mb + frac_mb + imp_mb + hero_mb + tsushima_mb)
     if prev_report and prev_report.exists():
         try:
             vr = json.loads(prev_report.read_text(encoding="utf-8"))

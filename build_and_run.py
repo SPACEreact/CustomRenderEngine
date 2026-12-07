@@ -124,6 +124,15 @@ def _prepare_job(a, cfg: dict, script_override: str | None, exe: Path, env: dict
     if a.width or a.height or a.fps:
         from orchestrator.scene_schema import normalize_scene
         scene = normalize_scene(scene)
+    if a.render_style:
+        scene["render_style"] = a.render_style
+    if a.biome:
+        scene["biome"] = a.biome
+        if not a.look:
+            scene.setdefault("post", {})["look"] = a.biome
+    if a.no_overlays:
+        scene.setdefault("post", {})["no_overlays"] = True
+        scene["post"]["title_card"] = ""
     out_slug = slug(a.out_name) if (a.out_name and not script_override) else slug(scene["title"])
     out_dir = ROOT / "output" / out_slug
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -148,6 +157,10 @@ def _prepare_job(a, cfg: dict, script_override: str | None, exe: Path, env: dict
     t = time.time()
     built = SceneBuilder(ROOT, log, engine=exe, shader_dir=shader_dir()).build(scene, out_dir)
     manifest, events = built["manifest"], built["events"]
+    if a.render_style and not manifest.get("render_style"):
+        manifest["render_style"] = a.render_style
+    if a.biome and not manifest.get("biome"):
+        manifest["biome"] = a.biome
     (out_dir / "render_scene.json").write_text(json.dumps(manifest, indent=1), encoding="utf-8")
     (out_dir / "events.json").write_text(json.dumps(events, indent=1), encoding="utf-8")
     timings["assets"] = time.time() - t
@@ -295,18 +308,29 @@ def _execute_render_and_post(a, cfg: dict, job: dict, exe: Path, env: dict[str, 
         upscale_filter = a.upscale_filter if a.upscale_filter is not None else (post_cfg.get("upscale_filter") or "lanczos_cas")
         crf = a.crf if a.crf is not None else int(post_cfg.get("crf", 18))
         x264_preset = a.x264_preset if a.x264_preset is not None else (post_cfg.get("x264_preset") or "medium")
+        is_tsushima = str(manifest.get("render_style") or scene.get("render_style") or "").lower() == "tsushima"
+        explicit_title = bool(scene.get("post", {}).get("explicit_title_card", False))
+        no_overlays = bool(
+            a.no_overlays
+            or post_cfg.get("no_overlays", False)
+            or scene.get("post", {}).get("no_overlays", False)
+            or (is_tsushima and not explicit_title)
+        )
         post = {
             **scene["post"],
-            "overlays": events["overlays"],
+            "overlays": [] if no_overlays else events["overlays"],
             "engine_film": "post" in manifest,
             "engine_grade": bool(manifest.get("post", {}).get("engine_grade", False) or "look" in manifest),
             "upscale": upscale,
             "upscale_filter": upscale_filter,
             "crf": crf,
             "x264_preset": x264_preset,
+            "no_overlays": no_overlays,
         }
+        if no_overlays:
+            post.update(title_card="", overlays=[], no_overlays=True)
         if a.frames:
-            post.update(fade_in=0, fade_out=0, title_card="", overlays=[])
+            post.update(fade_in=0, fade_out=0, title_card="", overlays=[], no_overlays=True)
         user_audio = Path(a.audio) if a.audio else (ROOT / scene["audio"]["user_file"] if scene["audio"]["user_file"] else None)
         out_mp4 = (ROOT / "output" / f"{slug(a.out_name)}.mp4") if use_out_name else out_dir / f"{slug(scene['title'])}.mp4"
         video = compose(frames_dir, manifest["fps"], w, h, duration, post, out_mp4,
@@ -348,6 +372,12 @@ def main():
                     help="FFmpeg upscale kernel (default lanczos_cas)")
     ap.add_argument("--crf", type=int, default=None, help="libx264 CRF quality (16=cinema high bitrate, default 18)")
     ap.add_argument("--x264-preset", default=None, help="libx264 encoder preset (medium, slow, fast)")
+    ap.add_argument("--no-overlays", action="store_true",
+                    help="suppress all FFmpeg drawtext overlays, title cards, and watermarks")
+    ap.add_argument("--render-style", choices=["cinema", "tsushima"], default=None,
+                    help="override scene render_style ('cinema' or 'tsushima')")
+    ap.add_argument("--biome", default=None,
+                    help="override Tsushima biome preset (e.g. 'crimson_autumn', 'golden_temple', 'storm_duel')")
     ap.add_argument("--look", default=None, help="reusable look preset name or .yaml path")
     ap.add_argument("--look-set", action="append", default=None, help="override look param 'section.key=value' (repeatable)")
     ap.add_argument("--save-look", default=None, help="save resolved look tweaks to presets/looks/<name>.yaml")

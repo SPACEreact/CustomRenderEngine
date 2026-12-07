@@ -14,7 +14,47 @@ from pathlib import Path
 import numpy as np
 
 from .asset_pipeline.manager import IMPOSTOR_TAGS, AssetManager
-from .asset_pipeline.meshes import resolve_generator
+from .asset_pipeline.meshes import resolve_generator, tsushima_terrain_field
+
+# Curated Ghost of Tsushima biome parameters aligned with engine_core/src/scene.hpp (#116)
+BIOME_CONFIGS = {
+    "crimson_autumn": {
+        "wind": {"dir": [0.96, 0.0, 0.28], "speed": 9.5, "gust_speed": 14.0, "gust_freq": 0.085,
+                 "gust_strength": 1.40, "foliage_sway": 1.0},
+        "grass": {"count": 196608, "area": 88.0, "center": [0.0, -8.0], "height_min": 0.68, "height_max": 1.65,
+                  "base_color": [0.14, 0.13, 0.07], "tip_color": [0.90, 0.82, 0.64], "sss_color": [1.0, 0.78, 0.40]},
+        "foliage_particles": {"count": 16384, "leaf_type": "maple", "volume_size": [72.0, 26.0, 72.0],
+                              "color_a": [0.84, 0.09, 0.04], "color_b": [0.98, 0.32, 0.05],
+                              "sss_color": [1.0, 0.26, 0.05]},
+        "sun_dir": [0.22, 0.21, -0.952], "sun_color": [1.0, 0.72, 0.40], "sun_intensity": 4.5,
+        "sky_zenith": [0.10, 0.16, 0.30], "sky_horizon": [0.85, 0.56, 0.36],
+        "fog_color": [0.68, 0.48, 0.36], "fog_density": 0.0052,
+    },
+    "golden_temple": {
+        "wind": {"dir": [0.92, 0.0, 0.39], "speed": 7.5, "gust_speed": 11.5, "gust_freq": 0.075,
+                 "gust_strength": 1.15, "foliage_sway": 0.90},
+        "grass": {"count": 196608, "area": 88.0, "center": [0.0, -8.0], "height_min": 0.62, "height_max": 1.50,
+                  "base_color": [0.18, 0.14, 0.05], "tip_color": [0.95, 0.78, 0.34], "sss_color": [1.0, 0.82, 0.30]},
+        "foliage_particles": {"count": 16384, "leaf_type": "ginkgo", "volume_size": [72.0, 26.0, 72.0],
+                              "color_a": [0.95, 0.68, 0.06], "color_b": [1.0, 0.84, 0.18],
+                              "sss_color": [1.0, 0.80, 0.15]},
+        "sun_dir": [0.20, 0.23, -0.952], "sun_color": [1.0, 0.78, 0.42], "sun_intensity": 4.8,
+        "sky_zenith": [0.14, 0.21, 0.36], "sky_horizon": [0.92, 0.68, 0.38],
+        "fog_color": [0.76, 0.58, 0.36], "fog_density": 0.0055,
+    },
+    "storm_duel": {
+        "wind": {"dir": [0.98, 0.0, -0.20], "speed": 14.5, "gust_speed": 20.0, "gust_freq": 0.095,
+                 "gust_strength": 1.85, "foliage_sway": 1.35},
+        "grass": {"count": 196608, "area": 88.0, "center": [0.0, -8.0], "height_min": 0.75, "height_max": 1.75,
+                  "base_color": [0.08, 0.11, 0.10], "tip_color": [0.56, 0.62, 0.60], "sss_color": [0.68, 0.78, 0.86]},
+        "foliage_particles": {"count": 16384, "leaf_type": "maple", "volume_size": [72.0, 26.0, 72.0],
+                              "color_a": [0.72, 0.07, 0.05], "color_b": [0.24, 0.22, 0.24],
+                              "sss_color": [0.92, 0.18, 0.08]},
+        "sun_dir": [0.18, 0.26, -0.948], "sun_color": [0.74, 0.80, 0.92], "sun_intensity": 2.6,
+        "sky_zenith": [0.07, 0.10, 0.17], "sky_horizon": [0.34, 0.40, 0.48],
+        "fog_color": [0.28, 0.34, 0.42], "fog_density": 0.0068,
+    },
+}
 
 LIGHT_PRESETS = {
     "stormy_day":   ((0.35, 0.42, -0.65), (1.00, 0.94, 0.86), 1.70, (0.16, 0.18, 0.21),    (0.62, 0.63, 0.65),    (0.50, 0.52, 0.55),    0.0040, 0.80, 0.07),
@@ -29,7 +69,7 @@ LIGHT_PRESETS = {
     "foggy":        ((0.3, 0.6, 0.3),    (0.85, 0.87, 0.90), 0.80, (0.45, 0.48, 0.50),    (0.62, 0.64, 0.65),    (0.60, 0.62, 0.63),    0.030, 1.0, 0.04),
 }
 FRAMING = {"extreme_wide": (6.0, 60.0), "wide": (3.2, 52.0), "medium": (1.9, 45.0), "close": (1.0, 35.0)}
-LAND = {"lighthouse", "pillar", "tree", "terrain", "bridge", "wall"}
+LAND = {"lighthouse", "pillar", "tree", "terrain", "bridge", "wall", "torii", "maple", "tsushima_terrain"}
 GALLEON_LENGTH = 41.0
 FLEET_SPEED = 2.6   # m/s (~5 knots): ships under sail; drives hull motion and the Kelvin wake
 RIM_MOODS = {"stormy_day"}                 # moods that get the storm-break warm rim backlight
@@ -45,7 +85,7 @@ def _is_subsurface_mat(name: str, preset: str = "") -> bool:
 
 
 def _mat_entry(mat: dict, name: str = "", tint=None, emissive=None, roughness_scale=None, metallic_scale=None,
-               normal_strength: float = 1.0, subsurface: float | None = None) -> dict:
+               normal_strength: float = 1.0, subsurface: float | None = None, wind_sway: float = 0.0) -> dict:
     has_orm = bool(mat.get("orm"))
     if roughness_scale is None:
         roughness_scale = 1.0 if has_orm else float(mat.get("roughness", 0.784))
@@ -61,6 +101,7 @@ def _mat_entry(mat: dict, name: str = "", tint=None, emissive=None, roughness_sc
         "metallic_scale": round(float(metallic_scale), 4),
         "normal_strength": round(float(normal_strength), 4),
         "subsurface": round(float(subsurface), 4),
+        "wind_sway": round(float(wind_sway), 4),
     }
 
 
@@ -117,18 +158,26 @@ class SceneBuilder:
         shadow_size = 2048
         if isinstance(look, dict) and look.get("lighting", {}).get("shadow_map_size"):
             shadow_size = int(look["lighting"]["shadow_map_size"])
+        self.render_style = str(scene.get("render_style") or "realistic").lower()
+        self.is_tsushima = self.render_style == "tsushima"
+        self.biome = str(scene.get("biome") or ("crimson_autumn" if self.is_tsushima else "")).lower()
+        no_overlays = bool(scene.get("post", {}).get("no_overlays", False) or self.is_tsushima)
         manifest = {"width": scene["width"], "height": scene["height"], "fps": fps,
+                    "render_style": self.render_style, "biome": self.biome,
                     "frames_dir": str((out_dir / "frames").relative_to(self.root)),
                     "shadow_map_size": shadow_size, "meshes": {}, "materials": {}, "volumes": {}, "shots": [],
                     "impostors": [], "hero_meshes": [], "fractured_assets": {}, "lod_error_pixels": 1.0,
+                    "grass": {"enabled": False}, "foliage_particles": {"enabled": False},
                     "post": {"vignette": float(scene.get("post", {}).get("vignette", 0.0)),
                              "grain": float(scene.get("post", {}).get("grain", 0.0)),
+                             "no_overlays": no_overlays,
                              "engine_grade": bool(look)}}
         if isinstance(look, dict):
             manifest["look"] = look
         self.bounds = {}
         self.out_dir = out_dir
         self.impostor_info, self.hero_info, self.fractured_info = {}, {}, {}
+        self.tsushima_hmap = None
         asset_by_id = {a["id"]: a for a in scene["assets"]}
         used = {e["asset"] for s in scene["shots"] for e in s["elements"]}
         self.ship_draws = {}
@@ -160,10 +209,45 @@ class SceneBuilder:
         forest = any(set(asset_by_id.get(e["asset"], {}).get("tags") or []) & IMPOSTOR_TAGS
                      for s in scene["shots"] for e in s["elements"])
         if any(not s["vfx"]["ocean"] for s in scene["shots"]):
-            gid = "meadow" if forest else "terrain"
-            used.add(gid)
-            asset_by_id.setdefault(gid, {"id": gid, "generator": gid, "material": "grass" if forest else "rock",
-                                         "source": "procedural", "path": "", "prompt": ""})
+            if self.is_tsushima:
+                gid = "tsushima_terrain"
+                used.add(gid)
+                asset_by_id.setdefault(gid, {"id": gid, "generator": gid, "material": "tsushima_meadow",
+                                             "source": "procedural", "path": "", "prompt": ""})
+                self.tsushima_hmap = self.assets.terrain_heightmap(seed=42, size=360.0, res=512)
+                manifest["terrain_heightmap"] = {
+                    "path": self.tsushima_hmap["path"],
+                    "size": float(self.tsushima_hmap["size"]),
+                    "center": list(self.tsushima_hmap["center"]),
+                }
+                if "rock" in asset_by_id and asset_by_id["rock"].get("material") in ("", "rock"):
+                    asset_by_id["rock"]["material"] = "mossy_stone"
+            else:
+                gid = "meadow" if forest else "terrain"
+                used.add(gid)
+                asset_by_id.setdefault(gid, {"id": gid, "generator": gid, "material": "grass" if forest else "rock",
+                                             "source": "procedural", "path": "", "prompt": ""})
+        if self.is_tsushima:
+            bcfg = BIOME_CONFIGS.get(self.biome, BIOME_CONFIGS["crimson_autumn"])
+            ts_ov = scene.get("tsushima_overrides") or {}
+            wind_cfg = {**bcfg["wind"], **(ts_ov.get("wind") or {})}
+            wdir = np.array(wind_cfg["dir"], float)
+            wdir /= max(float(np.linalg.norm(wdir)), 1e-6)
+            wind_cfg["dir"] = [round(float(x), 4) for x in wdir]
+            grass_cfg = {"enabled": True, **bcfg["grass"]}
+            if ts_ov.get("grass_count"):
+                grass_cfg["count"] = max(1000, min(int(ts_ov["grass_count"]), 500000))
+            mh_y, _ = tsushima_terrain_field(4.2, -26.2)
+            fol_cfg = {
+                "enabled": True, **bcfg["foliage_particles"],
+                "canopy_origin": [4.2, round(float(mh_y) + 7.2, 3), -26.2],
+                "canopy_radius": 9.5,
+            }
+            if ts_ov.get("leaf_count"):
+                fol_cfg["count"] = max(512, min(int(ts_ov["leaf_count"]), 65536))
+            manifest["wind"] = wind_cfg
+            manifest["grass"] = grass_cfg
+            manifest["foliage_particles"] = fol_cfg
         self.hdri = None
         hdri_mood = next((sh["lighting"]["mood"] for sh in scene["shots"] if sh["lighting"]["mood"] in HDRI_MOODS), None)
         if hdri_mood and self.real_ships:
@@ -224,6 +308,18 @@ class SceneBuilder:
                         "multi_part_prefix": did0, "chunk_count": frac["chunk_count"],
                     }
                     self.fractured_info[mid] = {**frac, "frac_id": fid, "style": frac["style"]}
+                continue
+            if mid == "maple" or a.get("generator") in ("maple", "maple_hero"):
+                mh = self.assets.maple_hero(a, biome=self.biome or "crimson_autumn")
+                manifest["meshes"][mid] = mh["glb"]
+                for pi, part in enumerate(mh["parts"]):
+                    manifest["materials"][f"{mid}#{pi}"] = _mat_entry(
+                        part, name=part["name"], tint=part["tint"],
+                        subsurface=part["subsurface"], wind_sway=part["wind_sway"],
+                    )
+                manifest["materials"][mid] = manifest["materials"][f"{mid}#0"]
+                self.bounds[mid] = (np.array(mh["bounds"]["min"]), np.array(mh["bounds"]["max"]))
+                self.log(f"  {mid:12s} hero maple glb={mh['glb']} ({mh['bounds']['triangles']} tris, wind_sway=0.85, sss=0.85)")
                 continue
             mesh = self.assets.mesh(a)
             mat = self.assets.material_ktx2(self.assets.material(f"{mid}_mat", a["material"], a["source"], a.get("prompt", "")))
@@ -409,21 +505,30 @@ class SceneBuilder:
                                       "float_span": span, "visible_from": 0.0, "visible_until": 1e9, "wake": bob and did == aid})
                 continue
             if e["placement"] == "center" or (e["count"] == 1 and e["placement"] != "floating"):
-                ang = math.radians(35 + 70 * centers)
-                r = 0.0 if centers == 0 else 16.0 + 4 * centers
-                pos = np.array([math.sin(ang) * r, 0.0, math.cos(ang) * r])
-                if gen == "bridge":
-                    if has_galleon_and_bridge:
-                        pos = np.array([-23.0, -0.35 if ocean else -float(lo[1]), 9.0])
-                    else:
-                        pos[1] = -0.35 if ocean else -float(lo[1])
-                elif gen in LAND:
-                    pos[1] = land_y if r == 0 else 0.0
-                elif ocean:
-                    pos[1] = -0.5 if gen == "ship" else 0.0
-                    bob = gen != "ship"
-                yaw = (0.42 if (gen == "bridge" and has_galleon_and_bridge) else
-                       0.0 if gen in ("lighthouse", "bridge", "wall") else rng.uniform(0, 6.28))
+                if self.is_tsushima and aid == "torii":
+                    ty, _ = tsushima_terrain_field(-3.2, -25.5)
+                    pos = np.array([-3.2, ty - 0.15, -25.5])
+                    yaw = 0.22
+                elif self.is_tsushima and aid == "maple":
+                    my, _ = tsushima_terrain_field(4.2, -26.2)
+                    pos = np.array([4.2, my - 0.25, -26.2])
+                    yaw = -0.35
+                else:
+                    ang = math.radians(35 + 70 * centers)
+                    r = 0.0 if centers == 0 else 16.0 + 4 * centers
+                    pos = np.array([math.sin(ang) * r, 0.0, math.cos(ang) * r])
+                    if gen == "bridge":
+                        if has_galleon_and_bridge:
+                            pos = np.array([-23.0, -0.35 if ocean else -float(lo[1]), 9.0])
+                        else:
+                            pos[1] = -0.35 if ocean else -float(lo[1])
+                    elif gen in LAND:
+                        pos[1] = land_y if r == 0 else 0.0
+                    elif ocean:
+                        pos[1] = -0.5 if gen == "ship" else 0.0
+                        bob = gen != "ship"
+                    yaw = (0.42 if (gen == "bridge" and has_galleon_and_bridge) else
+                           0.0 if gen in ("lighthouse", "bridge", "wall") else rng.uniform(0, 6.28))
                 inst.append(trs(pos, yaw, 1.0))
                 if centers == 0:
                     hero_pos = pos.copy()
@@ -431,14 +536,25 @@ class SceneBuilder:
                 frame_h = max(height, float(max(hi[0] - lo[0], hi[2] - lo[2])) * 0.42) if gen in ("bridge", "wall") else height
                 placed[aid] = (pos, frame_h)
             elif e["placement"] == "cluster":
-                for k in range(e["count"]):
-                    a = 2 * math.pi * k / e["count"] + rng.uniform(-0.3, 0.3)
-                    r = rng.uniform(2.5, 7.5)
-                    sc = rng.uniform(1.8, 4.2) * (1.3 if r < 4 else 1.0)
-                    pos = hero_pos + np.array([math.cos(a) * r, rng.uniform(-1.6, 0.2) * (sc / 3), math.sin(a) * r])
-                    inst.append(trs(pos, rng.uniform(0, 6.28), sc, rng.uniform(-0.3, 0.3)))
-                inst.append(trs(hero_pos + [0, -1.2, 0], 0.0, [5.0, 3.0, 5.0]))
-                placed.setdefault(aid, (hero_pos, height))
+                if self.is_tsushima and aid == "rock":
+                    boulders = [
+                        (-6.8, -24.8, 1.8), (-0.1, -24.4, 1.4), (2.3, -24.9, 1.6),
+                        (6.4, -24.5, 2.3), (8.2, -22.8, 1.9), (4.8, -28.6, 2.1), (-5.2, -27.4, 1.7),
+                    ]
+                    for bx, bz, bsc in boulders:
+                        by, _ = tsushima_terrain_field(bx, bz)
+                        inst.append(trs(np.array([bx, by - 0.35 * bsc * 0.5, bz]),
+                                        rng.uniform(0, 6.28), [bsc, bsc * 0.68, bsc * 0.9], rng.uniform(-0.15, 0.15)))
+                    placed.setdefault(aid, (np.array([0.5, 3.2, -25.8]), height))
+                else:
+                    for k in range(e["count"]):
+                        a = 2 * math.pi * k / e["count"] + rng.uniform(-0.3, 0.3)
+                        r = rng.uniform(2.5, 7.5)
+                        sc = rng.uniform(1.8, 4.2) * (1.3 if r < 4 else 1.0)
+                        pos = hero_pos + np.array([math.cos(a) * r, rng.uniform(-1.6, 0.2) * (sc / 3), math.sin(a) * r])
+                        inst.append(trs(pos, rng.uniform(0, 6.28), sc, rng.uniform(-0.3, 0.3)))
+                    inst.append(trs(hero_pos + [0, -1.2, 0], 0.0, [5.0, 3.0, 5.0]))
+                    placed.setdefault(aid, (hero_pos, height))
             else:
                 for k in range(e["count"]):
                     if e["placement"] == "ring":
@@ -469,7 +585,8 @@ class SceneBuilder:
                     dest_by_asset.setdefault(aid, []).append({**entry, "pos": np.array(M[12:15], float), "yaw": 0.0})
                 continue
             wake = ocean and (bob or gen in ("ship", "lighthouse", "rock", "bridge"))
-            draws.append({"mesh": aid, "material": f"{aid}_mat", "instances": inst, "float_on_ocean": bob,
+            mat_name = aid if aid == "maple" else f"{aid}_mat"
+            draws.append({"mesh": aid, "material": mat_name, "instances": inst, "float_on_ocean": bob,
                           "float_span": span, "visible_from": 0.0, "visible_until": 1e9, "wake": wake})
 
         # --------------------------------------------------------------- camera
@@ -533,7 +650,24 @@ class SceneBuilder:
                                                       re.search(r"\brain(ing|y|storm)?\b", (s["description"] + " " + s["heading"]).lower()))
                     else 0.0,
                     "cloudiness": 0.6 + 0.4 * storm}
-        if self.hdri and s["lighting"]["mood"] in RIM_MOODS:
+        if self.is_tsushima:
+            bcfg = BIOME_CONFIGS.get(self.biome, BIOME_CONFIGS["crimson_autumn"])
+            sd = np.array(bcfg["sun_dir"], float)
+            sd /= max(float(np.linalg.norm(sd)), 1e-6)
+            lighting["sun_dir"] = [round(float(x), 4) for x in sd]
+            lighting["sun_color"] = list(bcfg["sun_color"])
+            lighting["sun_intensity"] = float(bcfg["sun_intensity"])
+            lighting["sky_zenith"] = list(bcfg["sky_zenith"])
+            lighting["sky_horizon"] = list(bcfg["sky_horizon"])
+            lighting["fog_color"] = list(bcfg["fog_color"])
+            lighting["fog_density"] = float(bcfg["fog_density"])
+            lighting["fog_height_falloff"] = 0.055
+            if self.hdri:
+                phi_sun_scene = math.atan2(sd[2], sd[0])
+                phi_sun_hdri = (self.hdri["sun_uv"][0] - 0.5) * 2 * math.pi
+                lighting["hdri_rotation"] = round((phi_sun_scene - phi_sun_hdri) % (2 * math.pi), 4)
+                lighting["hdri_intensity"] = round(min(2.6, max(0.35, HDRI_TARGET_MEAN / max(self.hdri["mean"], 1e-4))), 4)
+        elif self.hdri and s["lighting"]["mood"] in RIM_MOODS:
             lighting.update(self._storm_break(camera["keys"], self.hdri))
         elif self.hdri and s["lighting"]["mood"] in HDRI_MOODS:
             sd = np.array(lighting["sun_dir"], float)
@@ -579,9 +713,11 @@ class SceneBuilder:
                      "amplitude": 0.6 + 2.2 * storm, "choppiness": 0.9 + 1.0 * storm,
                      "deep_color": [0.003, 0.016, 0.022], "sss_color": [0.05, 0.35, 0.30],
                      "foam": 0.15 + 0.4 * storm, "seed": 5}
-        ground = "meadow" if "meadow" in manifest["meshes"] else "terrain"
+        ground = ("tsushima_terrain" if "tsushima_terrain" in manifest["meshes"]
+                  else ("meadow" if "meadow" in manifest["meshes"] else "terrain"))
         if not ocean and ground in manifest["meshes"] and not any(d["mesh"] == ground for d in draws):
-            draws.append({"mesh": ground, "material": f"{ground}_mat", "instances": [trs(hero_pos - [0, 0.3, 0])],
+            g_pos = np.zeros(3) if ground == "tsushima_terrain" else (hero_pos - [0, 0.3, 0])
+            draws.append({"mesh": ground, "material": f"{ground}_mat", "instances": [trs(g_pos)],
                           "float_on_ocean": False, "visible_from": 0.0, "visible_until": 1e9})
         volumes = [volume] if volume.get("enabled") else []
         if vfx.get("battle"):
@@ -589,7 +725,7 @@ class SceneBuilder:
         if s.get("destruction_events"):
             self._destruction(s, dur, t0, rng, manifest, ocean, dest_by_asset,
                               fracture_impacts, deformations, debris, volumes, lights, events)
-        if s["overlay_text"]:
+        if s["overlay_text"] and not manifest["post"].get("no_overlays"):
             events["overlays"].append({"text": s["overlay_text"], "start": round(t0 + 0.4, 3),
                                        "end": round(t0 + min(dur - 0.2, 3.4), 3)})
         return {"id": s["id"], "start_frame": start, "frame_count": n, "duration": dur,
@@ -636,8 +772,47 @@ class SceneBuilder:
             return
         info = self.impostor_info[aid]
         count = int(e["count"])
-        rng = np.random.default_rng(4242 + idx)
+        seed_off = sum(ord(ch) * (k + 1) for k, ch in enumerate(aid)) % 997
+        rng = np.random.default_rng(4242 + idx + seed_off)
         cam = np.array([k["pos"] for k in cam_keys], float)
+        if self.is_tsushima and self.tsushima_hmap is not None:
+            # Place distant forested mountain ridge trees on exact terrain_heightmap elevation, keeping the
+            # foreground pampas meadow, hero Torii/maple rise, and central sun-beam valley saddle clear.
+            spacing = 3.6 if aid == "japanese_pine" else 6.0
+            r_max = 172.0
+            n = int(math.ceil(2 * r_max / spacing)) + 2
+            gx, gz = np.meshgrid(np.arange(n), np.arange(n))
+            pts = np.stack([gx.ravel(), gz.ravel()], 1).astype(float) * spacing - r_max
+            pts += rng.uniform(-0.44, 0.44, pts.shape) * spacing
+            px, pz = pts[:, 0], pts[:, 1]
+            r = np.sqrt(px * px + (pz + 15.0) ** 2)
+            # Keep foreground meadow & hero rocky rise completely open; forest the flanking and far ridges
+            in_meadow = (pz > -42.0) & (np.abs(px) < 38.0)
+            in_sun_saddle = (pz > -96.0) & (np.abs(px - 3.5) < 15.5)
+            # Only scatter within the visible mountain hemisphere (avoid wasting instances behind camera z > 25)
+            keep = (~in_meadow) & (~in_sun_saddle) & (pz < 28.0) & (r < r_max)
+            pts = pts[keep]
+            # Prefer mid-to-far ridges so skyline silhouette is lush and continuous
+            order = np.argsort(np.abs(pts[:, 1] + 95.0) * 0.4 + np.abs(pts[:, 0]) * 0.25 + rng.uniform(0, 45.0, len(pts)))
+            pts = pts[order[:count]]
+            m = len(pts)
+            hy, _ = tsushima_terrain_field(pts[:, 0], pts[:, 1])
+            yaw = rng.uniform(0, 2 * math.pi, m).astype(np.float16)
+            scale = rng.uniform(0.95, 1.55, m).astype(np.float16)
+            packed = yaw.view(np.uint16).astype(np.uint32) | (scale.view(np.uint16).astype(np.uint32) << 16)
+            rec = np.zeros(m, dtype=[("x", "<f4"), ("y", "<f4"), ("z", "<f4"), ("w", "<u4")])
+            rec["x"] = pts[:, 0]
+            rec["y"] = hy - 0.45
+            rec["z"] = pts[:, 1]
+            rec["w"] = packed
+            out = self.out_dir / "instances" / f"{aid}.bin"
+            out.parent.mkdir(parents=True, exist_ok=True)
+            out.write_bytes(rec.tobytes())
+            manifest["impostors"].append({"id": aid, "atlas": {k: info[k] for k in ("albedo", "normal", "depth")},
+                                          "meta": info["meta"], "instances": str(out.relative_to(self.root)),
+                                          "count": m, "tint": [1, 1, 1]})
+            self.log(f"  {aid}: {m} ridge impostor instances on terrain heightmap (r <= {r_max:.0f} m)")
+            return
         reach = float(np.max(np.linalg.norm(cam[:, [0, 2]] - center[[0, 2]], axis=1))) if len(cam) else 30.0
         clear = max(25.0, reach * 1.15)
         spacing = max(info["radius"] * 0.95, 3.2)
@@ -703,7 +878,23 @@ class SceneBuilder:
             move = "through_breach" if subject == "galleon" else ("through_bridge" if subject == "bridge" else "through_breach")
 
         keys = []  # tuples of (u, pos, target) or (u, pos, target, fov_override)
-        if move == "through_breach":
+        if move == "pampas_glide":
+            # Sweeping low-angle cinema glide skimming above rolling pampas grass toward Torii + crimson maple
+            tgt_y, _ = tsushima_terrain_field(0.45, -25.8)
+            tgt = np.array([0.45, tgt_y + 4.35, -25.8], float)
+            waypoints = [
+                (0.00, -2.0,  12.0, 1.48),
+                (0.25, -1.1,   6.5, 1.65),
+                (0.50, -0.2,   1.0, 1.92),
+                (0.75,  0.6,  -4.0, 2.25),
+                (1.00,  1.3,  -8.5, 2.62),
+            ]
+            for u, wx, wz, h_above in waypoints:
+                wy, _ = tsushima_terrain_field(wx, wz)
+                # Subtle organic parallax drift across the Torii/maple focal pair
+                t_u = tgt + np.array([0.35 * (u - 0.5), 0.25 * u, 0.0])
+                keys.append((u, np.array([wx, wy + h_above, wz], float), t_u))
+        elif move == "through_breach":
             ship_yaw = 0.25 if subject == "galleon" else 0.0
             pts = [
                 (0.00, ( 24.5, 7.2,  11.5), (  1.5, 4.8,   0.0), 48.0),
@@ -823,7 +1014,11 @@ class SceneBuilder:
             u, p, tgt = item[0], item[1], item[2]
             kfov = lens_fov if lens_fov is not None else (float(item[3]) if len(item) > 3 else fov)
             p = np.array(p, float)
-            p[1] = max(p[1], min_y)
+            if self.is_tsushima and self.tsushima_hmap is not None:
+                gy, _ = tsushima_terrain_field(float(p[0]), float(p[2]))
+                p[1] = max(p[1], gy + 1.15)
+            else:
+                p[1] = max(p[1], min_y)
             krec = {"t": round(u * dur, 4), "pos": [round(float(x), 3) for x in p],
                     "target": [round(float(x), 3) for x in np.array(tgt, float)], "fov": round(kfov, 2)}
             if focal_mm > 1.0:

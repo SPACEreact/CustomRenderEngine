@@ -347,6 +347,69 @@ class AssetManager:
             volumes.generate_volume(kind, out, n=resolution)
         return self._store(spec, {"volume": self._rel(out)})["volume"]
 
+    # -------------------------------------------------------- tsushima assets
+    def terrain_heightmap(self, seed: int = 42, size: float = 360.0, res: int = 512) -> dict:
+        """Bake/cache 512x512 RG16F binary .hmap (R=worldY, G=grassDensity) matching gen_tsushima_terrain."""
+        key = hashlib.sha1(f"tsushima_hmap|s={seed}|sz={size:.1f}|r={res}|v1".encode()).hexdigest()[:12]
+        out = self.library / "meshes" / f"tsushima_terrain_{key}.hmap"
+        meta_p = Path(str(out) + ".json")
+        if not out.exists() or not meta_p.exists():
+            info = meshes.write_tsushima_heightmap(out, seed=seed, size=size, res=res)
+            info["path"] = self._rel(out)
+            meta_p.write_text(json.dumps(info, indent=1), encoding="utf-8")
+        else:
+            info = json.loads(meta_p.read_text(encoding="utf-8"))
+            info["path"] = self._rel(out)
+        return info
+
+    def maple_hero(self, a: dict, biome: str = "crimson_autumn") -> dict:
+        """Hero multi-part gnarled maple .glb (part 0 = bark, part 1 = alpha-masked crimson/golden leaf clusters)
+        with BC7 KTX2 textures (preserving RGBA alpha on leaf sprays) for direct GPU loading."""
+        palette = "golden" if biome == "golden_temple" else ("storm" if biome == "storm_duel" else "crimson")
+        seed = int(a.get("seed") or 19)
+        key = hashlib.sha1(f"maple_hero|{palette}|s={seed}|v2".encode()).hexdigest()[:12]
+        glb = self.library / "meshes" / f"maple_hero_{palette}_{key}.glb"
+        leaf_png = self.assets / "textures" / f"maple_leaves_{palette}_{key}_albedo.png"
+        if not glb.exists():
+            gltf_writer.gen_maple_hero(glb, seed=seed, height=11.2, palette=palette)
+        if not leaf_png.exists():
+            leaf_png.parent.mkdir(parents=True, exist_ok=True)
+            gltf_writer.maple_leaf_texture_image(seed=seed, size=512, palette=palette).save(leaf_png)
+        bark_mat = self.material_ktx2(self.material("maple_bark_mat", "maple_bark", "procedural"))
+        leaf_albedo_ktx = self.ktx2(leaf_png, srgb=True)
+        info = gltf_writer.glb_info(glb)
+        parts = [
+            {
+                "name": "maple_bark",
+                "albedo": bark_mat.get("albedo", ""),
+                "normal": bark_mat.get("normal", ""),
+                "orm": bark_mat.get("orm", ""),
+                "roughness": 0.90,
+                "metallic": 0.0,
+                "tint": [1.0, 1.0, 1.0],
+                "subsurface": 0.0,
+                "wind_sway": 0.10,
+            },
+            {
+                "name": "maple_leaves",
+                "albedo": leaf_albedo_ktx,
+                "normal": "",
+                "orm": "",
+                "roughness": 0.62,
+                "metallic": 0.0,
+                "tint": [1.0, 1.0, 1.0],
+                "subsurface": 0.85,
+                "wind_sway": 0.85,
+            },
+        ]
+        self.index["meshes"][self._rel(glb)] = {
+            "source": "procedural (gltf_writer.gen_maple_hero)",
+            "triangles": info["triangles"],
+            "materials": len(parts),
+            "palette": palette,
+        }
+        return {"glb": self._rel(glb), "bounds": info, "parts": parts}
+
     # -------------------------------------------------------- geometry scaling
     def glb(self, a: dict) -> str:
         """Source .glb for impostor / hero assets: the user's file (source file/url) or a procedural one."""
