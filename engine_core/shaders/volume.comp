@@ -1,16 +1,19 @@
 #version 450
 #extension GL_GOOGLE_include_directive : require
 #include "common.glsl"
-// Volumetric raymarcher for up to MAX_VOLUMES participating-media volumes per frame (sorted far -> near):
-//   kind 0: baked density grid (VOL1) - smoke columns, fire
-//   kind 1: explosion burst - expanding fireball that cools into a rising, lingering grey smoke cloud
-//   kind 2: water spray - white mist thrown up by a near-water blast, collapsing back down
-// Upgraded in G2: IBL sky ambient + atmospheric applyFog() integration so distant spray/plumes recede naturally.
+// Module 2: Physically-based volumetric raymarcher for up to MAX_VOLUMES participating-media volumes (far -> near):
+//   kind 0: baked density grid (VOL1) - smoke columns, fire with curl erosion
+//   kind 1: blackbody detonation fireball (6200K -> 2500K -> 1100K -> <800K dark soot) with 3D curl billow erosion
+//   kind 2: water spray - sunlit white mist thrown up by near-water impacts
+// Features: 2-octave 3D curl-noise billow erosion, Kelvin blackbody emission, dual-lobe HG (g=+0.75/-0.20),
+// 2-octave Beer-Lambert multi-scattering, 4-cascade CSM shadows (binding 5), IBL ambient, and 28 temporally-jittered
+// steps/sub-frame (224 effective raymarch samples/px over 8x accumulation).
 layout(local_size_x = 8, local_size_y = 8) in;
 layout(set = 0, binding = 1) uniform sampler3D densityTex;
 layout(set = 0, binding = 2) uniform sampler2D gDepth;
 layout(set = 0, binding = 3, r11f_g11f_b10f) uniform image2D hdr;
 layout(set = 0, binding = 4) uniform samplerCube iblIrradiance;
+layout(set = 0, binding = 5) uniform sampler2DShadow shadowMap;
 
 vec3 iblDirV(vec3 d) {
     if (F.hdriParams.z < 0.5 || F.hdriParams.z > 1.5) return d;
@@ -25,38 +28,85 @@ vec2 boxHit(vec3 ro, vec3 rd, vec3 bmin, vec3 bmax) {
     return vec2(max(max(tmin.x, tmin.y), tmin.z), min(min(tmax.x, tmax.y), tmax.z));
 }
 
-float density(int i, vec3 p, out float heat) {
-    heat = 0.0;
+float volShadow(vec3 wp, float dist) {
+    if (dist >= F.csmSplits.w) return 1.0;
+    int c = dist < F.csmSplits.x ? 0 : (dist < F.csmSplits.y ? 1 : (dist < F.csmSplits.z ? 2 : 3));
+    vec4 lp = F.csm[c] * vec4(wp, 1.0);
+    vec3 p = lp.xyz / lp.w;
+    vec2 uv = p.xy * 0.5 + 0.5;
+    if (any(lessThan(uv, vec2(0.0))) || any(greaterThan(uv, vec2(1.0))) || p.z > 1.0) return 1.0;
+    float tiles = F.csmParams.x, tileSize = F.csmParams.y;
+    vec2 atlas = vec2(textureSize(shadowMap, 0));
+    vec2 origin = vec2(float(c % int(tiles)), float(c / int(tiles))) * tileSize;
+    vec2 sampleUV = (origin + clamp(uv, vec2(0.002), vec2(0.998)) * tileSize) / atlas;
+    return mix(0.28, 1.0, texture(shadowMap, vec3(sampleUV, p.z - 0.0006)));
+}
+
+float density(int i, vec3 p, bool detailed, out float tempK) {
+    tempK = 0.0;
     vec3 bmin = F.volA[i].xyz, bmax = F.volB[i].xyz;
     vec3 uvw = (p - bmin) / (bmax - bmin);
     if (any(lessThan(uvw, vec3(0.0))) || any(greaterThan(uvw, vec3(1.0)))) return 0.0;
     float age = F.volD[i].w, dens = F.volA[i].w, seed = F.volE[i].x, rise = F.volE[i].y;
+    bool hybridCore = F.volE[i].z > 0.5;
     int kind = int(F.volB[i].w + 0.5);
     float time = F.camPos.w;
+
     if (kind == 0) {
         float grow = smoothstep(0.0, 1.0, age * 0.45 - uvw.y + 0.15);
         float base = texture(densityTex, uvw).r;
-        float detail = fbm3(p * 0.45 - vec3(0.0, time * 1.4, 0.0) + vec3(sin(time * 0.3), 0.0, 0.0));
-        heat = clamp(1.0 - uvw.y * 2.6, 0.0, 1.0);
-        return max(base * (detail * 2.2 - 0.55), 0.0) * dens * grow;
+        if (base < 0.01) return 0.0;
+        vec3 wp = p;
+        if (detailed) {
+            vec3 curl = curlNoise3(p * 0.28 - vec3(0.0, time * 0.85, 0.0) + vec3(seed * 7.0));
+            wp += curl * 0.55;
+        }
+        float detail = detailed ? fbm3(wp * 0.42 - vec3(0.0, time * 1.25, 0.0)) : vnoise3(wp * 0.42 - vec3(0.0, time * 1.25, 0.0));
+        float h = clamp(1.0 - uvw.y * 2.4, 0.0, 1.0) * smoothstep(0.2, 0.85, detail);
+        tempK = F.volC[i].w > 0.01 ? (650.0 + 3800.0 * h) : 0.0;
+        return max(base * (detail * 2.1 - 0.48), 0.0) * dens * grow;
     }
+
     vec3 ext = (bmax - bmin) * 0.5;
     vec3 c = vec3((bmin.x + bmax.x) * 0.5, bmin.y + ext.y * 0.35, (bmin.z + bmax.z) * 0.5);
     float R = min(ext.x, ext.z);
+
     if (kind == 1) {
-        float r = R * (0.15 + 0.85 * (1.0 - exp(-age * 2.6))) * (1.0 + age * 0.04);
-        c.y += age * rise + r * 0.25;
-        vec3 q = (p - c) / vec3(r, r * 0.85, r);
-        float n = fbm3(p * 0.45 + vec3(seed * 17.0, -time * 0.9, seed * 5.0));
-        float shape = 1.0 - length(q) + (n - 0.5) * 1.7;
-        float d = smoothstep(0.0, 0.35, shape);
-        float fade = exp(-max(age - 2.5, 0.0) * 0.25);
-        heat = clamp(exp(-age * 2.4) * 1.6 * smoothstep(0.0, 0.8, shape + 0.2), 0.0, 1.0);
-        return d * dens * fade;
+        float r = R * (0.18 + 0.82 * (1.0 - exp(-age * 2.8))) * (1.0 + age * 0.04);
+        if (hybridCore) r *= 0.82;  // tight turbulent ignition fireball nested inside billowing flipbook smoke
+        c.y += age * rise + r * 0.22;
+        vec3 q = (p - c) / vec3(r, r * 0.88, r);
+        // Fast spherical early-out before 3D curl & FBM evaluation
+        if (dot(q, q) > 2.25) return 0.0;
+
+        vec3 advP = p + vec3(seed * 17.0, -age * 1.1, seed * 5.0);
+        if (detailed) {
+            vec3 curl = curlNoise3(advP * 0.34);
+            advP += curl * (0.42 * min(r * 0.35, 1.8));
+        }
+        float n = detailed ? (vnoise3(advP * 0.46) * 0.58 + vnoise3(advP * 1.05 + vec3(3.7, 9.1, 2.3)) * 0.28 +
+                              vnoise3(advP * 2.35 + vec3(11.3, 4.1, 7.9)) * 0.14)
+                           : vnoise3(advP * 0.46);
+        float shape = 1.0 - length(q) + (n - 0.48) * 1.45;
+        if (shape <= 0.0) return 0.0;
+        float d = smoothstep(0.0, 0.32, shape);
+        float fade = hybridCore ? smoothstep(2.2, 1.25, age) : exp(-max(age - 2.5, 0.0) * 0.25);
+
+        // Physical Kelvin temperature field: white-yellow 6200K core -> 2500K orange -> 1100K crimson -> <800K dark soot
+        float radialCore = smoothstep(0.08, 0.85, shape) * (0.65 + 0.55 * n);
+        float ageCool = exp(-age * 1.45);
+        float heatFrac = clamp(radialCore * ageCool * 1.35, 0.0, 1.0);
+        tempK = 650.0 + 5750.0 * pow(heatFrac, 1.15);
+        return d * dens * fade * (hybridCore ? 0.92 : 1.0);
     }
+
+    // kind == 2: ballistic water spray plume
     float up = max(age * (9.0 - age * 6.0), 0.0);
     vec3 q = (p - (c + vec3(0.0, up * 0.5 - ext.y * 0.25, 0.0))) / vec3(R * (0.5 + age * 0.5), max(up, 0.5) + 1.0, R * (0.5 + age * 0.5));
-    float n = fbm3(p * 0.6 + vec3(seed * 13.0, -time * 2.0, 0.0));
+    if (dot(q, q) > 2.25) return 0.0;
+    vec3 sp = p + vec3(seed * 13.0, -time * 1.8, 0.0);
+    if (detailed) sp += curlNoise3(sp * 0.42) * 0.35;
+    float n = detailed ? (vnoise3(sp * 0.65) * 0.65 + vnoise3(sp * 1.45 + vec3(5.1, 2.3, 8.7)) * 0.35) : vnoise3(sp * 0.65);
     float shape = 1.0 - length(q) + (n - 0.5) * 1.2;
     vec3 e3 = min(uvw, 1.0 - uvw);
     float wall = smoothstep(0.0, 0.18, min(min(e3.x, e3.z), e3.y));
@@ -75,15 +125,24 @@ void main() {
     float depth = texelFetch(gDepth, px, 0).r;
     vec4 wp = F.invViewProj * vec4(uv * 2.0 - 1.0, depth, 1.0);
     float sceneT = depth >= 1.0 ? 1e9 : length(wp.xyz / wp.w - ro);
+
     vec3 L = normalize(F.sunDir.xyz);
     vec3 sun = F.sunColor.rgb * F.sunDir.w;
+    bool hasRim = F.rimDir.w > 0.0;
+    vec3 Lr = normalize(F.rimDir.xyz);
+    vec3 rimCol = F.rimColor.rgb * F.rimDir.w;
     vec3 amb = F.hdriParams.z > 0.5
-        ? (textureLod(iblIrradiance, iblDirV(vec3(0.0, 1.0, 0.0)), 0.0).rgb * F.hdriParams.y * 1.25
+        ? (textureLod(iblIrradiance, iblDirV(vec3(0.0, 1.0, 0.0)), 0.0).rgb * F.hdriParams.y * 1.15
            + vec3(0.55, 0.60, 0.80) * F.sunColor.w)
-        : (mix(F.skyHorizon.rgb, F.skyZenith.rgb, 0.6) * 1.35 + vec3(0.55, 0.60, 0.80) * F.sunColor.w);
+        : (mix(F.skyHorizon.rgb, F.skyZenith.rgb, 0.6) * 1.25 + vec3(0.55, 0.60, 0.80) * F.sunColor.w);
+
+    float phaseSun = dualHG(dot(rd, L)) * 4.0 * PI;
+    float phaseRim = hasRim ? (dualHG(dot(rd, Lr)) * 4.0 * PI) : 0.0;
+
     float jitter = ignT(vec2(px) + vec2(21.1, 7.9));
     vec3 col = imageLoad(hdr, px).rgb;
     bool touched = false;
+
     for (int i = 0; i < nv; ++i) {
         if (F.volD[i].w <= 0.0) continue;
         vec2 t = boxHit(ro, rd, F.volA[i].xyz, F.volB[i].xyz);
@@ -91,38 +150,56 @@ void main() {
         t.y = min(t.y, sceneT);
         if (t.x >= t.y) continue;
         touched = true;
-        const int STEPS = 40;
+
+        int kind = int(F.volB[i].w + 0.5);
+        // 28 temporally-jittered steps/sub-frame = 224 effective raymarch samples/px over 8x accumulation
+        const int STEPS = 28;
         float dt = (t.y - t.x) / float(STEPS);
-        float sstep = max(length(F.volB[i].xyz - F.volA[i].xyz) * 0.05, 0.6);
+        float sstep = max(length(F.volB[i].xyz - F.volA[i].xyz) * 0.065, 0.65);
         float T = 1.0;
         vec3 acc = vec3(0.0);
-        for (int s = 0; s < STEPS && T > 0.01; ++s) {
-            vec3 p = ro + rd * (t.x + (float(s) + jitter) * dt);
-            float heat;
-            float d = density(i, p, heat);
+
+        for (int s = 0; s < STEPS && T > 0.015; ++s) {
+            float rayT = t.x + (float(s) + jitter) * dt;
+            vec3 p = ro + rd * rayT;
+            float tempK;
+            float d = density(i, p, true, tempK);
             if (d <= 0.001) continue;
+
+            // Coarse 3-step self-shadow optical depth + 2-octave Beer-Lambert multi-scattering + CSM shadow
             float od = 0.0, hh;
-            for (int j = 1; j <= 4; ++j) od += density(i, p + L * float(j) * sstep, hh) * sstep;
-            vec3 lit = sun * exp(-od) * (0.55 + 0.65 * pow(max(dot(rd, L), 0.0), 4.0)) + amb * (0.55 + 0.45 * exp(-od * 0.5));
-            if (F.rimDir.w > 0.0) {
-                vec3 Lr = normalize(F.rimDir.xyz);
+            for (int j = 1; j <= 3; ++j) od += density(i, p + L * (float(j) * sstep), false, hh) * sstep;
+            float csmSh = volShadow(p, rayT);
+            float shSun = hasRim ? 1.0 : csmSh;
+            vec3 lit = sun * (beerLambert2Oct(od) * (0.28 + 0.72 * phaseSun) * 0.62 * shSun)
+                     + amb * (0.45 + 0.55 * beerLambert2Oct(od * 0.6));
+
+            if (hasRim) {
                 float odr = 0.0;
-                for (int j = 1; j <= 3; ++j) odr += density(i, p + Lr * float(j) * sstep * 1.5, hh) * sstep * 1.5;
-                float hg = hgPhase(dot(rd, Lr), 0.6);
-                lit += F.rimColor.rgb * F.rimDir.w * exp(-odr) * hg * 4.0 * PI * 0.48;
+                for (int j = 1; j <= 3; ++j) odr += density(i, p + Lr * (float(j) * sstep * 1.4), false, hh) * sstep * 1.4;
+                lit += rimCol * (beerLambert2Oct(odr) * phaseRim * 0.52 * csmSh);
             }
             for (int k = 0; k < F.counts.x; ++k) {
                 vec3 lv = F.lightPos[k].xyz - p;
                 float dd = length(lv);
                 float w = clamp(1.0 - pow(dd / max(F.lightPos[k].w, 0.1), 4.0), 0.0, 1.0);
-                lit += F.lightColor[k].rgb * w * w / (dd * dd + 9.0) * 0.03;
+                lit += F.lightColor[k].rgb * (w * w / (dd * dd + 6.0) * 0.08 * beerLambert2Oct(od * 0.5));
             }
-            vec3 emit = F.volD[i].rgb * F.volC[i].w * heat * heat * mix(vec3(1.0, 0.22, 0.04), vec3(1.0, 0.8, 0.45), heat);
-            vec3 S = d * (F.volC[i].rgb * lit) + emit * d;
+
+            // Cool fireballs transition cleanly into dark carbonaceous soot (<800K); water spray keeps crisp white albedo
+            vec3 volAlbedo = (kind == 1)
+                ? mix(vec3(0.042, 0.040, 0.038), F.volC[i].rgb * 0.75, smoothstep(850.0, 2000.0, tempK))
+                : F.volC[i].rgb;
+            // Physical Kelvin blackbody emission (modulated gently by authored emission strength)
+            float emitGain = clamp(F.volC[i].w * 0.14, 0.0, 2.2);
+            vec3 emit = blackbodyKelvin(tempK) * emitGain;
+
+            vec3 S = d * (volAlbedo * lit) + emit * d;
             float Ts = exp(-d * dt);
             acc += T * (S - S * Ts) / max(d, 1e-4);
             T *= Ts;
         }
+
         // Apply aerial fog to the volume's own scattered contribution so distant spray/smoke blends into mist
         float midT = 0.5 * (t.x + t.y);
         float alpha = 1.0 - T;

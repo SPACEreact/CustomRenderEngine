@@ -751,10 +751,11 @@ void Renderer::createPipelines() {
                          {CIS, ibl.hdri.view, ibl.hdriSampler, RO}, {CIS, ibl.irradiance.img.view, ibl.cubeSampler, RO},
                          {CIS, ibl.prefiltered.img.view, ibl.cubeSampler, RO}, {CIS, ibl.brdfLut.view, ibl.lutSampler, RO},
                          {CIS, aoRaw.view, linearClamp}, {CIS, volFogA.view, linearClamp}});
-    volume.create(vk, d + "volume.comp.spv", {UB, CIS, CIS, SI, CIS});
+    volume.create(vk, d + "volume.comp.spv", {UB, CIS, CIS, SI, CIS, CIS});
     volume.addSet(vk, {{UB, 0, 0, {}, ubo.buffer}, {CIS, volumeDummy.view, linearClamp, RO},
                        {CIS, gDepth.view, nearestClamp}, {SI, hdrA.view},
-                       {CIS, ibl.irradiance.img.view, ibl.cubeSampler, RO}});
+                       {CIS, ibl.irradiance.img.view, ibl.cubeSampler, RO},
+                       {CIS, shadowMap.view, shadowSampler}});
     // Screen-space water & wet clearcoat reflections (after Lighting + Volume + Smoke)
     ssrWater.create(vk, d + "ssr_water.comp.spv", {UB, CIS, CIS, CIS, CIS, SI});
     ssrWater.addSet(vk, {{UB, 0, 0, {}, ubo.buffer}, {CIS, hdrA.view, linearClamp}, {CIS, gDepth.view, nearestClamp},
@@ -993,7 +994,8 @@ void Renderer::loadVolume(const std::string& name) {
                                           {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, gDepth.view, nearestClamp},
                                           {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, hdrA.view},
                                           {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, ibl.irradiance.img.view,
-                                           ibl.cubeSampler, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL}});
+                                           ibl.cubeSampler, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
+                                          {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, shadowMap.view, shadowSampler}});
     loadedVolume = name;
     std::printf("[engine] volume %s %dx%dx%d\n", name.c_str(), nx, ny, nz);
 }
@@ -1512,20 +1514,24 @@ void Renderer::renderFrame(const ShotDesc& shot, int frame, std::vector<DrawRunt
         u.sampleInfo = glm::ivec4((int)sampleIdx, 0, 0, 0);
         {
             std::vector<const VolumeDesc*> vols;
-            for (auto& v : shot.volumes)
-                if (tSim >= v.startTime && (v.kind != 0 || loadedVolume == v.grid) && !(v.kind == 1 && smoke.enabled()))
+            for (auto& v : shot.volumes) {
+                bool hybridCore = (v.kind == 1 && smoke.enabled());
+                if (tSim >= v.startTime && (v.kind != 0 || loadedVolume == v.grid) &&
+                    (!hybridCore || (tSim - v.startTime) < 2.2f))
                     vols.push_back(&v);
+            }
             std::sort(vols.begin(), vols.end(), [&](const VolumeDesc* a, const VolumeDesc* b) {
                 return glm::length((a->bmin + a->bmax) * 0.5f - eyePos) > glm::length((b->bmin + b->bmax) * 0.5f - eyePos);
             });
             if (vols.size() > (size_t)MAX_VOLUMES) vols.erase(vols.begin(), vols.end() - MAX_VOLUMES);  // keep nearest
             for (size_t i = 0; i < vols.size(); ++i) {
                 const VolumeDesc& V = *vols[i];
+                bool hybridCore = (V.kind == 1 && smoke.enabled());
                 u.volA[i] = glm::vec4(V.bmin, V.density);
                 u.volB[i] = glm::vec4(V.bmax, (float)V.kind);
                 u.volC[i] = glm::vec4(V.albedo, V.emissionStrength);
                 u.volD[i] = glm::vec4(V.emission, tSim - V.startTime);
-                u.volE[i] = glm::vec4(V.seed, V.riseSpeed, 0, 0);
+                u.volE[i] = glm::vec4(V.seed, V.riseSpeed, hybridCore ? 1.f : 0.f, 0.f);
             }
             u.counts.z = (int)vols.size();
         }

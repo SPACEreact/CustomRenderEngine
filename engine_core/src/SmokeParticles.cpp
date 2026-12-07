@@ -197,8 +197,8 @@ uint32_t SmokeParticles::update(const ShotDesc& shot, float t, const glm::vec3& 
             if (lf <= 0.01f) continue;
             SpriteGPU s;
             s.posSize = glm::vec4(p, sz);
-            s.params = glm::vec4(a / life * 63.f, rot + spin * a, 1.f, lf);
-            s.tint = glm::vec4(V.albedo * 0.6f, V.emissionStrength * 0.08f * lf);
+            s.params = glm::vec4(a / life * 63.f, rot + spin * a, 1.f, lf * 0.88f);
+            s.tint = glm::vec4(V.albedo * 0.42f, V.emissionStrength * 0.085f * lf);
             s.emis = glm::vec4(V.emission, flowFire);
             out.push_back(s);
         }
@@ -219,8 +219,8 @@ uint32_t SmokeParticles::update(const ShotDesc& shot, float t, const glm::vec3& 
             if (lf <= 0.01f) continue;
             SpriteGPU s;
             s.posSize = glm::vec4(p, sz);
-            s.params = glm::vec4(a / life * 63.f, rot + spin * a, 0.f, std::min(1.f, a * 4.f) * 0.9f * lf);
-            s.tint = glm::vec4(V.albedo * shade, 0.f);
+            s.params = glm::vec4(a / life * 63.f, rot + spin * a, 0.f, std::min(1.f, a * 4.f) * 0.92f * lf);
+            s.tint = glm::vec4(V.albedo * shade * 0.78f, 0.f);
             s.emis = glm::vec4(0.f, 0.f, 0.f, flowSmoke);
             out.push_back(s);
         }

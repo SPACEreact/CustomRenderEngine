@@ -80,35 +80,49 @@ void main() {
     vec3 N = normalize(vRight * nt.x + vUp * nt.y - vFwd * max(nt.z, 0.05));
     float baked = c.r;
     vec3 Ls = normalize(F.sunDir.xyz);
-    float occl = mix(0.22, 1.0, baked * baked);
+    // Module 2: 2-octave Beer-Lambert multi-scattering (sculptural dark soot cores + luminous translucent edges)
+    float tau = (1.0 - baked) * 2.5 + c.a * 0.95;
+    float msTrans = beerLambert2Oct(tau);
+    float occl = clamp(msTrans * 0.82, 0.14, 1.15);
     float sh = particleShadow(vWorld, dist);
     float shSun = F.rimDir.w > 0.0 ? 1.0 : sh;
 
-    vec3 lit = F.sunColor.rgb * F.sunDir.w * (max(dot(N, Ls), 0.0) * 0.78 + 0.22) * occl * 0.32 * shSun;
+    float phaseSun = dualHG(dot(vFwd, Ls)) * 4.0 * PI;
+    float thin = (1.0 - c.a) * (1.0 - c.a);
+    vec3 lit = F.sunColor.rgb * F.sunDir.w * ((max(dot(N, Ls), 0.0) * 0.58 + 0.22) * occl + phaseSun * thin * 0.16 * msTrans) * 0.34 * shSun;
     if (F.hdriParams.z > 0.5) {
-        lit += textureLod(iblIrradiance, iblDirP(N), 0.0).rgb * F.hdriParams.y * occl * 0.48;
+        lit += textureLod(iblIrradiance, iblDirP(N), 0.0).rgb * F.hdriParams.y * occl * 0.46;
     } else {
-        lit += mix(F.skyHorizon.rgb, F.skyZenith.rgb, 0.5) * occl * 0.55;
+        lit += mix(F.skyHorizon.rgb, F.skyZenith.rgb, 0.5) * occl * 0.52;
     }
     lit += vec3(0.55, 0.62, 0.85) * F.sunColor.w * occl;
 
     if (F.rimDir.w > 0.0) {
         vec3 Lr = normalize(F.rimDir.xyz);
-        float hg = hgPhase(dot(vFwd, Lr), 0.6);
-        float thin = (1.0 - c.a) * (1.0 - c.a);
-        lit += F.rimColor.rgb * F.rimDir.w * (hg * 4.0 * PI * 0.24 * thin + max(dot(N, Lr), 0.0) * 0.06) * occl * sh;
+        float phaseRim = dualHG(dot(vFwd, Lr)) * 4.0 * PI;
+        lit += F.rimColor.rgb * F.rimDir.w * (phaseRim * 0.28 * (0.25 + 0.75 * thin) * msTrans + max(dot(N, Lr), 0.0) * 0.06 * occl) * sh;
     }
+    // Internal explosion & fire point-light multi-scatter bounce lighting smoke plumes from within
     for (int k = 0; k < F.counts.x; ++k) {
         vec3 lv = F.lightPos[k].xyz - vWorld;
         float dd = length(lv);
         float fall = clamp(1.0 - pow(dd / max(F.lightPos[k].w, 0.1), 4.0), 0.0, 1.0);
-        lit += F.lightColor[k].rgb * fall * fall / (dd * dd + 9.0) * (max(dot(N, lv / max(dd, 1e-4)), 0.0) * 0.6 + 0.4) * 0.05;
+        float pPhase = 0.55 + 0.45 * max(dot(N, lv / max(dd, 1e-4)), 0.0);
+        lit += F.lightColor[k].rgb * (fall * fall / (dd * dd + 6.0) * pPhase * beerLambert2Oct(tau * 0.55) * 0.14);
     }
 
     vec3 col = p.tint.rgb * lit;
     if (fire) {
-        vec3 e = mix(texture(fireEmissive, uv0).rgb, texture(fireEmissive, uv1).rgb, w);
-        col += e * p.emis.rgb * p.tint.w;
+        vec3 eTex = mix(texture(fireEmissive, uv0).rgb, texture(fireEmissive, uv1).rgb, w);
+        float eLum = dot(eTex, vec3(0.2126, 0.7152, 0.0722));
+        float normAge = clamp(fr / 63.0, 0.0, 1.0);
+        // Physical Kelvin blackbody curve: 6200K white-yellow ignition -> 2500K orange -> 1100K crimson -> <800K dark soot
+        float ageCool = mix(1.0, 0.14, smoothstep(0.0, 0.90, normAge));
+        float tempK = 700.0 + 5700.0 * clamp(eLum * 1.45 * ageCool, 0.0, 1.0);
+        vec3 bb = blackbodyKelvin(tempK);
+        // Preserve dark soot absorption on cool outer fire wisps (<800K) while hot cores blaze physically
+        col = mix(vec3(0.04, 0.038, 0.036) * lit, col, smoothstep(760.0, 1400.0, tempK));
+        col += bb * clamp(p.tint.w * 0.48, 0.15, 2.2);
     }
     col = applyFog(col, F.camPos.xyz, vFwd, dist);
     outColor = vec4(max(col, vec3(0.0)) * a, a);

@@ -95,6 +95,59 @@ float hgPhase(float cosTheta, float g) {
     return (1.0 - g2) / (4.0 * PI * pow(max(1.0 + g2 - 2.0 * g * cosTheta, 1e-4), 1.5));
 }
 
+// Module 2: Dual-lobe Henyey-Greenstein phase (strong backlit silver-lining rim g=+0.75 + backscatter g=-0.20)
+float dualHG(float cosTheta) {
+    return mix(hgPhase(cosTheta, 0.75), hgPhase(cosTheta, -0.20), 0.25);
+}
+
+// Module 2: 2-octave Beer-Lambert multi-scattering transmittance (Wrenninge / Frostbite approximation)
+float beerLambert2Oct(float tau) {
+    return exp(-tau) + 0.25 * exp(-tau * 0.25);
+}
+
+// Module 2: Physically-based Kelvin blackbody emission in linear Rec.709 HDR radiance:
+//   5500-6500K -> blinding white-yellow ignition core
+//   2500K      -> intense pyrotechnic golden-orange
+//   1100K      -> deep glowing crimson ember
+//   <800K      -> smooth fade to 0.0 (dark carbonaceous soot)
+vec3 blackbodyKelvin(float T) {
+    if (T <= 760.0) return vec3(0.0);
+    float t = clamp(T, 800.0, 7000.0) * 0.01;
+    float r = (t <= 66.0) ? 1.0 : clamp(1.292936 * pow(t - 60.0, -0.13320476), 0.0, 1.0);
+    float g = (t <= 66.0) ? clamp(0.39008158 * log(max(t, 1.0)) - 0.63184144, 0.0, 1.0)
+                          : clamp(1.129891 * pow(t - 60.0, -0.07551485), 0.0, 1.0);
+    float b = (t >= 66.0) ? 1.0
+                          : ((t <= 19.0) ? 0.0 : clamp(0.54320679 * log(max(t - 10.0, 1.0)) - 1.19625408, 0.0, 1.0));
+    vec3 lin = pow(vec3(r, g, b), vec3(2.2));
+    float u = clamp((T - 780.0) / 5720.0, 0.0, 1.2);
+    float rad = smoothstep(760.0, 980.0, T) * (0.75 + 22.0 * pow(u, 1.65) + 36.0 * pow(u, 3.0));
+    return lin * rad;
+}
+
+// Module 2: Fast 2-octave divergence-free 3D curl noise (tetrahedral finite difference, 4 samples)
+vec3 potential3(vec3 p) {
+    float n1 = vnoise3(p) + 0.5 * vnoise3(p * 2.07 + vec3(13.1, 7.7, 5.3));
+    float n2 = vnoise3(p + vec3(31.7, 17.3, 11.9)) + 0.5 * vnoise3(p * 2.07 + vec3(41.3, 29.1, 19.7));
+    float n3 = vnoise3(p + vec3(59.1, 43.7, 23.3)) + 0.5 * vnoise3(p * 2.07 + vec3(71.9, 53.3, 37.1));
+    return vec3(n1, n2, n3);
+}
+vec3 curlNoise3(vec3 p) {
+    const float e = 0.12;
+    const vec3 k0 = vec3( 1.0, -1.0, -1.0);
+    const vec3 k1 = vec3(-1.0, -1.0,  1.0);
+    const vec3 k2 = vec3(-1.0,  1.0, -1.0);
+    const vec3 k3 = vec3( 1.0,  1.0,  1.0);
+    vec3 f0 = potential3(p + k0 * e);
+    vec3 f1 = potential3(p + k1 * e);
+    vec3 f2 = potential3(p + k2 * e);
+    vec3 f3 = potential3(p + k3 * e);
+    // Analytical tetrahedral Jacobian gradients for divergence-free curl = (dFz/dy - dFy/dz, dFx/dz - dFz/dx, dFy/dx - dFx/dy)
+    vec3 dFx = (k0 * f0.x + k1 * f1.x + k2 * f2.x + k3 * f3.x) / (4.0 * e);
+    vec3 dFy = (k0 * f0.y + k1 * f1.y + k2 * f2.y + k3 * f3.y) / (4.0 * e);
+    vec3 dFz = (k0 * f0.z + k1 * f1.z + k2 * f2.z + k3 * f3.z) / (4.0 * e);
+    return vec3(dFz.y - dFy.z, dFx.z - dFz.x, dFy.x - dFx.y);
+}
+
 // Upgraded procedural atmospheric sky: Rayleigh horizon-to-zenith gradient, Mie solar aura,
 // 2-layer domain-warped clouds with directional sun-side silver lining & lightning illumination.
 vec3 skyColor(vec3 dir, bool withSun) {
