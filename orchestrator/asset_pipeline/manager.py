@@ -655,6 +655,21 @@ class AssetManager:
     def save(self):
         self.assets.mkdir(parents=True, exist_ok=True)
         self.cache_file.write_text(json.dumps(self.cache, indent=1))
+        # Always preserve MIT attributions for integrated code references when regenerating attribution_log.txt
+        self.credits.add(
+            "neuralspecocean",
+            "NeuralSpecOcean (Coastal 512x256 FP16 Swash/Foam Solver, Boulder Deflection & Bio-Optical Shaders)",
+            "GitHub", "https://github.com/bgbg108555/NeuralSpecOcean",
+            "bgbg108555 and NeuralSpecOcean Contributors", "MIT License",
+            r"engine_core\shaders\coastal_common.glsl, coastal_shallow_water.comp, ocean.{vert,frag}, lighting.comp",
+        )
+        self.credits.add(
+            "code_built_character_skill",
+            "code-built-character-skill (Pure-NumPy SDF Character Sculpting, Thick Sheet/Braid Kit, Soft 2-Bone IK & CIE L* Curvature Gates)",
+            "GitHub", "https://github.com/luccacerfz/code-built-character-skill",
+            "luccacerfz", "MIT License",
+            r"orchestrator\char_sdf_kit.py, orchestrator\custom_char.py, engine_core\shaders\lighting.comp",
+        )
         self.credits.save()
 
         index_path = self.assets / "asset_index.json"
