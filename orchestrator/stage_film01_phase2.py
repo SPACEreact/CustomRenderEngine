@@ -346,9 +346,7 @@ def stage_phase2(root: Path, log=print) -> dict:
 
     look = resolve_look(root, "crimson_autumn", {"render_style": "tsushima", "biome": "crimson_autumn"})
     bg_matte_ktx = assets.bg_matte(lookdev_dir / "bg_matte_far.png")
-    fabrics = assets.ronin_fabric_materials(lookdev_dir / "tex_fabric_painterly.png")
     log(f"[phase2] bg_matte BC7 KTX2 -> {bg_matte_ktx}")
-    log(f"[phase2] ronin fabrics BC7 KTX2 -> haori={fabrics['haori']['albedo']}, scarf={fabrics['scarf']['albedo']}")
 
     base = _build_base_tsushima_env(root, out_assets, assets, look, bg_matte_ktx)
     base_draws = base.pop("_base_draws")
@@ -389,6 +387,16 @@ def stage_phase2(root: Path, log=print) -> dict:
         bakes[pname] = {"char": cmeta, "cloth": clmeta, "cname": cname, "clname": clname}
         log(f"[phase2] {pname:7s} ronin={cmeta['vertex_count']}v ({cmeta['triangles']}t) | "
             f"scarf={clmeta['vertex_count']}v ({clmeta['triangles']}t) VCAC==GLB OK")
+
+    # Bake multi-scale curvature + CIE L* fold-creased ronin fabric BC7 KTX2 textures using actual 3D meshes!
+    fabrics = assets.ronin_fabric_materials(
+        lookdev_dir / "tex_fabric_painterly.png",
+        ronin_glb=bakes["calm"]["char"]["glb"],
+        scarf_glb=bakes["calm"]["cloth"]["glb"],
+    )
+    log(f"[phase2] ronin fabrics BC7 KTX2 -> haori={fabrics['haori']['albedo']}, scarf={fabrics['scarf']['albedo']}")
+    for fk, fst in (fabrics.get("paint_stats") or {}).items():
+        log(f"[phase2] PAINTSTATS {fk:13s}: L* p50={fst['L_p50']:5.1f} | crease={fst['crease_delta_pct']:+6.1f}% | rim={fst['rim_delta_pct']:+5.1f}%")
 
     # Warm golden-hour sunset reflector fill so hero face & woven indigo linen read with lush cinematic depth
     portrait_fill = [

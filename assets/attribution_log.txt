@@ -29,3 +29,17 @@ Umhlanga Sunrise (umhlanga_sunrise)
   license: CC0 1.0
   source:  Poly Haven - https://polyhaven.com/a/umhlanga_sunrise
   file:    overhaul_assets\hdris\umhlanga_sunrise_2k.hdr
+
+NeuralSpecOcean (Coastal 512x256 FP16 Swash/Foam Solver, Boulder Deflection & Bio-Optical Shaders)
+  author:  bgbg108555 and NeuralSpecOcean Contributors
+  license: MIT License
+  source:  GitHub - https://github.com/bgbg108555/NeuralSpecOcean
+  file:    engine_core\shaders\coastal_common.glsl, coastal_shallow_water.comp, ocean.{vert,frag}, lighting.comp
+  notes:   Ported coastal semi-Lagrangian swash/foam PDE, Eikonal bathymetry/rock deflection, and Pope-Fry/Morel bio-optical attenuation (browser Web Worker PINNs excluded).
+
+code-built-character-skill (Pure-NumPy SDF Character Sculpting, Thick Sheet/Braid Kit, Soft 2-Bone IK & CIE L* Curvature Gates)
+  author:  luccacerfz
+  license: MIT License
+  source:  GitHub - https://github.com/luccacerfz/code-built-character-skill
+  file:    orchestrator\char_sdf_kit.py, orchestrator\custom_char.py, engine_core\shaders\lighting.comp
+  notes:   Ported pure-NumPy SDF Surface Nets/relax, beveled sheet slabs, braided cords, soft IK/Clip curves, solid/floor gates, and warm character shadow terminator.

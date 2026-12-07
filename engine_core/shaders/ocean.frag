@@ -1,14 +1,19 @@
 #version 450
 #extension GL_GOOGLE_include_directive : require
 #include "common.glsl"
-// Module 5: Dual-Cascade FFT Ocean Fragment Shader
-// Dedicated 5-binding oceanSetLayout: dispA(0), normalA(1), dispB(2), normalB(3), rippleTex(4).
+#include "coastal_common.glsl"
+// Module 5: Dual-Cascade FFT Ocean Fragment Shader (+ Stage A Opt-In NeuralSpecOcean Coastal Swash/Foam)
+// Dedicated 8-binding oceanSetLayout: dispA(0), normalA(1), dispB(2), normalB(3), rippleTex(4),
+// coastalBathyTex(5), coastalContactTex(6), swashStateTex(7).
 // Features true 120m + 18m dual-cascade normals/Jacobian, 2-octave Worley/cellular (F2-F1) foam webbing,
-// and vivid turquoise backlit wave-crest subsurface scattering.
+// vivid turquoise backlit wave-crest SSS, and opt-in coastal shoreline/boulder foam deflection.
 
-layout(set = 1, binding = 1) uniform sampler2D normalTexA; // Cascade A: 120m swell normal xyz, persistent foam w
-layout(set = 1, binding = 3) uniform sampler2D normalTexB; // Cascade B: 18m wind-chop normal xyz, persistent foam w
-layout(set = 1, binding = 4) uniform sampler2D rippleTex;  // capillary micro-ripples (tileable BC7 normal map)
+layout(set = 1, binding = 1) uniform sampler2D normalTexA;        // Cascade A: 120m swell normal xyz, persistent foam w
+layout(set = 1, binding = 3) uniform sampler2D normalTexB;        // Cascade B: 18m wind-chop normal xyz, persistent foam w
+layout(set = 1, binding = 4) uniform sampler2D rippleTex;         // capillary micro-ripples (tileable BC7 normal map)
+layout(set = 1, binding = 5) uniform sampler2D coastalBathyTex;   // 512x256 RGBA16F: bedRel, tau, rockProx, rockWake
+layout(set = 1, binding = 6) uniform sampler2D coastalContactTex; // 512x256 RGBA8: basalAO, outNx, outNz, tightRockProx
+layout(set = 1, binding = 7) uniform sampler2D swashStateTex;     // 512x256 RGBA16F: wet, film, foamAdv, strand
 
 vec2 hash22(vec2 p) {
     vec3 p3 = fract(vec3(p.xyx) * vec3(0.1031, 0.1030, 0.0973));
@@ -144,6 +149,93 @@ void main() {
     surfFoam = max(surfFoam, clamp(wf.x * wakeWeb * 1.15, 0.0, 1.0));
     subFoam = max(subFoam, clamp(wf.y * (0.50 + 0.50 * (windrow * 0.55 + cellular * 0.45)), 0.0, 1.0));
 
+    float outDepth = 0.0;
+    float outBubblePlume = wf.x;
+    if (F.coastalParamsA.x > 0.5) {
+        vec2 wpXZ = vWorld.xz;
+        vec4 bathy = sampleCoastalBathy(coastalBathyTex, wpXZ);
+        float bed = bathy.r;
+        float rockProx = bathy.b;
+        float rockWake = bathy.a;
+        float waterDepth = (vWorld.y - F.coastalParamsA.y) - bed;
+
+        // Grain-perturbed organic shoreline meniscus cutoff (zero polygonal shoreline edge!)
+        float grainEdge = coastalNoise(wpXZ * 0.85 + vec2(1.3, 2.7)) * 0.58 + coastalNoise(wpXZ * 2.6) * 0.42;
+        float edgeDepth = waterDepth + (grainEdge - 0.5) * 0.018 * smoothstep(-0.02, 0.05, waterDepth);
+        if (edgeDepth <= 0.0015) discard;
+
+        vec2 cUv = clamp(coastalWorldToUV(wpXZ), vec2(0.001), vec2(0.999));
+        float insideC = coastalDomainFade(coastalWorldToUV(wpXZ));
+        vec4 contact = textureLod(coastalContactTex, cUv, 0.0) * vec4(insideC, 1.0, 1.0, insideC);
+        float tightRock = contact.a;
+        vec2 rawRockN = contact.gb * 2.0 - 1.0;
+        vec2 rockOutN = length(rawRockN) > 0.04 ? normalize(rawRockN) : vec2(0.0, -F.coastalScatter.w);
+
+        float shoreSign = F.coastalScatter.w;
+        float coastAmp = F.coastalSeabed.w;
+        vec4 hydro = evaluateCoastalHydro(coastalBathyTex, wpXZ, t, coastAmp, shoreSign);
+        vec4 swash = sampleSwashStateBicubic(swashStateTex, wpXZ);
+
+        // Damp deep-ocean normals in shallow swash & add analytical shoaling slope + Young-Laplace rock meniscus fillet
+        float shallowCalm = smoothstep(0.015, 0.32, waterDepth);
+        float surfactantCalm = 1.0 - 0.52 * clamp(hydro.y * 0.85 + swash.b * 0.95 + hydro.z * 0.55, 0.0, 0.88);
+        N = normalize(mix(vec3(0.0, 1.0, 0.0), N, (0.16 + 0.84 * shallowCalm) * (0.45 + 0.55 * surfactantCalm)));
+        if (bed > -5.5 && insideC > 0.01) {
+            float hEps = 0.48;
+            float hX = evaluateCoastalHydro(coastalBathyTex, wpXZ + vec2(hEps, 0.0), t, coastAmp, shoreSign).x - hydro.x;
+            float hZ = evaluateCoastalHydro(coastalBathyTex, wpXZ + vec2(0.0, hEps), t, coastAmp, shoreSign).x - hydro.x;
+            N = normalize(N + vec3(-hX / hEps, 0.0, -hZ / hEps) * (0.72 * shallowCalm));
+        }
+        if (tightRock > 0.04 && waterDepth < 0.30) {
+            vec3 meniscusN = normalize(vec3(rockOutN.x * 0.36, 1.0, rockOutN.y * 0.36));
+            float fillet = pow(1.0 - clamp(waterDepth / 0.30, 0.0, 1.0), 1.35) * tightRock;
+            N = normalize(mix(N, meniscusN, fillet * 0.58));
+        }
+
+        // Deflected boulder collar + shoaling breaker + receding strandline foam broken up by domain-warped fine Worley F2-F1
+        float foamBoost = max(F.coastalParamsA.z, 0.0);
+        float boilField = coastalNoise(wpXZ * 0.22 + vec2(t * 0.025, -t * 0.035)) * 0.56
+                        + coastalNoise(wpXZ * 0.55 - vec2(t * 0.04, t * 0.03)) * 0.44;
+        float upwellingHole = smoothstep(0.46, 0.82, boilField);
+
+        // Turbulent domain warp + fine 30cm & 75cm bubble lace (zero big polygon Voronoi tiles near camera!)
+        vec2 fWarp = vec2(coastalNoise(wpXZ * 0.35 + vec2(0.0, -t * 0.08)) - 0.5,
+                          coastalNoise(wpXZ * 0.35 + vec2(3.7,  t * 0.06)) - 0.5) * 1.45
+                   + vec2(coastalNoise(wpXZ * 1.25 - vec2(t * 0.10, 1.3)) - 0.5,
+                          coastalNoise(wpXZ * 1.25 + vec2(2.1, -t * 0.09)) - 0.5) * 0.35;
+        vec2 qFoam = wpXZ + fWarp;
+        float fineFade = 1.0 - smoothstep(14.0, 75.0, dist);
+        float webCoastMed  = worleyWeb(qFoam * 1.65 - wind * t * 0.18);
+        float webCoastFine = worleyWeb((R2 * qFoam) * 4.10 - wind * t * 0.26 + vec2(4.2, 1.9));
+        float fineCluster  = coastalNoise(qFoam * 2.20 + vec2(1.1, 2.9));
+        float patchErode   = smoothstep(0.22, 0.78, coastalNoise(qFoam * 0.42) * 0.60 + fineCluster * 0.40);
+        float coastWeb = clamp(mix(webCoastMed, webCoastMed * 0.52 + webCoastFine * 0.62, fineFade) * (0.42 + 0.78 * patchErode), 0.0, 1.0);
+        float webSignal = clamp(coastWeb * 0.72 + lace * 0.28, 0.0, 1.0);
+
+        // Tight boulder meniscus collar + leeward deflected V-wake + scalloped breaker & swash tendrils
+        float rockBand = max(smoothstep(0.28, 0.92, rockProx), smoothstep(0.18, 0.88, tightRock));
+        float rockAct = rockBand * smoothstep(0.04, 0.72, abs(hydro.w) * 0.56 + hydro.y * 0.88 + 0.24);
+        float rockCollarFoam = coastalErodePercolation(rockAct * 0.96 * foamBoost, webSignal * 0.76 + 0.24, 0.17);
+        float wakeStreaks = coastalErodePercolation(rockWake * (swash.b * 0.68 + 0.34 * rockAct) * foamBoost * (1.0 - 0.50 * upwellingHole), webSignal, 0.20);
+        float breakerFoam = coastalErodePercolation(hydro.y * 0.92 * foamBoost, webSignal * 0.80 + 0.20, 0.18);
+        float lipBand = smoothstep(0.002, 0.022, edgeDepth) * (1.0 - smoothstep(0.036, 0.135, edgeDepth));
+        float swashLipFoam = coastalErodePercolation((hydro.z * 0.82 + lipBand * (0.42 + 0.50 * abs(hydro.w))) * foamBoost, webSignal, 0.19);
+        float advTrailFoam = coastalErodePercolation((swash.b * 0.64 + swash.a * 0.62) * foamBoost * (1.0 - 0.64 * upwellingHole), webSignal, 0.22);
+
+        float coastalSurf = clamp(max(max(breakerFoam, rockCollarFoam), max(max(swashLipFoam, advTrailFoam), wakeStreaks)), 0.0, 0.90);
+        surfFoam = max(surfFoam * smoothstep(0.35, 2.20, waterDepth), coastalSurf);
+
+        // Deane & Stokes subsurface entrained aerated bubble-plume emulsion (clear emerald windows between trails!)
+        float bubblePlume = clamp(
+            (hydro.y * 0.72 + swash.b * 0.58 * (1.0 - 0.45 * upwellingHole) + hydro.z * 0.34 + rockAct * 0.96 + rockWake * 0.38)
+            * (0.38 + 0.68 * patchErode) * smoothstep(0.03, 0.46, waterDepth) * foamBoost,
+            0.0, 0.82
+        );
+        subFoam = max(subFoam * smoothstep(0.25, 1.80, waterDepth), clamp(bubblePlume * 0.64 + coastalSurf * 0.38, 0.0, 0.84));
+        outBubblePlume = bubblePlume;
+        outDepth = clamp(waterDepth, 0.0, 64.0);
+    }
+
     // Distance-AA normal variance -> water roughness (suppresses distant horizon sparkle noise)
     vec3 dndu = dFdx(N);
     vec3 dndv = dFdy(N);
@@ -160,6 +252,6 @@ void main() {
     }
     gAlbedo = vec4(F.oceanDeep.rgb, thinness);
     gNormal = vec4(N, waterRough);
-    gEmissive = vec4(subFoam, wf.x, clamp(vJacobian, 0.0, 2.0), 0.0);
+    gEmissive = vec4(subFoam, outBubblePlume, clamp(vJacobian, 0.0, 2.0), outDepth);
     gMotion = vec4(vel, 2.0, surfFoam);   // gMotion.z = 2.0 LOCKED ocean tag
 }

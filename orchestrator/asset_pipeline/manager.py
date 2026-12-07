@@ -425,12 +425,17 @@ class AssetManager:
             _Img.open(src).convert("RGB").resize((2048, 1024), _Img.Resampling.LANCZOS).save(pot_png)
         return self.ktx2(pot_png, srgb=True)
 
-    def ronin_fabric_materials(self, fabric_png: Path | str) -> dict:
+    def ronin_fabric_materials(self, fabric_png: Path | str,
+                               ronin_glb: Path | str | None = None,
+                               scarf_glb: Path | str | None = None) -> dict:
         """Encode look-dev painterly woven indigo linen (`tex_fabric_painterly.png`) + derived Sobel normal/ORM,
-        weathered wave+maple patterned haori, crimson woven scarf, and ochre woven obi into <=2K BC7 KTX2."""
+        weathered wave+maple patterned haori, crimson woven scarf, and ochre woven obi into <=2K BC7 KTX2,
+        enhanced with pure-NumPy multi-scale `vertex_curvature` + CIE L* `levels` crease darkening (15-20% L*!)."""
         import math as _m
+        import struct as _st
         import numpy as _np
         from PIL import Image as _Img, ImageDraw as _Draw
+        from ..char_sdf_kit import bake_curvature_fold_map
 
         src = Path(fabric_png)
         if not src.is_absolute():
@@ -438,50 +443,100 @@ class AssetManager:
         if not src.exists():
             raise FileNotFoundError(f"fabric texture missing: {src}")
 
-        key = hashlib.sha1(f"ronin_fabrics|{file_hash(src)}|v1".encode()).hexdigest()[:12]
+        def _read_glb_prims(glb_p: Path | str | None) -> dict[str, tuple]:
+            if not glb_p:
+                return {}
+            gp = Path(glb_p)
+            if not gp.is_absolute():
+                gp = self.root / gp
+            if not gp.exists():
+                return {}
+            raw = gp.read_bytes()
+            jlen = _st.unpack_from("<I", raw, 12)[0]
+            j = json.loads(raw[20:20 + jlen])
+            blob = raw[20 + jlen + 8:]
+
+            def _acc(idx: int):
+                a = j["accessors"][idx]
+                bv = j["bufferViews"][a["bufferView"]]
+                off = bv.get("byteOffset", 0) + a.get("byteOffset", 0)
+                comp = {"SCALAR": 1, "VEC2": 2, "VEC3": 3, "VEC4": 4}[a["type"]]
+                dt = {5126: _np.float32, 5125: _np.uint32, 5123: _np.uint16}[a["componentType"]]
+                arr = _np.frombuffer(blob, dtype=dt, count=a["count"] * comp, offset=off)
+                return arr.reshape(a["count"], comp) if comp > 1 else arr
+
+            out = {}
+            for p in j["meshes"][0]["primitives"]:
+                mname = j["materials"][p["material"]]["name"]
+                v = _acc(p["attributes"]["POSITION"]).astype(_np.float64)
+                n = _acc(p["attributes"]["NORMAL"]).astype(_np.float64)
+                u = _acc(p["attributes"]["TEXCOORD_0"]).astype(_np.float64)
+                t = _acc(p["indices"]).astype(_np.int32).reshape(-1, 3)
+                out[mname] = (v, u, t, n)
+            return out
+
+        mesh_sig = ""
+        for gp in (ronin_glb, scarf_glb):
+            if gp:
+                p_ = Path(gp) if Path(gp).is_absolute() else (self.root / gp)
+                if p_.exists():
+                    mesh_sig += f"|{file_hash(p_)}"
+
+        key = hashlib.sha1(f"ronin_fabrics|{file_hash(src)}{mesh_sig}|v3_curv_lstar".encode()).hexdigest()[:12]
         tex_dir = self.assets / "textures" / f"ronin_{key}"
         tex_dir.mkdir(parents=True, exist_ok=True)
+        stats_p = tex_dir / "paint_stats.json"
 
         base_img = _Img.open(src).convert("RGB").resize((1024, 1024), _Img.Resampling.LANCZOS)
-        base_np = _np.asarray(base_img, dtype=_np.float32) / 255.0
+        base_np = _np.asarray(base_img, dtype=_np.float64) / 255.0
 
-        # 1. Base woven linen albedo + Sobel tangent normal + matte linen ORM
         linen_p = tex_dir / "linen_albedo.png"
         nrm_p = tex_dir / "linen_normal.png"
         orm_p = tex_dir / "linen_orm.png"
-        if not linen_p.exists():
-            base_img.save(linen_p)
-        if not nrm_p.exists():
-            luma = 0.299 * base_np[:, :, 0] + 0.587 * base_np[:, :, 1] + 0.114 * base_np[:, :, 2]
-            gx = (_np.roll(luma, -1, axis=1) - _np.roll(luma, 1, axis=1)) * 2.2
-            gy = (_np.roll(luma, -1, axis=0) - _np.roll(luma, 1, axis=0)) * 2.2
-            gz = _np.ones_like(luma)
+        haori_p = tex_dir / "haori_patterned.png"
+        scarf_p = tex_dir / "scarf_crimson.png"
+        obi_p = tex_dir / "obi_ochre.png"
+
+        if not (linen_p.exists() and nrm_p.exists() and orm_p.exists()
+                and haori_p.exists() and scarf_p.exists() and obi_p.exists() and stats_p.exists()):
+            r_prims = _read_glb_prims(ronin_glb)
+            s_prims = _read_glb_prims(scarf_glb)
+            scarf_mesh = next(iter(s_prims.values()), (None, None, None, None))
+            paint_stats: dict[str, dict] = {}
+
+            # 1. Sobel tangent normal + matte linen ORM from base weave tile
+            luma_f = 0.299 * base_np[:, :, 0] + 0.587 * base_np[:, :, 1] + 0.114 * base_np[:, :, 2]
+            gx = (_np.roll(luma_f, -1, axis=1) - _np.roll(luma_f, 1, axis=1)) * 2.2
+            gy = (_np.roll(luma_f, -1, axis=0) - _np.roll(luma_f, 1, axis=0)) * 2.2
+            gz = _np.ones_like(luma_f)
             inv = 1.0 / _np.sqrt(gx * gx + gy * gy + gz * gz + 1e-8)
             nrm = _np.stack([(-gx * inv) * 0.5 + 0.5, (-gy * inv) * 0.5 + 0.5, (gz * inv) * 0.5 + 0.5], axis=-1)
             _Img.fromarray((_np.clip(nrm, 0.0, 1.0) * 255.0).astype(_np.uint8)).save(nrm_p)
-        if not orm_p.exists():
-            luma = 0.299 * base_np[:, :, 0] + 0.587 * base_np[:, :, 1] + 0.114 * base_np[:, :, 2]
-            rough = _np.clip(0.88 - 0.14 * (luma - luma.mean()), 0.72, 0.95)
-            metal = _np.zeros_like(luma)
-            ao = _np.clip(0.76 + 0.45 * luma, 0.55, 1.0)
+
+            rough = _np.clip(0.88 - 0.14 * (luma_f - luma_f.mean()), 0.72, 0.95)
+            metal = _np.zeros_like(luma_f)
+            ao = _np.clip(0.76 + 0.45 * luma_f, 0.55, 1.0)
             orm = _np.stack([rough, metal, ao], axis=-1)
             _Img.fromarray((_np.clip(orm, 0.0, 1.0) * 255.0).astype(_np.uint8)).save(orm_p)
 
-        # 2. Patterned Haori albedo: base painterly linen + weathered ochre wave arcs & crimson autumn maples near lower hem!
-        haori_p = tex_dir / "haori_patterned.png"
-        if not haori_p.exists():
-            h_img = base_img.copy()
+            # 2. Tunic & 8-Pleat Hakama Linen Albedo + multi-scale curvature & CIE L* fold creases
+            th_v, th_u, th_t, th_n = r_prims.get("char_tunic_hakama", (None, None, None, None))
+            linen_baked, paint_stats["tunic_hakama"] = bake_curvature_fold_map(
+                base_np, th_v, th_u, th_t, th_n,
+                tone=("#3c4a62", "#222b3e", "#5b6d8a"), crease_hex="#182038",
+                crease_gain=1.45, crease_depth=0.95, rim_gain=0.45, fold_u_freq=8.0,
+            )
+            _Img.fromarray((_np.clip(linen_baked, 0.0, 1.0) * 255.0).astype(_np.uint8)).save(linen_p)
+
+            # 3. Patterned Haori Albedo: woven linen + weathered ochre wave arcs & crimson maple motifs + curvature creases!
             ov = _Img.new("RGBA", (1024, 1024), (0, 0, 0, 0))
             dr = _Draw.Draw(ov)
-            # Weathered ochre-gold Japanese seigaiha/rolling wave band along lower hem (y = 700..960)
             for wx in range(-64, 1088, 140):
                 for rad, col in ((96, (176, 144, 96, 118)), (76, (152, 122, 80, 92)), (54, (194, 162, 110, 76))):
                     dr.arc([wx - rad, 780 - rad, wx + rad, 780 + rad], start=195, end=345, fill=col, width=10)
-            # Subtle weathered autumn dust fade near very bottom hem
             for y in range(860, 1024, 4):
                 a = int(68 * ((y - 860) / 164.0) ** 1.4)
                 dr.line([(0, y), (1024, y)], fill=(138, 114, 84, a), width=4)
-            # Painted crimson-terracotta 5-lobed autumn maple motifs along sleeves & lower coat
             rng_m = _np.random.default_rng(77)
             for cx, cy, sz in [(180, 660, 48), (440, 700, 42), (720, 650, 52), (910, 710, 44),
                                (290, 560, 34), (610, 575, 36), (840, 550, 32)]:
@@ -494,30 +549,42 @@ class AssetManager:
                                _m.exp(-(((abs(a) - 0.72) / 0.25) ** 2)) * 0.82,
                                _m.exp(-(((abs(a) - 1.42) / 0.24) ** 2)) * 0.56, 0.24)
                     r = sz * lobe
-                    x = cx + r * _m.cos(th + ang0)
-                    y = cy + r * _m.sin(th + ang0)
-                    pts.append((x, y))
+                    pts.append((cx + r * _m.cos(th + ang0), cy + r * _m.sin(th + ang0)))
                 dr.polygon(pts, fill=(178, 66, 36, 175))
-            # Composite softly preserving woven linen texture grain underneath
-            ov_np = _np.asarray(ov, dtype=_np.float32) / 255.0
-            a = ov_np[:, :, 3:4]
+            ov_np = _np.asarray(ov, dtype=_np.float64) / 255.0
+            a_m = ov_np[:, :, 3:4]
             weave_mod = 0.78 + 0.44 * _np.clip(base_np.mean(axis=2, keepdims=True) / max(float(base_np.mean()), 1e-4), 0.3, 1.5)
-            comp = base_np * (1.0 - a) + (ov_np[:, :, :3] * weave_mod) * a
-            _Img.fromarray((_np.clip(comp, 0.0, 1.0) * 255.0).astype(_np.uint8)).save(haori_p)
+            comp = base_np * (1.0 - a_m) + (ov_np[:, :, :3] * weave_mod) * a_m
+            ha_v, ha_u, ha_t, ha_n = r_prims.get("char_haori", (None, None, None, None))
+            haori_baked, paint_stats["haori"] = bake_curvature_fold_map(
+                comp, ha_v, ha_u, ha_t, ha_n,
+                tone=("#42526c", "#242f45", "#657998"), crease_hex="#19213c",
+                crease_gain=1.45, crease_depth=0.95, rim_gain=0.30, fold_u_freq=6.0,
+            )
+            _Img.fromarray((_np.clip(haori_baked, 0.0, 1.0) * 255.0).astype(_np.uint8)).save(haori_p)
 
-        # 3. Woven crimson-vermilion scarf albedo & weathered ochre-gold obi albedo (preserving exact linen grain!)
-        scarf_p = tex_dir / "scarf_crimson.png"
-        obi_p = tex_dir / "obi_ochre.png"
-        luma = (0.299 * base_np[:, :, 0] + 0.587 * base_np[:, :, 1] + 0.114 * base_np[:, :, 2])[:, :, None]
-        grain = _np.clip(luma / max(float(luma.mean()), 1e-4), 0.45, 1.48)
-        if not scarf_p.exists():
-            sc = _np.clip(_np.array([0.56, 0.135, 0.105], dtype=_np.float32) * grain, 0.0, 1.0)
-            # Subtle woven faded ochre embroidery lines near scarf hem (v > 0.82)
-            sc[860:882, :, :] = _np.clip(sc[860:882, :, :] * 0.55 + _np.array([0.42, 0.30, 0.16]), 0.0, 1.0)
-            _Img.fromarray((sc * 255.0).astype(_np.uint8)).save(scarf_p)
-        if not obi_p.exists():
-            ob = _np.clip(_np.array([0.68, 0.49, 0.25], dtype=_np.float32) * grain, 0.0, 1.0)
-            _Img.fromarray((ob * 255.0).astype(_np.uint8)).save(obi_p)
+            # 4. Crimson Woven Scarf + Ochre Obi Albedos with calibrated CIE L* fold creases!
+            grain = _np.clip(luma_f[:, :, None] / max(float(luma_f.mean()), 1e-4), 0.45, 1.48)
+            sc_raw = _np.clip(_np.array([0.56, 0.135, 0.105], dtype=_np.float64) * grain, 0.0, 1.0)
+            sc_raw[860:882, :, :] = _np.clip(sc_raw[860:882, :, :] * 0.55 + _np.array([0.42, 0.30, 0.16]), 0.0, 1.0)
+            sc_baked, paint_stats["scarf"] = bake_curvature_fold_map(
+                sc_raw, *scarf_mesh,
+                tone=("#8f241c", "#541214", "#c24432"), crease_hex="#3a0a18",
+                crease_gain=1.35, crease_depth=0.84, rim_gain=0.38, fold_u_freq=5.0,
+            )
+            _Img.fromarray((_np.clip(sc_baked, 0.0, 1.0) * 255.0).astype(_np.uint8)).save(scarf_p)
+
+            ob_raw = _np.clip(_np.array([0.68, 0.49, 0.25], dtype=_np.float64) * grain, 0.0, 1.0)
+            ob_v, ob_u, ob_t, ob_n = r_prims.get("char_obi", (None, None, None, None))
+            ob_baked, paint_stats["obi"] = bake_curvature_fold_map(
+                ob_raw, ob_v, ob_u, ob_t, ob_n,
+                tone=("#ae7d40", "#6c481f", "#d9a966"), crease_hex="#4d3017",
+                crease_gain=1.35, crease_depth=0.88, rim_gain=0.42, fold_u_freq=7.0,
+            )
+            _Img.fromarray((_np.clip(ob_baked, 0.0, 1.0) * 255.0).astype(_np.uint8)).save(obi_p)
+            stats_p.write_text(json.dumps(paint_stats, indent=2), encoding="utf-8")
+        else:
+            paint_stats = json.loads(stats_p.read_text(encoding="utf-8"))
 
         nrm_ktx = self.ktx2(nrm_p, srgb=False, swizzle="normal")
         orm_ktx = self.ktx2(orm_p, srgb=False)
@@ -526,6 +593,8 @@ class AssetManager:
             "haori":        {"albedo": self.ktx2(haori_p, srgb=True), "normal": nrm_ktx, "orm": orm_ktx},
             "scarf":        {"albedo": self.ktx2(scarf_p, srgb=True), "normal": nrm_ktx, "orm": orm_ktx},
             "obi":          {"albedo": self.ktx2(obi_p,   srgb=True), "normal": nrm_ktx, "orm": orm_ktx},
+            "paint_stats":  paint_stats,
+            "paint_stats_path": self._rel(stats_p),
         }
 
     # -------------------------------------------------------- geometry scaling

@@ -71,6 +71,12 @@ layout(set = 0, binding = 0, std140) uniform Frame {
     // ---- Phase 2: 2.5D Far Parallax Matte Backdrop (+32 B)
     vec4 bgMatteParamsA;    // x = enabled (0/1), y = yawOffset (rad), z = pitchMin (rad), w = pitchMax (rad)
     vec4 bgMatteParamsB;    // x = intensity, y = fogBlend, z = horizontalSpanRad, w = reserved
+    // ---- Stage A: NeuralSpecOcean Coastal Shoreline & Bio-Optical Attenuation (+80 B, strictly opt-in)
+    vec4 coastalParamsA;    // x = enabled (0/1), y = seaLevel (m), z = foamBoost, w = depthScale
+    vec4 coastalParamsB;    // x = minX (m), y = minZ (m), z = invSpanX (1/m), w = invSpanZ (1/m)
+    vec4 coastalAbsorption; // rgb = Pope-Fry/Morel RGB absorption (m^-1), w = clarity
+    vec4 coastalScatter;    // rgb = shallow aquamarine-emerald scatter color, w = shoreSign (+1 = +Z, -1 = -Z)
+    vec4 coastalSeabed;     // rgb = sandy/rocky seabed base albedo, w = waveAmplitude
 } F;
 
 const float PI = 3.14159265359;

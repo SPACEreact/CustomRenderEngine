@@ -103,14 +103,21 @@ private:
     Image bloomMip[BLOOM_LEVELS];   // dual-Kawase chain: 1/2 .. 1/32 resolution, R11G11B10_FLOAT
     Image halA, halB;               // Module 6: quarter-res Kodak Vision3 red-orange optical halation (0.44 MB @ 720p)
     Image oceanDisp, oceanNormal, oceanDispB, oceanNormalB, rippleTex;
+    Image coastalBathyTex, coastalContactTex, swashState[2];
     int oceanN = 256;
     float oceanPatchA = 120.f, oceanPatchB = 18.f;
+    bool anyCoastal = false;
+    int swashReadIdx = 0;
+    float coastalShoreSign = 1.f;
+    uint32_t terrainW = 0, terrainH = 0;
+    std::vector<float> terrainHeights;
     std::map<std::string, Image> textures;
     std::map<std::string, GpuMesh> meshes;
     std::map<std::string, VertexCacheMesh> vcacheMeshes;
     GpuMesh oceanGrid;
     std::map<std::string, VkDescriptorSet> materialSets;
-    VkDescriptorSet oceanSet = VK_NULL_HANDLE, frameSet = VK_NULL_HANDLE, instanceSet = VK_NULL_HANDLE;
+    VkDescriptorSet oceanSet[2] = {VK_NULL_HANDLE, VK_NULL_HANDLE};
+    VkDescriptorSet frameSet = VK_NULL_HANDLE, instanceSet = VK_NULL_HANDLE;
     std::string loadedVolume;
 
     VkDescriptorSetLayout frameLayout = VK_NULL_HANDLE, materialLayout = VK_NULL_HANDLE,
@@ -124,7 +131,7 @@ private:
     ComputePass gtao, gtaoBlur, volFog, volumetricGodrays, volFogBlur, lighting, volume, ssgiPass, ssgiBlendPass,
                 ssrWater, ssrBlend, shockwavePass, mbTile, mbGather, accumPass, postTsushima, bloomDown, bloomBlur,
                 halationPass, autoExposure, composite;
-    ComputePass oceanSpectrum, oceanFFT, oceanFinalize, debris, sparkSim;
+    ComputePass oceanSpectrum, oceanFFT, oceanFinalize, coastalShallow, debris, sparkSim;
 
     // Module 4: Tier-2 GPU micro-debris, Tier-3 HDR sparks, water-crossing splashes, and 6-frame shockwaves
     struct BlastDesc {
@@ -188,6 +195,8 @@ private:
                                       VkPipelineLayout layout = VK_NULL_HANDLE);
     void setupShot(const ShotDesc& shot, std::vector<DrawRuntime>& draws, uint32_t& debrisOffset);
     void initOcean(const OceanDesc& o);
+    void bakeCoastalFields(const ShotDesc& shot, const std::vector<DrawRuntime>& draws);
+    void stepCoastalShallow(VkCommandBuffer cb, const ShotDesc& shot, float simTime, float dtSim, bool isInit);
     void dispatchOcean(const ShotDesc& shot, float oceanTime, float dtSim);
     void initDebris(const DebrisDesc& d, uint32_t offset);
     void initMicroAndSparks(const ShotDesc& shot, uint32_t offset);

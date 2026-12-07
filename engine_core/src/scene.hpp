@@ -144,12 +144,31 @@ struct DeformationDesc {
     int style = 0; // 0 = wood, 1 = metal, 2 = stone
 };
 
+struct CoastalObstacleDesc {
+    glm::vec2 pos{0.f};
+    float radiusX = 2.f, radiusZ = 2.f, yaw = 0.f;
+    float support = -0.5f, topY = 1.5f;
+};
+
 struct OceanDesc {
     bool enabled = false;
     float patchSize = 140.f, extent = 1400.f, windSpeed = 12.f, amplitude = 1.f, choppiness = 1.f, foam = 0.5f;
     int resolution = 256, grid = 384, seed = 5;
     glm::vec2 windDir{0.8f, 0.6f};
     glm::vec3 deep{0.004f, 0.018f, 0.026f}, sss{0.03f, 0.18f, 0.17f};
+    // Stage A opt-in NeuralSpecOcean coastal shoreline & bio-optical ocean (0 overhead when false)
+    bool coastalShoreline = false;
+    float seaLevel = 0.f;
+    glm::vec2 coastCenter{0.f, -15.f};
+    glm::vec2 coastSpan{360.f, 150.f};
+    std::string waterPalette = "emerald"; // emerald | maldives | pacific | jade | nordic
+    glm::vec3 absorption{0.68f, 0.148f, 0.068f};
+    glm::vec3 scatterColor{0.012f, 0.192f, 0.228f};
+    glm::vec3 seabedColor{0.52f, 0.43f, 0.30f};
+    float clarity = 1.f;
+    float depthScale = 1.f;
+    float foamBoost = 1.f;
+    std::vector<CoastalObstacleDesc> coastalObstacles;
 };
 
 struct DebrisEmitter {

@@ -463,9 +463,52 @@ SceneDesc loadScene(const std::string& path) {
             sh.ocean.amplitude = o.value("amplitude", 1.f);
             sh.ocean.choppiness = o.value("choppiness", 1.f);
             sh.ocean.foam = o.value("foam", 0.5f);
-            sh.ocean.deep = v3(o["deep_color"], sh.ocean.deep);
-            sh.ocean.sss = v3(o["sss_color"], sh.ocean.sss);
+            if (o.contains("deep_color")) sh.ocean.deep = v3(o["deep_color"], sh.ocean.deep);
+            if (o.contains("sss_color")) sh.ocean.sss = v3(o["sss_color"], sh.ocean.sss);
             sh.ocean.seed = o.value("seed", 5);
+
+            sh.ocean.coastalShoreline = o.value("coastal_shoreline", j.value("coastal_shoreline", false));
+            sh.ocean.seaLevel = optFloat(o, "sea_level", 0.f);
+            if (o.contains("coast_center")) sh.ocean.coastCenter = v2(o["coast_center"], sh.ocean.coastCenter);
+            else if (!s.terrainMap.path.empty()) sh.ocean.coastCenter = s.terrainMap.center;
+            if (o.contains("coast_span")) {
+                sh.ocean.coastSpan = glm::max(v2(o["coast_span"], sh.ocean.coastSpan), glm::vec2(16.f));
+            } else if (!s.terrainMap.path.empty()) {
+                sh.ocean.coastSpan = glm::vec2(s.terrainMap.size, s.terrainMap.size);
+            }
+            sh.ocean.waterPalette = optStr(o, "water_palette", "emerald");
+            sh.ocean.clarity = std::clamp(optFloat(o, "clarity", 1.f), 0.35f, 2.5f);
+            sh.ocean.depthScale = std::clamp(optFloat(o, "depth_scale", 1.f), 0.2f, 3.0f);
+            sh.ocean.foamBoost = std::clamp(optFloat(o, "foam_boost", 1.f), 0.f, 3.0f);
+            // Pope & Fry (1997) / Morel & Prieur (1977) calibrated RGB palettes from NeuralSpecOcean
+            glm::vec3 palAbs{0.68f, 0.148f, 0.068f}, palScat{0.012f, 0.192f, 0.228f}, palDeep{0.0026f, 0.036f, 0.124f};
+            if (sh.ocean.waterPalette == "maldives") {
+                palAbs = {0.54f, 0.092f, 0.040f}; palScat = {0.018f, 0.268f, 0.305f}; palDeep = {0.0042f, 0.068f, 0.178f};
+            } else if (sh.ocean.waterPalette == "pacific") {
+                palAbs = {0.86f, 0.215f, 0.046f}; palScat = {0.005f, 0.096f, 0.225f}; palDeep = {0.0014f, 0.018f, 0.118f};
+            } else if (sh.ocean.waterPalette == "jade") {
+                palAbs = {0.66f, 0.118f, 0.112f}; palScat = {0.019f, 0.228f, 0.162f}; palDeep = {0.0030f, 0.048f, 0.082f};
+            } else if (sh.ocean.waterPalette == "nordic") {
+                palAbs = {0.82f, 0.245f, 0.158f}; palScat = {0.010f, 0.108f, 0.142f}; palDeep = {0.0018f, 0.020f, 0.064f};
+            }
+            sh.ocean.absorption = palAbs / sh.ocean.clarity;
+            sh.ocean.scatterColor = palScat;
+            if (sh.ocean.coastalShoreline && !o.contains("deep_color")) sh.ocean.deep = palDeep;
+            if (o.contains("absorption")) sh.ocean.absorption = glm::max(v3(o["absorption"], sh.ocean.absorption), glm::vec3(0.005f));
+            if (o.contains("scatter_color")) sh.ocean.scatterColor = v3(o["scatter_color"], sh.ocean.scatterColor);
+            if (o.contains("seabed_color")) sh.ocean.seabedColor = v3(o["seabed_color"], sh.ocean.seabedColor);
+            for (const auto& ob : o.value("coastal_obstacles", json::array())) {
+                if (!ob.is_object()) continue;
+                CoastalObstacleDesc co;
+                if (ob.contains("pos")) co.pos = v2(ob["pos"], co.pos);
+                float rDef = optFloat(ob, "radius", 2.0f);
+                co.radiusX = std::max(0.3f, optFloat(ob, "radius_x", rDef));
+                co.radiusZ = std::max(0.3f, optFloat(ob, "radius_z", rDef));
+                co.yaw = optFloat(ob, "yaw", 0.f);
+                co.support = optFloat(ob, "support", sh.ocean.seaLevel - 0.5f);
+                co.topY = optFloat(ob, "top_y", sh.ocean.seaLevel + 1.5f);
+                sh.ocean.coastalObstacles.push_back(co);
+            }
         }
         auto& db = js["debris"];
         sh.debris.enabled = db.value("enabled", false);

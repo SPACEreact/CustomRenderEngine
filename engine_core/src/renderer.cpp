@@ -81,6 +81,12 @@ struct FrameUBO {
     // Phase 2: 2.5D Far Parallax Matte Backdrop (+32 B, matching common.glsl bit-for-bit)
     glm::vec4 bgMatteParamsA;      // enabled (0/1), yawOffset (rad), pitchMin (rad), pitchMax (rad)
     glm::vec4 bgMatteParamsB;      // intensity, fogBlend, horizontalSpanRad, 0
+    // Stage A: NeuralSpecOcean Coastal Shoreline & Bio-Optical Attenuation (+80 B, matching common.glsl bit-for-bit)
+    glm::vec4 coastalParamsA;      // enabled (0/1), seaLevel (m), foamBoost, depthScale
+    glm::vec4 coastalParamsB;      // minX (m), minZ (m), invSpanX (1/m), invSpanZ (1/m)
+    glm::vec4 coastalAbsorption;   // rgb = Pope-Fry/Morel RGB absorption (m^-1), w = clarity
+    glm::vec4 coastalScatter;      // rgb = shallow aquamarine-emerald scatter color, w = shoreSign (+1/-1)
+    glm::vec4 coastalSeabed;       // rgb = sandy/rocky seabed base albedo, w = waveAmplitude
 };
 
 struct InstanceGPU {
@@ -174,8 +180,10 @@ static glm::vec2 concentricDisk(float u1, float u2) {
 Renderer::Renderer(VkCore& vk_, const SceneDesc& scene_, const RenderOptions& opt_) : vk(vk_), scene(scene_), opt(opt_) {
     W = std::max(64u, (uint32_t)std::lround(scene.width * opt.scale)) & ~1u;
     H = std::max(64u, (uint32_t)std::lround(scene.height * opt.scale)) & ~1u;
-    for (auto& s : scene.shots)
-        if (s.ocean.enabled) { oceanN = s.ocean.resolution; break; }
+    for (auto& s : scene.shots) {
+        if (s.ocean.enabled && oceanN == 256) oceanN = s.ocean.resolution;
+        if (s.ocean.enabled && s.ocean.coastalShoreline) anyCoastal = true;
+    }
     if (oceanN != 64 && oceanN != 128 && oceanN != 256 && oceanN != 512) oceanN = 256;
     createTargets();
     loadAssets();
@@ -195,7 +203,7 @@ Renderer::~Renderer() {
     for (ComputePass* p : {&gtao, &gtaoBlur, &volFog, &volumetricGodrays, &volFogBlur, &lighting, &volume, &ssgiPass,
                            &ssgiBlendPass, &ssrWater, &ssrBlend, &shockwavePass, &mbTile, &mbGather, &accumPass,
                            &postTsushima, &bloomDown, &bloomBlur, &halationPass, &autoExposure, &composite,
-                           &oceanSpectrum, &oceanFFT, &oceanFinalize, &debris, &sparkSim})
+                           &oceanSpectrum, &oceanFFT, &oceanFinalize, &coastalShallow, &debris, &sparkSim})
         p->destroy(vk);
     clusterCull.destroy(vk);
     for (VkPipeline p : {gbufferPipe, facePipe, oceanPipe, shadowPipe, shadowAlphaPipe, sparkPipe, impostorPipe,
@@ -231,7 +239,8 @@ Renderer::~Renderer() {
                      &terrainMap, &bgMatteTex, &gAlbedo, &gNormal, &gEmissive, &gMotion, &gDepth, &shadowMap,
                      &aoRaw, &aoTemp, &volFogA, &volFogB, &ssgiRT, &ssrRT,
                      &hdrA, &hdrB, &accumHdr, &halA, &halB, &tileMax, &ldr, &oceanDisp, &oceanNormal,
-                     &oceanDispB, &oceanNormalB, &rippleTex})
+                     &oceanDispB, &oceanNormalB, &rippleTex, &coastalBathyTex, &coastalContactTex,
+                     &swashState[0], &swashState[1]})
         vk.destroyImage(*i);
     for (auto& b : bloomMip) vk.destroyImage(b);
     for (Buffer* b : {&ubo, &instances, &exposureBuf, &particles, &microParticles, &microSplashBuf, &sparkBuf,
@@ -275,6 +284,17 @@ void Renderer::createTargets() {
     oceanNormal = vk.createImage({N, N, 1}, FMT_HDR, st);
     oceanDispB = vk.createImage({N, N, 1}, FMT_HDR, st);
     oceanNormalB = vk.createImage({N, N, 1}, FMT_HDR, st);
+    // Stage A opt-in coastal shoreline textures (512x256, +3.50 MB ONLY when coastal_shoreline=true; 0.00 MB when false!)
+    if (anyCoastal) {
+        coastalBathyTex = vk.createImage({512u, 256u, 1u}, FMT_HDR,
+                                         VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+                                         VK_IMAGE_TYPE_2D, 1, "material_textures");
+        coastalContactTex = vk.createImage({512u, 256u, 1u}, VK_FORMAT_R8G8B8A8_UNORM,
+                                           VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+                                           VK_IMAGE_TYPE_2D, 1, "material_textures");
+        swashState[0] = vk.createImage({512u, 256u, 1u}, FMT_HDR, st, VK_IMAGE_TYPE_2D, 1, "render_targets");
+        swashState[1] = vk.createImage({512u, 256u, 1u}, FMT_HDR, st, VK_IMAGE_TYPE_2D, 1, "render_targets");
+    }
 
     // everything lives in GENERAL for the whole run (offline renderer: simplicity over micro-perf)
     VkCommandBuffer cb = vk.beginOneShot();
@@ -282,11 +302,21 @@ void Renderer::createTargets() {
                                &aoRaw, &aoTemp, &volFogA, &volFogB, &ssgiRT, &ssrRT,
                                &hdrA, &hdrB, &accumHdr, &halA, &halB, &tileMax, &ldr,
                                &oceanDisp, &oceanNormal, &oceanDispB, &oceanNormalB};
+    if (anyCoastal) {
+        all.push_back(&swashState[0]);
+        all.push_back(&swashState[1]);
+    }
     for (auto& b : bloomMip) all.push_back(&b);
     for (Image* i : all)
         VkCore::imageBarrier(cb, i->image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_NONE, 0,
                              VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT,
                              i->aspect);
+    if (anyCoastal) {
+        VkCore::imageBarrier(cb, coastalBathyTex.image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                             VK_PIPELINE_STAGE_2_NONE, 0, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_SHADER_READ_BIT);
+        VkCore::imageBarrier(cb, coastalContactTex.image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                             VK_PIPELINE_STAGE_2_NONE, 0, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_SHADER_READ_BIT);
+    }
     VkClearColorValue zero{};
     VkClearColorValue one{{1.f, 1.f, 1.f, 1.f}};
     VkImageSubresourceRange rng{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
@@ -294,6 +324,10 @@ void Renderer::createTargets() {
     vkCmdClearColorImage(cb, oceanNormal.image, VK_IMAGE_LAYOUT_GENERAL, &zero, 1, &rng);
     vkCmdClearColorImage(cb, oceanDispB.image, VK_IMAGE_LAYOUT_GENERAL, &zero, 1, &rng);
     vkCmdClearColorImage(cb, oceanNormalB.image, VK_IMAGE_LAYOUT_GENERAL, &zero, 1, &rng);
+    if (anyCoastal) {
+        vkCmdClearColorImage(cb, swashState[0].image, VK_IMAGE_LAYOUT_GENERAL, &zero, 1, &rng);
+        vkCmdClearColorImage(cb, swashState[1].image, VK_IMAGE_LAYOUT_GENERAL, &zero, 1, &rng);
+    }
     vkCmdClearColorImage(cb, aoRaw.image, VK_IMAGE_LAYOUT_GENERAL, &one, 1, &rng);
     vkCmdClearColorImage(cb, aoTemp.image, VK_IMAGE_LAYOUT_GENERAL, &one, 1, &rng);
     vkCmdClearColorImage(cb, volFogA.image, VK_IMAGE_LAYOUT_GENERAL, &zero, 1, &rng);
@@ -638,6 +672,13 @@ void Renderer::loadTerrainMap() {
                                             VK_IMAGE_TYPE_2D, 1, "material_textures");
                 vk.uploadImage(terrainMap, raw.data(), bytes, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
                 terrainParams = glm::vec4(hdr.cx, hdr.cz, std::max(hdr.size, 1.f), 1.f);
+                if (anyCoastal) {
+                    terrainW = hdr.w;
+                    terrainH = hdr.h;
+                    terrainHeights.resize((size_t)hdr.w * hdr.h);
+                    const auto* h16 = reinterpret_cast<const uint16_t*>(raw.data());
+                    for (size_t i = 0; i < terrainHeights.size(); ++i) terrainHeights[i] = halfToFloat(h16[i * 2]);
+                }
                 std::printf("[engine] terrain heightmap: %s (%ux%u RG16F, %.0fm, y=[%.1f..%.1f], %.2f MB)\n",
                             p.string().c_str(), hdr.w, hdr.h, hdr.size, hdr.minY, hdr.maxY,
                             (double)bytes / 1048576.0);
@@ -865,8 +906,8 @@ void Renderer::createPipelines() {
         VK_CHECK(vkCreateDescriptorSetLayout(vk.device, &li, nullptr, &frameLayout));
     }
     materialLayout = layout({CIS, CIS, CIS}, VF);
-    // Module 5: Dedicated 5-binding oceanSetLayout (dispA, normalA, dispB, normalB, rippleTex)
-    oceanSetLayout = layout({CIS, CIS, CIS, CIS, CIS}, VF);
+    // Module 5 + Stage A: 8-binding oceanSetLayout (dispA, normalA, dispB, normalB, rippleTex, bathy, contact, swash)
+    oceanSetLayout = layout({CIS, CIS, CIS, CIS, CIS, CIS, CIS, CIS}, VF);
     instanceLayout = layout({SB}, VK_SHADER_STAGE_VERTEX_BIT);            // 1-binding: impostorLayout
     gfxInstanceLayout = layout({SB, SB}, VK_SHADER_STAGE_VERTEX_BIT);     // 2-binding: instances + deformBuffer
     VkDescriptorSetLayout sets[3] = {frameLayout, materialLayout, gfxInstanceLayout};
@@ -911,13 +952,21 @@ void Renderer::createPipelines() {
                                  {CIS, texture(m.orm, false, texDefaultORM).view, linearRepeat, RO}});
         materialSets[name] = s;
     }
-    oceanSet = alloc(oceanSetLayout);
     bakeRipples();
-    writeDescriptors(vk, oceanSet, {{CIS, oceanDisp.view, linearRepeat, G},
-                                    {CIS, oceanNormal.view, linearRepeat, G},
-                                    {CIS, oceanDispB.view, linearRepeat, G},
-                                    {CIS, oceanNormalB.view, linearRepeat, G},
-                                    {CIS, rippleTex.view, linearRepeat, RO}});
+    for (int s = 0; s < 2; ++s) {
+        oceanSet[s] = alloc(oceanSetLayout);
+        VkImageView bathyV = anyCoastal ? coastalBathyTex.view : texFlatNormal.view;
+        VkImageView contV = anyCoastal ? coastalContactTex.view : texFlatNormal.view;
+        VkImageView swashV = anyCoastal ? swashState[s].view : oceanDisp.view;
+        writeDescriptors(vk, oceanSet[s], {{CIS, oceanDisp.view, linearRepeat, G},
+                                           {CIS, oceanNormal.view, linearRepeat, G},
+                                           {CIS, oceanDispB.view, linearRepeat, G},
+                                           {CIS, oceanNormalB.view, linearRepeat, G},
+                                           {CIS, rippleTex.view, linearRepeat, RO},
+                                           {CIS, bathyV, linearClamp, RO},
+                                           {CIS, contV, linearClamp, RO},
+                                           {CIS, swashV, linearClamp, G}});
+    }
 
     const std::string d = opt.shaderDir + "/";
     // Half-res GTAO + 2-pass separable bilateral blur
@@ -1017,6 +1066,19 @@ void Renderer::createPipelines() {
     oceanFinalize.create(vk, d + "ocean_finalize.comp.spv", {SB, SI, SI}, 24);
     oceanFinalize.addSet(vk, {{SB, 0, 0, {}, oceanFields.buffer}, {SI, oceanDisp.view}, {SI, oceanNormal.view}});
     oceanFinalize.addSet(vk, {{SB, 0, 0, {}, oceanFields.buffer}, {SI, oceanDispB.view}, {SI, oceanNormalB.view}});
+    if (anyCoastal) {
+        coastalShallow.create(vk, d + "coastal_shallow_water.comp.spv", {UB, CIS, CIS, CIS, SI}, 32);
+        coastalShallow.addSet(vk, {{UB, 0, 0, {}, ubo.buffer},
+                                   {CIS, coastalBathyTex.view, linearClamp, RO},
+                                   {CIS, coastalContactTex.view, linearClamp, RO},
+                                   {CIS, swashState[0].view, linearClamp, G},
+                                   {SI, swashState[1].view}});
+        coastalShallow.addSet(vk, {{UB, 0, 0, {}, ubo.buffer},
+                                   {CIS, coastalBathyTex.view, linearClamp, RO},
+                                   {CIS, coastalContactTex.view, linearClamp, RO},
+                                   {CIS, swashState[1].view, linearClamp, G},
+                                   {SI, swashState[0].view}});
+    }
     // Module 4: Tier-2 GPU micro-debris compute sim (6,144 splinters/gravel + atomic water-crossing splashes)
     debris.create(vk, d + "debris.comp.spv", {SB, SB, CIS, SB}, 48);
     debris.addSet(vk, {{SB, 0, 0, {}, microParticles.buffer}, {SB, 0, 0, {}, instances.buffer},
@@ -1407,6 +1469,20 @@ void Renderer::setupShot(const ShotDesc& shot, std::vector<DrawRuntime>& draws, 
         u->tsushimaStyle = glm::vec4((float)scene.renderStyle, scene.look.painterlyStrength,
                                      scene.look.godraySteps, scene.look.fogMidDist);
         u->tsushimaFog = glm::vec4(scene.look.distantSilhouetteColor, scene.look.distantSilhouetteStrength);
+        if (shot.ocean.enabled && shot.ocean.coastalShoreline) {
+            glm::vec2 span = glm::max(shot.ocean.coastSpan, glm::vec2(16.f));
+            glm::vec2 mn = shot.ocean.coastCenter - span * 0.5f;
+            u->coastalParamsA = glm::vec4(1.f, shot.ocean.seaLevel, shot.ocean.foamBoost, shot.ocean.depthScale);
+            u->coastalParamsB = glm::vec4(mn.x, mn.y, 1.f / span.x, 1.f / span.y);
+            u->coastalAbsorption = glm::vec4(shot.ocean.absorption, shot.ocean.clarity);
+            u->coastalScatter = glm::vec4(shot.ocean.scatterColor, coastalShoreSign);
+            u->coastalSeabed = glm::vec4(shot.ocean.seabedColor, shot.ocean.amplitude);
+        } else {
+            u->coastalParamsA = glm::vec4(0.f);
+        }
+    }
+    if (shot.ocean.enabled && shot.ocean.coastalShoreline && anyCoastal) {
+        bakeCoastalFields(shot, draws);
     }
 
     // Tsushima Module 3: deterministic leaf reset + 1.2s streamline warm-up so leaves swirl naturally from frame 0
@@ -1660,6 +1736,245 @@ void Renderer::stepGpuParticles(const ShotDesc& shot, float tSim, float dtSim, c
     }
 }
 
+void Renderer::stepCoastalShallow(VkCommandBuffer cb, const ShotDesc& shot, float simTime, float dtSim, bool isInit) {
+    struct CoastalPC {
+        float time, dt, amplitude, foamBoost, initPass, shoreSign;
+        int W, H;
+    } pc{simTime, dtSim, shot.ocean.amplitude, shot.ocean.foamBoost, isInit ? 1.f : 0.f, coastalShoreSign, 512, 256};
+    coastalShallow.bind(cb, (size_t)swashReadIdx);
+    vkCmdPushConstants(cb, coastalShallow.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
+    vkCmdDispatch(cb, groups(512u, 16u), groups(256u, 16u), 1);
+    fullBarrier(cb);
+    swashReadIdx ^= 1;
+}
+
+void Renderer::bakeCoastalFields(const ShotDesc& shot, const std::vector<DrawRuntime>& draws) {
+    constexpr int BW = 512, BH = 256;
+    const auto& oc = shot.ocean;
+    const glm::vec2 span = glm::max(oc.coastSpan, glm::vec2(16.f));
+    const glm::vec2 mn = oc.coastCenter - span * 0.5f;
+    const float dx = span.x / (float)BW;
+    const float dz = span.y / (float)BH;
+
+    auto sampleBedRel = [&](float wx, float wz) -> float {
+        if (terrainW >= 2 && terrainH >= 2 && terrainHeights.size() == (size_t)terrainW * terrainH) {
+            float u = (wx - terrainParams.x) / std::max(terrainParams.z, 1.f) + 0.5f;
+            float v = (wz - terrainParams.y) / std::max(terrainParams.z, 1.f) + 0.5f;
+            float fx = std::clamp(u, 0.f, 1.f) * (float)(terrainW - 1);
+            float fz = std::clamp(v, 0.f, 1.f) * (float)(terrainH - 1);
+            uint32_t x0 = (uint32_t)fx, z0 = (uint32_t)fz;
+            uint32_t x1 = std::min(x0 + 1u, terrainW - 1u), z1 = std::min(z0 + 1u, terrainH - 1u);
+            float tx = fx - (float)x0, tz = fz - (float)z0;
+            float h00 = terrainHeights[(size_t)z0 * terrainW + x0];
+            float h10 = terrainHeights[(size_t)z0 * terrainW + x1];
+            float h01 = terrainHeights[(size_t)z1 * terrainW + x0];
+            float h11 = terrainHeights[(size_t)z1 * terrainW + x1];
+            float h = glm::mix(glm::mix(h00, h10, tx), glm::mix(h01, h11, tx), tz);
+            return h - oc.seaLevel;
+        }
+        // Smooth curved sandy beach fallback when no terrain .hmap is provided
+        float shoreZ = mn.y + span.y * 0.68f + 3.2f * std::sin(wx * 0.045f) + 1.4f * std::cos(wx * 0.11f - 0.6f);
+        float rel = wz - shoreZ;
+        return rel >= 0.f ? (rel * 0.085f) : (rel * 0.075f - 0.00045f * rel * rel);
+    };
+
+    std::vector<float> bathy((size_t)BW * BH * 4, 0.f);
+    double sumNearMinZ = 0.0, sumNearMaxZ = 0.0;
+    for (int j = 0; j < BH; ++j) {
+        float wz = mn.y + ((float)j + 0.5f) * dz;
+        for (int i = 0; i < BW; ++i) {
+            float wx = mn.x + ((float)i + 0.5f) * dx;
+            float b = sampleBedRel(wx, wz);
+            bathy[((size_t)j * BW + i) * 4 + 0] = b;
+            if (j < 16) sumNearMinZ += b;
+            if (j >= BH - 16) sumNearMaxZ += b;
+        }
+    }
+    coastalShoreSign = (sumNearMaxZ >= sumNearMinZ) ? 1.f : -1.f;
+    if (ubo.mapped) reinterpret_cast<FrameUBO*>(ubo.mapped)->coastalScatter.w = coastalShoreSign;
+
+    // Collect explicit coastal obstacles + auto-harvest shoreline rocks/piers intersecting [seaLevel-1.5, seaLevel+0.8]
+    std::vector<CoastalObstacleDesc> obs = oc.coastalObstacles;
+    for (const auto& r : draws) {
+        if (r.desc->floatOnOcean) continue;
+        auto mi = meshes.find(r.desc->mesh);
+        if (mi == meshes.end()) continue;
+        const GpuMesh& m = mi->second;
+        glm::vec3 ext = m.bmax - m.bmin;
+        if (ext.y < 0.25f) continue;
+        for (const glm::mat4& M : r.base) {
+            float sx = glm::length(glm::vec3(M[0]));
+            float sy = glm::length(glm::vec3(M[1]));
+            float sz = glm::length(glm::vec3(M[2]));
+            float wxExt = ext.x * sx, wzExt = ext.z * sz;
+            if (wxExt > 35.f || wzExt > 35.f) continue; // skip terrain/ground meshes
+            glm::vec3 centerW = glm::vec3(M * glm::vec4((m.bmin + m.bmax) * 0.5f, 1.f));
+            float minY = centerW.y - 0.5f * ext.y * sy;
+            float maxY = centerW.y + 0.5f * ext.y * sy;
+            if (minY > oc.seaLevel + 0.80f || maxY < oc.seaLevel - 1.50f) continue;
+            CoastalObstacleDesc co{};
+            co.pos = {centerW.x, centerW.z};
+            co.radiusX = std::max(0.45f, 0.48f * wxExt);
+            co.radiusZ = std::max(0.45f, 0.48f * wzExt);
+            co.yaw = std::atan2(M[0].z, M[0].x);
+            co.support = minY - oc.seaLevel;
+            co.topY = maxY - oc.seaLevel;
+            obs.push_back(co);
+        }
+    }
+
+    // Splat rock proximity (B), leeward V-wake (A) & contact AO / outward rock normals / tight meniscus
+    std::vector<float> accNx((size_t)BW * BH, 0.f), accNz((size_t)BW * BH, 0.f), accW((size_t)BW * BH, 0.f);
+    std::vector<uint8_t> contact((size_t)BW * BH * 4, 0u);
+    for (size_t k = 0; k < (size_t)BW * BH; ++k) { contact[k * 4 + 1] = 128u; contact[k * 4 + 2] = 128u; }
+
+    for (const CoastalObstacleDesc& r : obs) {
+        if (r.support > 0.65f || r.topY < -1.45f) continue;
+        float wetF = std::clamp((0.65f - r.support) / 0.50f, 0.f, 1.f) * std::clamp((r.topY + 0.35f) / 0.55f, 0.25f, 1.f);
+        if (wetF <= 0.01f) continue;
+        float rx = std::max(0.42f, r.radiusX * 0.94f);
+        float rz = std::max(0.42f, r.radiusZ * 0.94f);
+        float meanR = std::sqrt(rx * rz);
+        float maxR = std::max(rx, rz);
+        float co = std::cos(r.yaw), si = std::sin(r.yaw);
+        float proxRange = 2.45f + 0.44f * meanR;
+        float menHalo = 1.45f + 0.30f * std::min(1.8f, maxR);
+        float wakeLen = 3.2f + 3.4f * std::min(1.65f, maxR);
+        float pad = maxR + std::max(proxRange, wakeLen) + 1.f;
+
+        int i0 = std::max(0, (int)std::floor((r.pos.x - pad - mn.x) / dx));
+        int i1 = std::min(BW - 1, (int)std::ceil((r.pos.x + pad - mn.x) / dx));
+        int j0 = std::max(0, (int)std::floor((r.pos.y - pad - mn.y) / dz));
+        int j1 = std::min(BH - 1, (int)std::ceil((r.pos.y + pad - mn.y) / dz));
+        for (int j = j0; j <= j1; ++j) {
+            float wz = mn.y + ((float)j + 0.5f) * dz;
+            float dzw = wz - r.pos.y;
+            float dzShore = dzw * coastalShoreSign;
+            for (int i = i0; i <= i1; ++i) {
+                float wx = mn.x + ((float)i + 0.5f) * dx;
+                float dxw = wx - r.pos.x;
+                float u = dxw * co + dzw * si;
+                float v = -dxw * si + dzw * co;
+                float ell = std::hypot(u / rx, v / rz);
+                float distM = std::max(0.f, (ell - 1.f) * meanR);
+                size_t pIdx = (size_t)j * BW + i;
+                if (distM < proxRange) {
+                    float q = 1.f - distM / proxRange;
+                    q = q * q * (3.f - 2.f * q) * wetF;
+                    bathy[pIdx * 4 + 2] = std::max(bathy[pIdx * 4 + 2], q);
+                }
+                if (dzShore > -0.3f * rz && dzShore < wakeLen) {
+                    float along = std::max(0.f, (dzShore + 0.3f * rz) / wakeLen);
+                    float spread = rx * (0.85f + 1.35f * along);
+                    float sideN = std::fabs(dxw) / std::max(0.35f, spread);
+                    float lobe = std::exp(-std::pow((sideN - 0.58f) / 0.48f, 2.f));
+                    float core = std::exp(-sideN * sideN * 1.6f) * 0.55f;
+                    float wake = std::max(lobe, core) * (1.f - along) * (1.f - along * 0.35f) * wetF * (ell > 0.82f ? 1.f : ell);
+                    bathy[pIdx * 4 + 3] = std::max(bathy[pIdx * 4 + 3], std::min(1.f, wake));
+                }
+                if (distM < menHalo) {
+                    float mq = 1.f - distM / menHalo;
+                    mq = mq * mq * (3.f - 2.f * mq) * wetF;
+                    uint8_t aoB = (uint8_t)std::lround(std::clamp(mq * 0.85f, 0.f, 1.f) * 255.f);
+                    uint8_t menB = (uint8_t)std::lround(std::clamp(mq, 0.f, 1.f) * 255.f);
+                    contact[pIdx * 4 + 0] = std::max(contact[pIdx * 4 + 0], aoB);
+                    contact[pIdx * 4 + 3] = std::max(contact[pIdx * 4 + 3], menB);
+                    float rad = std::hypot(dxw, dzw);
+                    if (rad > 1e-4f) {
+                        accNx[pIdx] += (dxw / rad) * mq;
+                        accNz[pIdx] += (dzw / rad) * mq;
+                        accW[pIdx] += mq;
+                    }
+                }
+            }
+        }
+    }
+    for (size_t k = 0; k < (size_t)BW * BH; ++k) {
+        if (accW[k] > 1e-4f) {
+            float nx = accNx[k], nz = accNz[k];
+            float l = std::hypot(nx, nz);
+            if (l > 1e-4f) { nx /= l; nz /= l; }
+            contact[k * 4 + 1] = (uint8_t)std::lround(std::clamp(nx * 0.5f + 0.5f, 0.f, 1.f) * 255.f);
+            contact[k * 4 + 2] = (uint8_t)std::lround(std::clamp(nz * 0.5f + 0.5f, 0.f, 1.f) * 255.f);
+        }
+    }
+
+    // 3 separable [0.25, 0.5, 0.25] binomial passes on rockProx (B) & rockWake (A)
+    std::vector<float> tmpBA((size_t)BW * BH * 2, 0.f);
+    for (int pass = 0; pass < 3; ++pass) {
+        for (int j = 0; j < BH; ++j)
+            for (int i = 0; i < BW; ++i) {
+                int im = std::max(0, i - 1), ip = std::min(BW - 1, i + 1);
+                size_t a0 = ((size_t)j * BW + im) * 4, a1 = ((size_t)j * BW + i) * 4, a2 = ((size_t)j * BW + ip) * 4;
+                size_t dst = ((size_t)j * BW + i) * 2;
+                tmpBA[dst + 0] = 0.25f * bathy[a0 + 2] + 0.5f * bathy[a1 + 2] + 0.25f * bathy[a2 + 2];
+                tmpBA[dst + 1] = 0.25f * bathy[a0 + 3] + 0.5f * bathy[a1 + 3] + 0.25f * bathy[a2 + 3];
+            }
+        for (int j = 0; j < BH; ++j)
+            for (int i = 0; i < BW; ++i) {
+                int jm = std::max(0, j - 1), jp = std::min(BH - 1, j + 1);
+                size_t b0 = ((size_t)jm * BW + i) * 2, b1 = ((size_t)j * BW + i) * 2, b2 = ((size_t)jp * BW + i) * 2;
+                size_t dst = ((size_t)j * BW + i) * 4;
+                bathy[dst + 2] = 0.25f * tmpBA[b0 + 0] + 0.5f * tmpBA[b1 + 0] + 0.25f * tmpBA[b2 + 0];
+                bathy[dst + 3] = 0.25f * tmpBA[b0 + 1] + 0.5f * tmpBA[b1 + 1] + 0.25f * tmpBA[b2 + 1];
+            }
+    }
+
+    // March 2D refracted Eikonal wave travel time tau(x,z) from offshore -> shoreward (+Huygens smoothing)
+    auto celerity = [](float depth) -> float {
+        if (depth <= 0.06f) return 1.85f;
+        float d = std::clamp(depth, 0.08f, 3.2f);
+        float cDisp = std::sqrt((9.81f * std::tanh(0.34f * d)) / 0.34f);
+        return std::clamp(cDisp, 1.65f, 4.65f);
+    };
+    std::vector<double> tauRow(BW, 0.0), tauNext(BW, 0.0);
+    int jStart = (coastalShoreSign > 0.f) ? 0 : (BH - 1);
+    int jStep = (coastalShoreSign > 0.f) ? 1 : -1;
+    for (int step = 0; step < BH; ++step) {
+        int j = jStart + step * jStep;
+        if (step == 0) {
+            for (int i = 0; i < BW; ++i) bathy[((size_t)j * BW + i) * 4 + 1] = 0.f;
+            continue;
+        }
+        for (int i = 0; i < BW; ++i) {
+            size_t idx = ((size_t)j * BW + i) * 4;
+            float depth = std::max(0.f, -bathy[idx + 0]);
+            float speed = celerity(depth) * (1.f - 0.22f * bathy[idx + 2]);
+            tauNext[i] = tauRow[i] + (double)dz / (double)speed;
+        }
+        for (int pass = 0; pass < 2; ++pass) {
+            for (int i = 0; i < BW; ++i) {
+                int im = std::max(0, i - 1), ip = std::min(BW - 1, i + 1);
+                tauRow[i] = 0.68 * tauNext[i] + 0.16 * (tauNext[im] + tauNext[ip]);
+            }
+            tauNext = tauRow;
+        }
+        for (int i = 0; i < BW; ++i) bathy[((size_t)j * BW + i) * 4 + 1] = (float)tauRow[i];
+    }
+
+    std::vector<uint16_t> bathyHalf(bathy.size());
+    for (size_t k = 0; k < bathy.size(); ++k) bathyHalf[k] = floatToHalf(bathy[k]);
+    vk.uploadImage(coastalBathyTex, bathyHalf.data(), bathyHalf.size() * sizeof(uint16_t),
+                   VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    vk.uploadImage(coastalContactTex, contact.data(), contact.size(), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+
+    // Deterministic 54-step (14.0s) GPU warmup for shot-local & --workers 2 parity
+    swashReadIdx = 0;
+    vk.beginCommandBuffer(oceanCb);
+    const float coarseSpan = 10.4f, fineSpan = 3.6f;
+    const int coarseSteps = 22, fineSteps = 32;
+    const float coarseDt = coarseSpan / (float)coarseSteps, fineDt = fineSpan / (float)fineSteps;
+    const float t0 = shotOceanTime - coarseSpan - fineSpan;
+    stepCoastalShallow(oceanCb, shot, t0, coarseDt, true);
+    for (int k = 1; k <= coarseSteps; ++k) stepCoastalShallow(oceanCb, shot, t0 + (float)k * coarseDt, coarseDt, false);
+    const float tFine0 = shotOceanTime - fineSpan;
+    for (int k = 1; k <= fineSteps; ++k) stepCoastalShallow(oceanCb, shot, tFine0 + (float)k * fineDt, fineDt, false);
+    vk.submitWithFence(oceanCb, oceanFence);
+    vk.waitFence(oceanFence);
+    std::printf("[engine] coastal shoreline: 512x256 FP16 bathy+swash baked (%zu obstacles, palette=%s, shore=%sZ, 54-step warmup)\n",
+                obs.size(), oc.waterPalette.c_str(), coastalShoreSign > 0.f ? "+" : "-");
+}
+
 void Renderer::dispatchOcean(const ShotDesc& shot, float oceanTime, float dtSim) {
     vk.beginCommandBuffer(oceanCb);
     VkCommandBuffer cb = oceanCb;
@@ -1691,6 +2006,15 @@ void Renderer::dispatchOcean(const ShotDesc& shot, float oceanTime, float dtSim)
     // Cascade B (18m wind ripples) first, then Cascade A (120m rolling swells) + readback for CPU buoyancy/physics
     runCascade(1, oceanPatchB, std::min(shot.ocean.choppiness * 0.95f, 1.35f), shot.ocean.foam * 0.85f);
     runCascade(0, oceanPatchA, shot.ocean.choppiness, shot.ocean.foam);
+
+    if (shot.ocean.coastalShoreline && anyCoastal && dtSim > 1e-5f) {
+        float clamped = std::min(0.20f, dtSim);
+        int substeps = clamped > 0.055f ? 2 : 1;
+        float subDt = clamped / (float)substeps;
+        for (int s = 0; s < substeps; ++s) {
+            stepCoastalShallow(cb, shot, oceanTime - (float)(substeps - 1 - s) * subDt, subDt, false);
+        }
+    }
 
     VkBufferImageCopy c{};
     c.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
@@ -2237,6 +2561,17 @@ void Renderer::renderFrame(const ShotDesc& shot, int frame, std::vector<DrawRunt
                                      scene.bgMatte.pitchMin, scene.bgMatte.pitchMax);
         u.bgMatteParamsB = glm::vec4(scene.bgMatte.intensity, scene.bgMatte.fogBlend,
                                      scene.bgMatte.yawSpan, 0.f);
+        if (shot.ocean.enabled && shot.ocean.coastalShoreline && anyCoastal) {
+            glm::vec2 cSpan = glm::max(shot.ocean.coastSpan, glm::vec2(16.f));
+            glm::vec2 cMin = shot.ocean.coastCenter - cSpan * 0.5f;
+            u.coastalParamsA = glm::vec4(1.f, shot.ocean.seaLevel, shot.ocean.foamBoost, shot.ocean.depthScale);
+            u.coastalParamsB = glm::vec4(cMin.x, cMin.y, 1.f / cSpan.x, 1.f / cSpan.y);
+            u.coastalAbsorption = glm::vec4(shot.ocean.absorption, shot.ocean.clarity);
+            u.coastalScatter = glm::vec4(shot.ocean.scatterColor, coastalShoreSign);
+            u.coastalSeabed = glm::vec4(shot.ocean.seabedColor, shot.ocean.amplitude);
+        } else {
+            u.coastalParamsA = glm::vec4(0.f);
+        }
         {
             std::vector<const VolumeDesc*> vols;
             for (auto& v : shot.volumes) {
@@ -2557,7 +2892,7 @@ void Renderer::renderFrame(const ShotDesc& shot, int frame, std::vector<DrawRunt
             }
             if (!shadowPass && shot.ocean.enabled) {
                 vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, oceanPipe);
-                VkDescriptorSet oSets[2] = {frameSet, oceanSet};
+                VkDescriptorSet oSets[2] = {frameSet, oceanSet[swashReadIdx]};
                 vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, oceanPipeLayout, 0, 2, oSets, 0, nullptr);
                 vkCmdBindVertexBuffers(cb, 0, 1, &oceanGrid.vbo.buffer, &zero);
                 vkCmdBindIndexBuffer(cb, oceanGrid.ibo.buffer, 0, VK_INDEX_TYPE_UINT32);

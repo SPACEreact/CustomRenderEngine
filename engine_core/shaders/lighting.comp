@@ -401,14 +401,57 @@ void main() {
         vec3 sss = F.oceanSSS.rgb * (thin * thin) * sssDrive;
 
         // Deep storm ocean body + subtle submerged turquoise foam layer
-        vec3 body = F.oceanDeep.rgb * (amb * 0.72 + sunRad * 0.10 + flashCol * 0.16) + sss;
-        vec3 subFoamCol = mix(F.oceanDeep.rgb * 2.5, vec3(0.22, 0.34, 0.36), 0.55) * (amb * 0.9 + keyRad * 0.15 * sh);
-        body = mix(body, subFoamCol, subFoam * 0.55);
+        // Stage A opt-in NeuralSpecOcean Pope-Fry/Morel dual-path Beer-Lambert coastal bio-optics
+        float shSun = rim ? 1.0 : sh;
+        if (F.coastalParamsA.x > 0.5) {
+            float waterDepth = max(e.a, 0.0);
+            float bubblePlume = clamp(e.g, 0.0, 1.0);
+            float effDepth = waterDepth * max(F.coastalParamsA.w, 0.1);
+            float cosRefr = sqrt(max(0.44, 1.0 - (1.0 - NoV * NoV) * 0.5626));
+            float optPath = min(effDepth / cosRefr, 36.0);
+            vec3 absRGB = max(F.coastalAbsorption.rgb, vec3(0.005));
+            vec3 tr = exp(-absRGB * optPath * 1.16);
+            vec3 downKd = clamp(absRGB * 0.58 + vec3(0.032, 0.038, 0.016), vec3(0.01), vec3(2.4));
+            vec3 downTr = exp(-downKd * effDepth / 0.82);
 
-        col = mix(body, refl, fres);
+            float sandGrain = 0.5 + 0.5 * sin(wp.x * 1.7 + sin(wp.z * 1.3)) * cos(wp.z * 1.9 - sin(wp.x * 0.9));
+            vec3 seabedAlb = F.coastalSeabed.rgb * mix(0.86, 1.14, sandGrain);
+            vec3 sunNorm = min(sunRad * 0.24 + (rim ? rimRad * 0.18 : vec3(0.0)) + amb * 0.76, vec3(2.2));
+            vec3 seabedLit = seabedAlb * downTr * (sunRad * max(L.y, 0.14) * shSun * 0.34
+                             + (rim ? rimRad * max(Lr.y, 0.12) * sh * 0.24 : vec3(0.0)) + amb * 0.82);
+
+            vec3 litMalachite = F.coastalScatter.rgb * 1.24 * sunNorm * mix(0.48, 1.0, sh);
+            vec3 midPeacock   = mix(F.coastalScatter.rgb * 0.78, F.oceanDeep.rgb * 2.45, 0.50) * sunNorm * mix(0.54, 1.0, sh);
+            vec3 deepPelagic  = F.oceanDeep.rgb * (amb * 0.74 + sunRad * 0.10 + flashCol * 0.16);
+            vec3 volScatter   = mix(mix(litMalachite, midPeacock, smoothstep(0.85, 3.80, optPath)),
+                                    deepPelagic, smoothstep(2.60, 12.80, optPath));
+
+            // Deane-Stokes / Terrill-Melville-Stramski aerated bubble-plume subsurface emulsion
+            vec3 emulsionCol = mix(F.coastalScatter.rgb * 0.72, vec3(0.11, 0.22, 0.24), 0.46) * sunNorm;
+            vec3 body = seabedLit * tr + volScatter * (1.0 - tr);
+            body = mix(body, emulsionCol, bubblePlume * 0.66);
+
+            // Beer-Lambert wave-crest backlit translucency
+            vec3 wedgeExt = clamp(absRGB * vec3(2.35, 0.92, 1.95), vec3(0.04), vec3(3.2));
+            vec3 wedgeBeer = exp(-wedgeExt * mix(2.40, 0.42, thin));
+            body += (F.coastalScatter.rgb * 1.12 + vec3(0.004, 0.032, 0.024)) * wedgeBeer * sssDrive * (thin * thin * 0.85);
+
+            // Ross-Bruneton roughness-attenuated Fresnel (F0 = 0.0204) + aeration damping + soft shoreline meniscus
+            float sigmaR = clamp(reflRough * 0.55, 0.02, 0.45);
+            float maxGrazF = clamp(1.0 - 1.05 * sigmaR, 0.56, 0.95);
+            float nvF = max(NoV, 0.032 + 0.58 * sigmaR);
+            float coastFres = 0.0204 + (maxGrazF - 0.0204) * pow(1.0 - nvF, 5.0);
+            float meniscusF = mix(0.28, 1.0, smoothstep(0.006, 0.16, waterDepth));
+            col = mix(body, refl, clamp(coastFres * (1.0 - 0.34 * bubblePlume) * meniscusF, 0.0, 0.95));
+        } else {
+            vec3 body = F.oceanDeep.rgb * (amb * 0.72 + sunRad * 0.10 + flashCol * 0.16) + sss;
+            vec3 subFoamCol = mix(F.oceanDeep.rgb * 2.5, vec3(0.22, 0.34, 0.36), 0.55) * (amb * 0.9 + keyRad * 0.15 * sh);
+            body = mix(body, subFoamCol, subFoam * 0.55);
+
+            col = mix(body, refl, fres);
+        }
 
         // Dual-lobe distance-AA specular glints (sharp solar sparkle + broad atmospheric sheen)
-        float shSun = rim ? 1.0 : sh;
         float glintSharp = clamp(F.oceanSSS.w, 0.2, 4.0);
         float aSharp = clamp(mix(0.028, 0.15, distFade) / glintSharp + foam * 0.35, 0.015, 0.65);
         float aBroad = clamp(mix(0.16, 0.36, distFade) + foam * 0.3, 0.08, 0.8);
@@ -440,8 +483,10 @@ void main() {
             col += F.lightColor[i].rgb * lightAtten(d, F.lightPos[i].w) * (s * 4.5 + 0.008);
         }
 
-        // Crisp sunlit lacy foam surf
-        vec3 foamAlbedo = vec3(0.84, 0.88, 0.90);
+        // Crisp sunlit lacy foam surf (Kokhanovsky 3-value aquamarine-to-ivory foam when coastal_shoreline=true)
+        vec3 foamAlbedo = F.coastalParamsA.x > 0.5
+            ? mix(vec3(0.76, 0.88, 0.90), vec3(0.97, 0.98, 0.98), smoothstep(0.18, 0.82, foam))
+            : vec3(0.84, 0.88, 0.90);
         vec3 foamLit = foamAlbedo * (
             sunRad * max(dot(N, L), 0.0) * shSun * 0.38
             + (rim ? rimRad * max(dot(N, Lr), 0.0) * sh * 0.28 : vec3(0.0))
@@ -484,9 +529,11 @@ void main() {
             charLitBand = 0.18 + 0.42 * bandMid + 0.40 * bandHi;
             vec3 pbrKey = brdfFull(N, V, Lk, albedo, rough, metal, energyComp, clearcoat) * keyRad * shKey;
             vec3 stylDiff = (1.0 - metal) * (albedo / PI) * keyRad * (charLitBand * 0.92);
-            // Soft cool slate-indigo terminator tint in shadowed half of character planes
+            // Soft cool slate-indigo terminator tint in shadowed half + warm Gaussian terminator band (code-built-character-skill)
             vec3 coolShTint = mix(vec3(0.72, 0.80, 1.06), vec3(1.0), bandMid);
             col = mix(pbrKey, stylDiff * coolShTint, 0.70);
+            float termBand = exp(-pow((ndotlSh - 0.08) * 3.2, 2.0));
+            col += vec3(1.18, 0.76, 0.48) * (0.14 * termBand * (1.0 - metal)) * (albedo / PI) * keyRad;
             // Preserve sharp GGX specular lobe on glossy eyes/tears (rough < 0.22)
             if (rough < 0.25) {
                 float NoLk = max(ndotlK, 0.0);

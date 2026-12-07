@@ -1,0 +1,162 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+#include "coastal_common.glsl"
+
+// Pure-GPU 512x256 FP16 Ping-Pong Coastal Shallow-Water / Swash / Boulder-Deflected Foam PDE.
+// Ported from NeuralSpecOcean SwashRigGPU.js (MIT License, Web Worker PINNs excluded).
+// Channels of swashNextImg (RGBA16F):
+//   R = wet     : sand moisture saturation (0..1, 14-22s drying)
+//   G = film    : thin receding mirror water sheet (0..1, 3.8-6.8s drainage)
+//   B = foamAdv : semi-Lagrangian advected surf & boulder-deflected foam trail (0..1)
+//   A = strand  : delicate high-water strandline bubble residue deposited during retreat (0..1)
+layout(local_size_x = 16, local_size_y = 16) in;
+
+layout(set = 0, binding = 1) uniform sampler2D coastalBathyTex;   // 512x256 RGBA16F: bedRel, tau, rockProx, rockWake
+layout(set = 0, binding = 2) uniform sampler2D coastalContactTex; // 512x256 RGBA8:   basalAO, outNx, outNz, tightRockProx
+layout(set = 0, binding = 3) uniform sampler2D swashPrevTex;      // 512x256 RGBA16F: previous state
+layout(set = 0, binding = 4, rgba16f) uniform writeonly image2D swashNextImg;
+
+layout(push_constant) uniform PC {
+    float time;
+    float dt;
+    float amplitude;
+    float foamBoost;
+    float initPass;
+    float shoreSign;
+    int   W;
+    int   H;
+} pc;
+
+void main() {
+    ivec2 id = ivec2(gl_GlobalInvocationID.xy);
+    if (id.x >= pc.W || id.y >= pc.H) return;
+
+    vec2 texSize = vec2(float(pc.W), float(pc.H));
+    vec2 texel = 1.0 / texSize;
+    vec2 uv = (vec2(id) + 0.5) * texel;
+    vec2 span = 1.0 / max(F.coastalParamsB.zw, vec2(1e-5));
+    vec2 worldP = F.coastalParamsB.xy + uv * span;
+
+    vec4 bathy = textureLod(coastalBathyTex, uv, 0.0);
+    float bed = bathy.r;
+    if (pc.initPass < 0.5) {
+        if (bed > 1.15) {
+            imageStore(swashNextImg, id, vec4(0.0));
+            return;
+        }
+        if (bed < -5.8) {
+            imageStore(swashNextImg, id, vec4(1.0, 1.0, 0.0, 0.0));
+            return;
+        }
+    }
+
+    float rockWake = bathy.a;
+    vec4 contactData = textureLod(coastalContactTex, uv, 0.0);
+    float tightRockProx = contactData.a;
+
+    vec4 hydro = evaluateCoastalHydro(coastalBathyTex, worldP, pc.time, pc.amplitude, pc.shoreSign);
+    float eta = hydro.x;
+    float breaker = hydro.y;
+    float swashLip = hydro.z;
+    float crossVel = hydro.w;
+    float depth = eta - bed;
+
+    if (pc.initPass > 0.5) {
+        float amp = clamp(pc.amplitude / 0.65, 0.25, 2.0);
+        float lobeReach = 1.0 + 0.14 * sin(worldP.x * 0.125 + 0.6) + 0.085 * cos(worldP.x * 0.26 - 1.05);
+        float grainVar = (coastalNoise(worldP * 0.11) - 0.5) * 0.055;
+        float maxReach = 0.30 * amp * lobeReach * (1.0 - 0.28 * rockWake) + grainVar;
+        float wetInit = max(1.0 - smoothstep(maxReach - 0.11, maxReach + 0.13, bed),
+                            tightRockProx * smoothstep(0.45, -0.05, bed));
+        float filmInit = depth > 0.002 ? 1.0 : 0.52 * (1.0 - smoothstep(-0.03, maxReach * 0.76, bed));
+        float rockInit = max(bathy.b, tightRockProx) * smoothstep(-0.04, 0.16, depth) * 0.42;
+        imageStore(swashNextImg, id, vec4(wetInit, filmInit, clamp(breaker * 0.44 + rockInit, 0.0, 1.0), 0.0));
+        return;
+    }
+
+    float stepDt = clamp(pc.dt, 0.001, 0.25);
+
+    // 2D potential-flow tangential slip around sculpted boulders + far-field bathymetry lateral deflection
+    float eps = 0.85;
+    float duEps = eps * F.coastalParamsB.z;
+    float rpR = textureLod(coastalBathyTex, clamp(uv + vec2(duEps, 0.0), 0.0, 1.0), 0.0).b;
+    float rpL = textureLod(coastalBathyTex, clamp(uv - vec2(duEps, 0.0), 0.0, 1.0), 0.0).b;
+    float lateralDeflect = -(rpR - rpL) / (2.0 * eps) * 2.1 * max(0.25, abs(crossVel));
+
+    vec2 vel = vec2(lateralDeflect + 0.12 * sin(worldP.x * 0.05 + pc.time * 0.28), crossVel);
+    if (tightRockProx > 0.03) {
+        vec2 rawN = contactData.gb * 2.0 - 1.0;
+        float nLen = length(rawN);
+        vec2 rockOutN = nLen > 0.04 ? (rawN / nLen) : vec2(0.0, -pc.shoreSign);
+        float intoWall = max(0.0, -dot(vel, rockOutN));
+        vec2 tangDir = vec2(-rockOutN.y, rockOutN.x);
+        float tangSign = dot(vel, tangDir) >= 0.0 ? 1.0 : -1.0;
+        vel += rockOutN * (intoWall * 0.92 * tightRockProx) + tangDir * (tangSign * intoWall * 0.58 * tightRockProx);
+    }
+
+    vec4 here = textureLod(swashPrevTex, uv, 0.0);
+    float submerged = smoothstep(-0.003, 0.014, depth);
+    // Semi-Lagrangian backward advection scaled by viscous lubrication on thin receding film
+    vec2 effVel = vel * mix(0.08 * here.g, 1.0, submerged);
+    vec2 backWorld = worldP - effVel * stepDt;
+    vec2 backUv = clamp(coastalWorldToUV(backWorld), texel * 0.5, vec2(1.0) - texel * 0.5);
+    vec4 adv = textureLod(swashPrevTex, backUv, 0.0);
+
+    vec4 nE = textureLod(swashPrevTex, clamp(uv + vec2(texel.x, 0.0), 0.0, 1.0), 0.0);
+    vec4 nW = textureLod(swashPrevTex, clamp(uv - vec2(texel.x, 0.0), 0.0, 1.0), 0.0);
+    vec4 nN = textureLod(swashPrevTex, clamp(uv + vec2(0.0, texel.y), 0.0, 1.0), 0.0);
+    vec4 nS = textureLod(swashPrevTex, clamp(uv - vec2(0.0, texel.y), 0.0, 1.0), 0.0);
+    vec4 avgHere = 0.25 * (nE + nW + nN + nS);
+
+    float porosity = coastalNoise(worldP * 0.14 + vec2(1.7, 3.1));
+
+    // 1. Wet sand moisture saturation (R)
+    float capillaryReach = smoothstep(-0.014, 0.012, depth + (porosity - 0.5) * 0.012);
+    float dryTau = mix(14.0, 22.5, porosity);
+    float wetDiffused = mix(here.r, avgHere.r, clamp(stepDt * 0.45, 0.0, 0.045));
+    float wet = mix(wetDiffused * exp(-stepDt / dryTau), 1.0, 1.0 - pow(1.0 - capillaryReach, 1.0 + stepDt * 22.0));
+    wet = max(wet, capillaryReach * 0.96);
+
+    // 2. Thin receding mirror water film (G)
+    float filmTau = mix(6.8, 3.8, clamp(bed / 0.44, 0.0, 1.0)) * (0.80 + 0.42 * porosity);
+    float film = max(submerged, here.g * exp(-stepDt / filmTau));
+
+    // 3. Patchy turbulent foam advection + isotropic eddy diffusion + live boulder-collar & V-wake boil (B)
+    float lapFoam = 0.25 * (
+        textureLod(swashPrevTex, clamp(backUv + vec2(texel.x * 1.6, 0.0), 0.0, 1.0), 0.0).b +
+        textureLod(swashPrevTex, clamp(backUv - vec2(texel.x * 1.6, 0.0), 0.0, 1.0), 0.0).b +
+        textureLod(swashPrevTex, clamp(backUv + vec2(0.0, texel.y * 1.6), 0.0, 1.0), 0.0).b +
+        textureLod(swashPrevTex, clamp(backUv - vec2(0.0, texel.y * 1.6), 0.0, 1.0), 0.0).b
+    );
+    float patchMacro = coastalNoise(worldP * 0.16 + vec2(pc.time * 0.03, -pc.time * 0.05));
+    float patchFine  = coastalNoise(worldP * 0.46 - vec2(pc.time * 0.06,  pc.time * 0.07));
+    float patchy = smoothstep(0.16, 0.88, 0.56 * patchMacro + 0.44 * patchFine);
+    float boilScour = smoothstep(0.62, 0.90, coastalNoise(worldP * 0.28 + vec2(-pc.time * 0.04, pc.time * 0.05)));
+
+    float rockProx = max(bathy.b, tightRockProx * 0.92);
+    float waveActivity = clamp(abs(crossVel) * 0.55 + breaker * 0.88, 0.0, 1.6);
+    float liveRockCollar = rockProx * smoothstep(0.08, 0.85, waveActivity + 0.16) * (0.52 + 0.72 * patchy) * smoothstep(-0.04, 0.14, depth);
+    float wakeShear = rockWake * max(adv.b, 0.42 * waveActivity) * (0.45 + 0.55 * waveActivity) * 0.78 * patchy * smoothstep(0.01, 0.18, depth);
+
+    float softBreakerSrc = breaker * (0.28 + 1.15 * patchy * patchy);
+    float uprushSpeed = max(0.0, crossVel * pc.shoreSign);
+    float uprushSheetSrc = smoothstep(0.04, 0.62, uprushSpeed) * smoothstep(-0.004, 0.085, depth) * smoothstep(-0.45, 0.36, bed) * 0.54;
+    float softSwashSrc = (swashLip * smoothstep(-0.004, 0.042, depth) + uprushSheetSrc) * (0.26 + 0.90 * patchy * patchy);
+    float foamSrc = (softBreakerSrc + softSwashSrc + liveRockCollar * 1.48 + wakeShear) * pc.foamBoost;
+
+    float foamTau = mix(mix(1.45, 4.15, film), 3.35 * (1.0 - 0.34 * boilScour), submerged);
+    float advBlended = mix(adv.b, lapFoam, 0.32);
+    float baseFoam = mix(here.b, advBlended, mix(0.14 * film, 0.90, submerged)) * exp(-stepDt / max(0.25, foamTau));
+    float foamAdv = clamp(baseFoam + foamSrc * stepDt * 1.62, 0.0, 1.0);
+
+    // 4. Delicate arcuate strandline bubble residue deposited during wave retreat (A)
+    float meniscusRetreat = max(0.0, here.g - submerged) * (1.0 - smoothstep(0.020, 0.075, max(depth, 0.0)))
+                          * smoothstep(-0.04, 0.38, bed) * (0.28 + 0.88 * patchy);
+    float washedClean = 1.0 - smoothstep(0.020, 0.068, depth);
+    float strandDiff = mix(here.a, avgHere.a, clamp(stepDt * 0.55, 0.0, 0.055));
+    float strand = clamp(strandDiff * exp(-stepDt / 4.20) * washedClean + meniscusRetreat * stepDt * 3.8 * pc.foamBoost, 0.0, 0.92)
+                 * smoothstep(0.04, 0.32, film) * smoothstep(0.25, 0.62, wet);
+
+    imageStore(swashNextImg, id, vec4(wet, film, foamAdv, strand));
+}

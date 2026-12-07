@@ -43,32 +43,54 @@ from .char_rig import (
     sample_tsushima_wind,
     write_vcache,
 )
+from .char_sdf_kit import (
+    Clip,
+    blob,
+    braid,
+    flat_capsule,
+    orient_outward,
+    sd_ellipsoid,
+    sheet,
+    slot_crease_2d,
+    smax,
+    smin,
+    smooth_path_radii,
+    solid_report,
+    solve_two_bone_ik,
+)
 
 # ==============================================================================
 # Editable Character Proportions, Hair, Garment & Color Configuration
+# All geometric dimensions normalize cleanly to total standing height H = 1.78 m
+# (matching `char_design_sheet.png` and `code-built-character-skill` H-ratio discipline).
 # ==============================================================================
+H_REF: float = 1.78
+
 CHAR_CONFIG: dict = {
-    # Overall stylized heroic anime/painterly proportions (matching char_design_sheet.png)
-    "height": 1.78,                   # total standing height in meters (feet on y = 0.0)
-    "head_ratio": 6.7,                # heroic 6.7 heads tall (slender, athletic, NOT chibi/bulky)
+    # Overall stylized heroic anime/painterly proportions (H-normalized ratios)
+    "height": H_REF,                  # total standing height H in meters (feet on y = 0.0)
+    "head_ratio": 6.7,                # heroic 6.7 heads tall (head_h = H / 6.7 = 0.149 H)
     "jaw_taper": 0.38,                # anime tapered jawline narrowing cleanly below cheekbones
     "chin_sharpness": 0.11,           # sculpted pointed chin contour along midline
-    "neck_taper": 0.052,              # clean slender neck radius (m)
-    "shoulder_width": 0.205,          # half shoulder span (m) — athletic ronin frame
+    "neck_taper": round(0.0292 * H_REF, 4),      # 0.0292 H clean slender neck radius (~0.052 m)
+    "shoulder_width": round(0.1152 * H_REF, 4),  # 0.1152 H half shoulder span (~0.205 m)
     "ear_scale": 1.0,                 # natural sculpted ear scale
 
-    # Layered tousled raven-black ronin hair (matching char_design_sheet.png)
-    "bang_count": 9,                  # 9 asymmetrical staggered parted forehead bangs (eyes & brows 100% clear!)
-    "bang_length": 0.116,             # graceful sweeping tousled bang length framing upper forehead/temples
+    # Sculpted SDF tousled raven-black ronin hair (matching char_design_sheet.png!)
+    "bang_count": 7,                  # 7 sleek asymmetrical parted bangs (eyes & brows 100% clear!)
+    "bang_length": round(0.0652 * H_REF, 4),     # 0.0652 H (~0.116 m) sweeping forehead bangs
+    "hair_sdf_step": 0.0095,          # 9.5 mm Surface Nets grid step (~21k total tris, fast & smooth!)
     "back_hair_strands": 8,           # 8 staggered tapered Verlet back-hair locks behind neck/ears
-    "back_hair_length": 0.27,         # windswept medium-length collar/shoulder locks (matching design sheet)
+    "back_hair_length": round(0.1517 * H_REF, 4),# 0.1517 H (~0.27 m) windswept shoulder-length locks
 
-    # Layered garments hiding ALL raw skeletal joint seams
-    "haori_length": 0.78,             # draped outer haori coat length from shoulders down to mid-thigh
-    "sleeve_flare": 0.195,            # wide trapezoidal draped haori sleeve cuff opening (m)
-    "obi_width": 0.115,               # layered ochre-gold obi waist sash height (m)
-    "scarf_length": 1.18,             # trailing weathered crimson scarf length (used by nedo_cloth_baker)
-    "hakama_fullness": 0.158,         # voluminous 8-pleat hakama trouser flare radius (m)
+    # Closed solid beveled garments (thickness >= 0.62% H -> zero paper-thin edges!)
+    "haori_length": round(0.4382 * H_REF, 4),    # 0.4382 H (~0.78 m) draped outer haori coat length
+    "haori_thickness": 0.011,         # 11 mm closed beveled cloth slab (rolls to ~16.5 mm at hem!)
+    "sleeve_flare": round(0.1096 * H_REF, 4),    # 0.1096 H (~0.195 m) wide trapezoidal haori cuff
+    "obi_width": round(0.0646 * H_REF, 4),       # 0.0646 H (~0.115 m) layered ochre-gold obi sash
+    "scarf_length": round(0.6629 * H_REF, 4),    # 0.6629 H (~1.18 m) trailing weathered crimson scarf
+    "hakama_fullness": round(0.0888 * H_REF, 4), # 0.0888 H (~0.158 m) 8-pleat hakama flare
+    "enable_leg_ik": True,            # soft 2-bone leg IK keeping waraji soles flat on ground
 
     # Curated look-dev linear PBR base tints (matching char_design_sheet.png & env_lookdev.png)
     "skin_tint": [0.90, 0.73, 0.59],
@@ -136,7 +158,11 @@ def _loft_tube(rings: list[tuple[np.ndarray, float, float, float]], n_rad: int =
         r0 = (n_rings - 1) * n_rad
         for ti in range(n_rad):
             I.append([tc, r0 + ((ti + 1) % n_rad), r0 + ti])
-    return np.array(P, dtype=np.float64), np.array(U, dtype=np.float64), np.array(I, dtype=np.int32)
+    v_arr = np.array(P, dtype=np.float64)
+    i_arr = np.array(I, dtype=np.int32)
+    if cap_bottom and cap_top:
+        i_arr = orient_outward(v_arr, i_arr)
+    return v_arr, np.array(U, dtype=np.float64), i_arr
 
 
 def _limb_loft(p0: np.ndarray, p1: np.ndarray, r_profile: list[tuple[float, float, float]],
@@ -182,7 +208,11 @@ def _limb_loft(p0: np.ndarray, p1: np.ndarray, r_profile: list[tuple[float, floa
         r0 = (nr - 1) * n_rad
         for ti in range(n_rad):
             I.append([c1, r0 + ti, r0 + ((ti + 1) % n_rad)])
-    return np.array(P, dtype=np.float64), np.array(U, dtype=np.float64), np.array(I, dtype=np.int32)
+    v_arr = np.array(P, dtype=np.float64)
+    i_arr = np.array(I, dtype=np.int32)
+    if cap0 and cap1:
+        i_arr = orient_outward(v_arr, i_arr)
+    return v_arr, np.array(U, dtype=np.float64), i_arr
 
 
 def _sculpted_lock(pts: list[np.ndarray], widths: list[float], thickness: float = 0.011,
@@ -229,25 +259,25 @@ def _sculpted_lock(pts: list[np.ndarray], widths: list[float], thickness: float 
 
 
 def _sculpted_hand(wrist: np.ndarray, side: float) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Sculpted stylized anime hand (palm + tapered thumb + 4 gently curled fingers — no mittens!)."""
+    """Sculpted watertight stylized anime hand (palm + tapered thumb + 4 curled fingers, 0 open edges!)."""
     parts = []
     # Tapered palm block
     p0 = wrist + np.array([0.0, 0.005, 0.0])
     p1 = wrist + np.array([-side * 0.008, -0.072, 0.024])
     parts.append(_limb_loft(p0, p1, [(0.0, 0.028, 0.020), (0.45, 0.036, 0.020), (1.0, 0.034, 0.015)], n_rad=10))
-    # 4 natural relaxed fingers curving gently inward
-    for fi, (fx, flen) in enumerate([(-0.023, 0.056), (-0.008, 0.064), (0.008, 0.060), (0.022, 0.048)]):
-        base = p1 + np.array([side * fx * 0.85, 0.004, 0.004])
+    # 4 natural relaxed fingers (closed watertight 2-segment lofts)
+    for fx, flen in [(-0.023, 0.056), (-0.008, 0.064), (0.008, 0.060), (0.022, 0.048)]:
+        base = p1 + np.array([side * fx * 0.85, 0.006, 0.004])
         mid = base + np.array([-side * 0.006, -flen * 0.56, 0.014])
         tip = mid + np.array([-side * 0.012, -flen * 0.46, 0.008])
-        parts.append(_limb_loft(base, mid, [(0.0, 0.0072, 0.0068), (1.0, 0.0060, 0.0058)], n_rad=6, cap0=False, cap1=False))
-        parts.append(_limb_loft(mid, tip, [(0.0, 0.0060, 0.0058), (1.0, 0.0042, 0.0040)], n_rad=6, cap0=False, cap1=True))
+        parts.append(_limb_loft(base, mid, [(0.0, 0.0076, 0.0070), (1.0, 0.0064, 0.0060)], n_rad=6, cap0=True, cap1=True))
+        parts.append(_limb_loft(mid, tip, [(0.0, 0.0064, 0.0060), (1.0, 0.0044, 0.0042)], n_rad=6, cap0=True, cap1=True))
     # Opposable thumb along inner edge
     tb = wrist + np.array([-side * 0.026, -0.030, 0.026])
     tm = tb + np.array([-side * 0.016, -0.028, 0.020])
     tt = tm + np.array([-side * 0.006, -0.024, 0.014])
-    parts.append(_limb_loft(tb, tm, [(0.0, 0.0095, 0.0085), (1.0, 0.0075, 0.0070)], n_rad=6))
-    parts.append(_limb_loft(tm, tt, [(0.0, 0.0075, 0.0070), (1.0, 0.0052, 0.0050)], n_rad=6))
+    parts.append(_limb_loft(tb, tm, [(0.0, 0.0095, 0.0085), (1.0, 0.0075, 0.0070)], n_rad=6, cap0=True, cap1=True))
+    parts.append(_limb_loft(tm, tt, [(0.0, 0.0075, 0.0070), (1.0, 0.0052, 0.0050)], n_rad=6, cap0=True, cap1=True))
     return _merge_parts(parts)
 
 
@@ -368,7 +398,9 @@ def _build_ronin_head_and_face(cfg: dict) -> tuple[tuple[np.ndarray, np.ndarray,
         hI.append([bot_i, ian, ia])
 
     # Sculpted ears with natural helix curve & lobe (matching char_design_sheet.png)
-    ear_parts = [(np.array(hP), np.array(hU), np.array(hI))]
+    hP_arr = np.array(hP, dtype=np.float64)
+    hI_arr = orient_outward(hP_arr, np.array(hI, dtype=np.int32))
+    ear_parts = [(hP_arr, np.array(hU, dtype=np.float64), hI_arr)]
     es = float(cfg["ear_scale"])
     for side in (-1.0, 1.0):
         ep0 = np.array([side * 0.088, 1.592, -0.008])
@@ -390,117 +422,125 @@ def _haori_shoulder_ceiling(abs_x: float) -> float:
 
 
 def _build_haori_panel(cfg: dict) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Draped open-front weathered slate-indigo haori cloak/mantle with wide trapezoidal layered sleeves.
+    """Closed solid 11 mm beveled weathered slate-indigo haori cloak/mantle + wide trapezoidal sleeves.
 
-    Conceals 100% of shoulder/upper-arm/waist seams under ONE continuous smooth downward-sloping
-    drape from collar -> trapezius -> relaxed deltoid -> wide kimono sleeves (zero upward shoulder kinks!).
-    Maps cleanly to `tex_haori_patterned` (UVs: v=0 at shoulders -> v=1 at lower hem & sleeve cuffs).
+    Built via `char_sdf_kit.sheet()` (outer + inner + stitched rims + rolled cuffs/hem -> ZERO open edges,
+    positive signed volume, tangible cloth thickness from front/3-4/side views!). Conceals 100% of
+    shoulder/upper-arm/waist seams under ONE continuous smooth downward-sloping drape.
     """
     parts = []
     sw = float(cfg["shoulder_width"])
     hlen = float(cfg["haori_length"])
     sflare = float(cfg["sleeve_flare"])
+    thick = float(cfg.get("haori_thickness", 0.011))
 
-    # 1. Draped open-front haori body mantle (smooth continuous trapezius/deltoid arch)
-    nu, nv = 36, 26
-    az_vals = math.radians(20.0) + np.linspace(0.0, math.radians(320.0), nu)
-    v_vals = np.linspace(0.0, 1.0, nv)
-    mP = np.zeros((nv, nu, 3), dtype=np.float64)
-    mU = np.zeros((nv, nu, 2), dtype=np.float64)
-    for iv, v in enumerate(v_vals):
+    # 1. Closed solid beveled open-front haori body mantle (11 mm slab + rolled lower hem!)
+    def _mantle_mid(u: float, v: float) -> np.ndarray:
+        az = math.radians(20.0) + u * math.radians(320.0)
         if v < 0.16:
             u_sh = v / 0.16
-            y = 1.454 - 0.084 * (u_sh ** 1.25)
+            y = 1.450 - 0.084 * (u_sh ** 1.25)
             rx = 0.084 + (sw - 0.084) * math.sin(u_sh * math.pi * 0.5)
             rz = 0.084 + 0.044 * math.sin(u_sh * math.pi * 0.5)
         else:
             u_sk = (v - 0.16) / 0.84
-            y = 1.370 - (hlen - 0.084) * u_sk
+            y = 1.366 - (hlen - 0.084) * u_sk
             rx = sw + 0.140 * (u_sk ** 1.12)
             rz = 0.128 + 0.098 * (u_sk ** 1.08)
         z_off = -0.004 - 0.040 * (v ** 1.15)
-        for iu, az in enumerate(az_vals):
-            sa, ca = math.sin(az), math.cos(az)
-            fold = (0.015 * math.sin(az * 9.0 + 0.4) + 0.007 * math.cos(az * 15.0)) * (v ** 1.15)
-            lapel_open = 1.0 + 0.08 * max(0.0, ca) * (v ** 0.9)
-            x = sa * (rx * lapel_open + fold)
-            z = ca * (rz + fold) + z_off
-            y_adj = y + 0.012 * max(0.0, -ca) * ((1.0 - v) ** 2.4)
-            y_adj = min(y_adj, _haori_shoulder_ceiling(abs(x)))
-            if v > 0.85:
-                y_adj -= 0.036 * ((v - 0.85) / 0.15) * (0.5 + 0.5 * math.sin(az * 6.0 + 0.8))
-            mP[iv, iu] = [x, y_adj, z]
-            mU[iv, iu] = [(iu / (nu - 1)) * 2.4, v]
-    mI = []
-    for iv in range(nv - 1):
-        for iu in range(nu - 1):
-            a = iv * nu + iu
-            b, c, d = a + 1, a + nu, a + nu + 1
-            mI.append([a, c, b])
-            mI.append([b, c, d])
-    parts.append((mP.reshape(-1, 3), mU.reshape(-1, 2), np.array(mI, dtype=np.int32)))
+        sa, ca = math.sin(az), math.cos(az)
+        fold = (0.016 * math.sin(az * 9.0 + 0.4) + 0.008 * math.cos(az * 15.0)) * (v ** 1.12)
+        lapel_open = 1.0 + 0.08 * max(0.0, ca) * (v ** 0.9)
+        x = sa * (rx * lapel_open + fold)
+        z = ca * (rz + fold) + z_off
+        y_adj = y + 0.011 * max(0.0, -ca) * ((1.0 - v) ** 2.4)
+        y_adj = min(y_adj, _haori_shoulder_ceiling(abs(x)) - thick * 0.55)
+        if v > 0.85:
+            y_adj -= 0.036 * ((v - 0.85) / 0.15) * (0.5 + 0.5 * math.sin(az * 6.0 + 0.8))
+        return np.array([x, y_adj, z], dtype=np.float64)
 
-    # 2. Wide flowing trapezoidal samurai haori sleeves flowing smoothly from inside the rounded shoulder yoke
-    #    (continuous C^1 ceiling across ALL t in [0,1] -> ZERO triangular epaulette peaks!)
+    mP, mU, mI = sheet(
+        _mantle_mid, nu=34, nv=22, thick=thick,
+        outward=lambda p: np.array([p[0], 0.10 * max(0.0, p[1] - 1.34), p[2] + 0.004], dtype=np.float64),
+        closed_u=False, u_scale=2.4, v_scale=1.0, hem_roll=0.50,
+    )
+    # Keep outer/inner top shoulder vertices strictly below smooth C^1 ceiling
+    ceil_m = np.array([_haori_shoulder_ceiling(abs(float(x))) for x in mP[:, 0]], dtype=np.float64)
+    mP[:, 1] = np.minimum(mP[:, 1], ceil_m)
+    parts.append((mP, mU, orient_outward(mP, mI)))
+
+    # 2. Closed solid beveled trapezoidal samurai haori sleeves with rolled cuffs (ZERO open edges!)
     for side, j_sh, j_el in ((1.0, 6, 7), (-1.0, 9, 10)):
-        p_sh = np.array([side * 0.126, 1.352, -0.004], dtype=np.float64)
+        p_sh = np.array([side * 0.126, 1.350, -0.004], dtype=np.float64)
         p_cuff = JOINT_REST[j_el] + np.array([side * 0.022, -0.175, 0.015])
-        n_rad_s, n_len_s = 18, 15
-        thetas = np.linspace(0.0, 2.0 * math.pi, n_rad_s, endpoint=False)
         d = p_cuff - p_sh
         axis = d / max(float(np.linalg.norm(d)), 1e-6)
         ref = np.array([0.0, 0.0, 1.0])
         ex = np.cross(ref, axis)
         ex /= max(float(np.linalg.norm(ex)), 1e-6)
         ez = np.cross(axis, ex)
-        sP, sU, sI = [], [], []
-        for iv in range(n_len_s):
-            t = iv / (n_len_s - 1)
-            ctr = p_sh + d * t
-            rx_s = 0.044 + (sflare * 0.88 - 0.044) * (t ** 0.92)
-            rz_s = 0.056 + (sflare * 0.74 - 0.056) * (t ** 0.90)
-            for ti, th in enumerate(thetas):
-                ct, st = math.cos(th), math.sin(th)
-                fold = 1.0 + 0.072 * math.sin(th * 5.0) * (t ** 1.15)
-                pt = ctr + ex * (ct * rx_s * fold) + ez * (st * rz_s * fold)
-                # Continuous smooth shoulder-drape ceiling across entire sleeve length (ZERO step kink!)
-                ceil_y = _haori_shoulder_ceiling(abs(pt[0])) - 0.003
-                if pt[1] > ceil_y:
-                    pt[1] = ceil_y
-                if ct * side < 0.0:
-                    pt[1] -= 0.088 * abs(ct) * (t ** 1.15)
-                sP.append(pt)
-                sU.append([(ti / n_rad_s) * 1.4, 0.22 + 0.78 * t])
-        for iv in range(n_len_s - 1):
-            r0, r1 = iv * n_rad_s, (iv + 1) * n_rad_s
-            for ti in range(n_rad_s):
-                tn = (ti + 1) % n_rad_s
-                sI.append([r0 + ti, r0 + tn, r1 + tn])
-                sI.append([r0 + ti, r1 + tn, r1 + ti])
-        parts.append((np.array(sP), np.array(sU), np.array(sI, dtype=np.int32)))
+
+        def _sleeve_mid(u: float, v: float, _p_sh=p_sh, _d=d, _ex=ex, _ez=ez, _side=side) -> np.ndarray:
+            th = u * 2.0 * math.pi
+            ct, st = math.cos(th), math.sin(th)
+            ctr = _p_sh + _d * v
+            rx_s = 0.044 + (sflare * 0.88 - 0.044) * (v ** 0.92)
+            rz_s = 0.056 + (sflare * 0.74 - 0.056) * (v ** 0.90)
+            fold = 1.0 + 0.075 * math.sin(th * 5.0) * (v ** 1.15)
+            pt = ctr + _ex * (ct * rx_s * fold) + _ez * (st * rz_s * fold)
+            ceil_y = _haori_shoulder_ceiling(abs(float(pt[0]))) - thick * 0.65 - 0.003
+            if pt[1] > ceil_y:
+                pt[1] = ceil_y
+            if ct * _side < 0.0:
+                pt[1] -= 0.088 * abs(ct) * (v ** 1.15)
+            return pt
+
+        def _sleeve_out(p: np.ndarray, _p_sh=p_sh, _axis=axis) -> np.ndarray:
+            rel = p - _p_sh
+            return rel - _axis * float(np.dot(rel, _axis))
+
+        sP, sU, sI = sheet(
+            _sleeve_mid, nu=18, nv=14, thick=thick,
+            outward=_sleeve_out, closed_u=True, u_scale=1.4, v_scale=0.78, v_offset=0.22, hem_roll=0.55,
+        )
+        ceil_s = np.array([_haori_shoulder_ceiling(abs(float(x))) - 0.002 for x in sP[:, 0]], dtype=np.float64)
+        sP[:, 1] = np.minimum(sP[:, 1], ceil_s)
+        parts.append((sP, sU, orient_outward(sP, sI)))
 
     return _merge_parts(parts)
 
 
 def _build_obi_sash(cfg: dict) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Layered warm weathered ochre-gold obi waist sash + knotted front bow + hanging sash tails."""
+    """Layered warm weathered ochre-gold obi waist sash + twisted `braid()` front cord knot + hanging sash tails."""
     parts = []
     ow = float(cfg["obi_width"])
     y0 = 0.995
-    # Multi-layer wrapped waist sash bands (subtle ribbed folds)
+    # Multi-layer wrapped waist sash bands (closed solid tube with subtle ribbed folds)
     rings = []
     for k in range(7):
         u = k / 6.0
         y = y0 + u * ow
         rib = 0.005 * math.sin(u * math.pi * 4.0)
         rings.append(([0.0, y, 0.002], 0.166 + rib, 0.130 + rib, u))
-    parts.append(_loft_tube(rings, n_rad=26, super_p=2.2, u_scale=3.0, v_scale=1.0))
+    parts.append(_loft_tube(rings, n_rad=26, cap_bottom=True, cap_top=True, super_p=2.2, u_scale=3.0, v_scale=1.0))
 
-    # Knotted front center obi bow (sculpted fabric knot at waist front)
-    knot_c = np.array([0.012, y0 + ow * 0.45, 0.136])
-    parts.append(_limb_loft(knot_c + np.array([-0.036, 0.0, 0.0]), knot_c + np.array([0.036, 0.0, 0.0]), [
-        (0.0, 0.022, 0.018), (0.5, 0.030, 0.026), (1.0, 0.022, 0.018)
-    ], n_rad=10))
+    # Twisted braided obi cord (obijime) wrapping front waist + sculpted front bow knot!
+    knot_c = np.array([0.012, y0 + ow * 0.46, 0.138], dtype=np.float64)
+    cord_pts = []
+    for th in np.linspace(-math.pi * 0.62, math.pi * 0.62, 17):
+        cord_pts.append([math.sin(th) * 0.172, y0 + ow * 0.48 + 0.004 * math.cos(th * 2.0), math.cos(th) * 0.138 + 0.003])
+    parts.append(braid(cord_pts, r=0.0085, closed=False, turns=7.0, sides=6, step=0.016, strands=2))
+
+    # Braided knot collar loops framing the front tie
+    knot_path = [
+        knot_c + np.array([-0.042, -0.006, -0.008]),
+        knot_c + np.array([-0.020,  0.012,  0.014]),
+        knot_c + np.array([ 0.000,  0.016,  0.018]),
+        knot_c + np.array([ 0.022,  0.010,  0.014]),
+        knot_c + np.array([ 0.044, -0.008, -0.006]),
+    ]
+    parts.append(braid(knot_path, r=0.014, closed=False, turns=3.0, sides=7, step=0.011, strands=2,
+                       taper=[0.75, 1.0, 1.12, 1.0, 0.75]))
 
     # Two hanging weathered ochre-gold obi sash tails draping cleanly down front hakama!
     tail_defs = [
@@ -511,67 +551,117 @@ def _build_obi_sash(cfg: dict) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
          [0.028, 0.032, 0.036, 0.038]),
     ]
     for pts, widths in tail_defs:
-        parts.append(_sculpted_lock(pts, widths, thickness=0.008, side_hint=np.array([0.0, 0.0, 1.0])))
+        parts.append(_sculpted_lock(pts, widths, thickness=0.009, side_hint=np.array([0.0, 0.0, 1.0])))
     return _merge_parts(parts)
 
 
+def _build_sdf_hair_crown(cfg: dict, hc: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Sculpted sleek `flat_capsule` SDF swept ronin hair crown (`surface_nets` + `relax`).
+
+    Replaces the 10 spiky crown/side ribbon strips with one cohesive watertight sculpted hair volume
+    matching `char_design_sheet.png`'s sleeker windswept samurai silhouette:
+      - Zero straight horizontal dark forehead cap edge (cleanly carved above brows via `smax`)
+      - Zero brow/eye obstruction (`z > 0.045, y < 1.662` carved away smoothly)
+      - 0 open edges & positive signed volume!
+    """
+    # Precompute smooth-interpolated swept hair lobes (Catmull-Rom `smooth_path_radii`)
+    lobe_defs = [
+        # (control_points_relative_to_hc, radii, flat_normal, flatten, exp_e)
+        # Crown left & right parted sweeps (sleek layered flow from off-center part +0.012x!)
+        ([(0.012, 0.132, 0.018), (0.062, 0.122, -0.006), (0.104, 0.082, -0.036), (0.124, 0.016, -0.058)],
+         [0.036, 0.040, 0.034, 0.014], (0.30, 0.85, 0.40), 0.62, 1.68),
+        ([(0.006, 0.130, 0.018), (-0.056, 0.120, -0.006), (-0.100, 0.080, -0.036), (-0.122, 0.014, -0.058)],
+         [0.036, 0.040, 0.034, 0.014], (-0.30, 0.85, 0.40), 0.62, 1.68),
+        # Subtle swept side temple waves (sleek downward-back flow — NOT spiky horizontal antennae!)
+        ([(0.072, 0.082, 0.034), (0.108, 0.048, -0.004), (0.126, -0.012, -0.042), (0.132, -0.064, -0.068)],
+         [0.026, 0.030, 0.024, 0.010], (0.88, 0.12, 0.45), 0.56, 1.65),
+        ([(-0.072, 0.082, 0.034), (-0.108, 0.048, -0.004), (-0.126, -0.012, -0.042), (-0.132, -0.064, -0.068)],
+         [0.026, 0.030, 0.024, 0.010], (-0.88, 0.12, 0.45), 0.56, 1.65),
+        # Rear crown volume & swept nape layers flowing smoothly into behind-ear Verlet locks
+        ([(0.048, 0.108, -0.048), (0.082, 0.052, -0.094), (0.098, -0.024, -0.118), (0.104, -0.096, -0.128)],
+         [0.038, 0.042, 0.034, 0.015], (0.45, 0.10, -0.88), 0.64, 1.72),
+        ([(-0.048, 0.108, -0.048), (-0.082, 0.052, -0.094), (-0.098, -0.024, -0.118), (-0.104, -0.096, -0.128)],
+         [0.038, 0.042, 0.034, 0.015], (-0.45, 0.10, -0.88), 0.64, 1.72),
+        ([(0.000, 0.114, -0.058), (0.004, 0.046, -0.110), (0.008, -0.036, -0.126), (0.012, -0.112, -0.130)],
+         [0.046, 0.048, 0.038, 0.016], (0.0, 0.10, -1.0), 0.66, 1.74),
+        # Gentle tousled rear-side wind-swept tips (soft ~22 deg flare matching char_design_sheet.png)
+        ([(0.096, 0.028, -0.046), (0.128, -0.004, -0.072), (0.152, -0.038, -0.096)],
+         [0.022, 0.019, 0.007], (0.55, 0.35, -0.75), 0.56, 1.65),
+        ([(-0.096, 0.028, -0.046), (-0.128, -0.004, -0.072), (-0.150, -0.038, -0.096)],
+         [0.022, 0.019, 0.007], (-0.55, 0.35, -0.75), 0.56, 1.65),
+    ]
+    lobes_baked = []
+    for pts, rads, nrm, flt, ee in lobe_defs:
+        sp, sr = smooth_path_radii(np.asarray(pts, dtype=np.float64) + hc[None, :], rads, steps=3)
+        lobes_baked.append((sp, sr, nrm, flt, ee))
+
+    # Subtle carved crown part & side-wave V-creases (in relative x, z)
+    part_crease = [(0.012, 0.060), (0.010, 0.010), (0.004, -0.048), (0.000, -0.095)]
+
+    def hair_sdf(p: np.ndarray) -> np.ndarray:
+        # Base fitted cranium volume (sleek, NOT round bowl helmet!)
+        d = sd_ellipsoid(p, hc + np.array([0.0, 0.028, -0.016]), (0.108, 0.114, 0.118))
+        d = smin(d, sd_ellipsoid(p, hc + np.array([0.0, -0.028, -0.046]), (0.104, 0.096, 0.098)), 0.022)
+        for sp, sr, nrm, flt, ee in lobes_baked:
+            ld = None
+            for k in range(len(sp) - 1):
+                seg = flat_capsule(p, sp[k], sp[k + 1], sr[k], sr[k + 1], nrm, flt, ee)
+                ld = seg if ld is None else smin(ld, seg, 0.006)
+            d = smin(d, ld, 0.014)
+        # Subtle carved crown part groove on top surface
+        rx_p = p[..., 0] - hc[0]
+        ry_p = p[..., 1] - hc[1]
+        rz_p = p[..., 2] - hc[2]
+        top_mask = np.clip((ry_p - 0.075) / 0.045, 0.0, 1.0)
+        d = d + slot_crease_2d(rx_p, rz_p, part_crease, depth=0.0065, half_w=0.014, soft=0.003) * top_mask
+        # Cleanly carve out the frontal face & eyebrow/forehead zone so ZERO dark cap edge or brow overlap!
+        face_cut = sd_ellipsoid(p, hc + np.array([0.0, -0.024, 0.078]), (0.088, 0.104, 0.082))
+        d = smax(d, -face_cut, 0.012)
+        # Carve soft arched neckline underneath back-of-head so neck stays clean
+        neck_cut = sd_ellipsoid(p, hc + np.array([0.0, -0.155, 0.018]), (0.074, 0.068, 0.078))
+        d = smax(d, -neck_cut, 0.010)
+        return d
+
+    h_step = float(cfg.get("hair_sdf_step", 0.0082))
+    lo = hc + np.array([-0.185, -0.155, -0.175])
+    hi = hc + np.array([0.185, 0.178, 0.130])
+    v, t = blob(hair_sdf, lo, hi, h_step, iters=5, sharp=False, min_faces=120)
+
+    # Clean cylindrical UVs around head center
+    rel = v - hc[None, :]
+    az = np.arctan2(rel[:, 0], -rel[:, 2])
+    u = (az / (2.0 * math.pi) + 0.5) * 2.0
+    vv = np.clip((rel[:, 1] + 0.15) / 0.32, 0.0, 1.0)
+    uv = np.stack([u, vv], axis=1)
+    return v, uv, t
+
+
 def _build_ronin_hair(cfg: dict) -> tuple[tuple[np.ndarray, np.ndarray, np.ndarray], list[dict]]:
-    """Tousled windswept raven-black ronin hair matching `char_design_sheet.png`:
-    sleek sculpted crown (NO bowl-helmet dome or straight forehead visor band!) + 9 asymmetrical
-    staggered parted bangs (keeping BOTH eyes & brows 100% clear!) + tousled crown/side tufts +
-    8 multi-strand Verlet back-hair locks streaming behind ears & neck."""
+    """Sculpted sleek windswept raven-black ronin hair matching `char_design_sheet.png`:
+    watertight `flat_capsule` SDF swept crown (`surface_nets` + `relax`) + 7 sleek asymmetrical
+    parted forehead bangs (0 brow obstruction!) + cheek-hugging jaw locks + 8 Verlet back-hair locks."""
     hair_parts = []
     verlet_chains: list[dict] = []
     v_cursor = 0
     hc = np.array([0.0, 1.616, 0.022], dtype=np.float64)
 
-    # 1. Sleek sculpted scalp crown (lower profile, irregular organic hair waves, front hairline receded HIGH
-    #    under parted bangs with puff tapering to 0.001 m -> ZERO straight horizontal forehead band!)
-    na_h, ne_h = 32, 16
-    hP, hU, hI = [], [], []
-    for ie in range(ne_h + 1):
-        v = ie / ne_h
-        el = math.radians(-16.0) + v * math.radians(102.0)
-        for ia in range(na_h):
-            az = -math.pi + (2.0 * math.pi * ia) / na_h
-            front = max(0.0, math.cos(az))
-            # Front hairline recedes up to ~40 deg (hidden cleanly under parted bangs), dipping slightly near temples
-            arch = (front ** 0.72) * math.radians(56.0)
-            el_adj = el + arch * (1.0 - v)
-            pt = _ronin_head_point(az, min(el_adj, math.radians(88.0)), cfg)
-            out = pt - hc
-            out /= max(float(np.linalg.norm(out)), 1e-6)
-            edge_fade = math.sin(min(v / 0.34, 1.0) * math.pi * 0.5)
-            # Sleeker upper crown (flatten top dome slightly + tousled radial grooves!)
-            top_flat = 1.0 - 0.35 * (v ** 2.2)
-            tousle = (0.0055 * math.sin(az * 7.0 + v * 4.2) + 0.0035 * math.cos(az * 11.0 - v * 5.0)) * edge_fade
-            puff = (0.0015 + 0.0095 * edge_fade * top_flat) + 0.011 * (1.0 - front) * edge_fade + tousle
-            hP.append(pt + out * max(0.001, puff))
-            hU.append([ia / na_h, v])
-    for ie in range(ne_h):
-        r0, r1 = ie * na_h, (ie + 1) * na_h
-        for ia in range(na_h):
-            ian = (ia + 1) % na_h
-            hI.append([r0 + ia, r0 + ian, r1 + ian])
-            hI.append([r0 + ia, r1 + ian, r1 + ia])
-    cap = (np.array(hP), np.array(hU), np.array(hI, dtype=np.int32))
-    hair_parts.append(cap)
-    v_cursor += len(hP)
+    # 1. Sleek watertight sculpted SDF hair crown & swept side/nape volume (ZERO bowl-helmet, ZERO spiky ribbons!)
+    crown = _build_sdf_hair_crown(cfg, hc)
+    hair_parts.append(crown)
+    v_cursor += len(crown[0])
 
-    # 2. 9 Asymmetrical Staggered Parted Forehead Bangs radiating from an off-center part (+7 deg),
-    #    breaking up the forehead hairline naturally while keeping BOTH eyes & eyebrows 100% unobstructed!
+    # 2. 7 Sleek Asymmetrical Parted Forehead Bangs radiating from an off-center part (+7 deg),
+    #    framing upper forehead & temples cleanly while keeping BOTH eyes & eyebrows 100% unobstructed!
     blen = float(cfg["bang_length"])
     bang_specs = [
         # (part_az_deg, tip_az_deg, start_el_deg, tip_el_deg, base_w, out_lift)
-        (  8,  -3, 66, 22.8, 0.022, 0.014),  # airy center-left parted wisp over glabella
-        (  6,  21, 64, 23.0, 0.024, 0.014),  # left-inner sweeping bang cleanly above brow
-        (  2, -19, 64, 22.2, 0.025, 0.014),  # right-inner asymmetrical bang cleanly above brow
-        ( 16,  38, 60, 19.5, 0.026, 0.015),  # left mid-outer staggered lock
-        (-12, -37, 60, 20.0, 0.026, 0.015),  # right mid-outer staggered lock
-        ( 26,  52, 54,  7.5, 0.025, 0.016),  # left temple framing wisp (outside eyebrow!)
-        (-24, -51, 54,  6.5, 0.025, 0.016),  # right temple framing wisp (outside eyebrow!)
-        ( 12,  31, 68, 28.0, 0.018, 0.017),  # upper-left layered tousled highlight lock
-        ( -6, -28, 68, 27.5, 0.018, 0.017),  # upper-right layered tousled highlight lock
+        (  8,  -3, 66, 23.2, 0.022, 0.015),  # airy center-left parted wisp over glabella
+        (  6,  21, 64, 23.4, 0.025, 0.015),  # left-inner sweeping bang cleanly above brow
+        (  2, -19, 64, 22.8, 0.025, 0.015),  # right-inner asymmetrical bang cleanly above brow
+        ( 16,  39, 60, 19.8, 0.026, 0.016),  # left mid-outer staggered lock
+        (-12, -38, 60, 20.2, 0.026, 0.016),  # right mid-outer staggered lock
+        ( 26,  53, 54,  7.5, 0.025, 0.016),  # left temple framing wisp (outside eyebrow!)
+        (-24, -52, 54,  6.8, 0.025, 0.016),  # right temple framing wisp (outside eyebrow!)
     ][:int(cfg["bang_count"])]
     for p_az, t_az, s_el, t_el, bw, lift in bang_specs:
         pts, widths = [], []
@@ -586,43 +676,9 @@ def _build_ronin_hair(cfg: dict) -> tuple[tuple[np.ndarray, np.ndarray, np.ndarr
             bump = lift * (0.40 + 0.60 * math.sin(u * math.pi * 0.85))
             pts.append(surf + out * bump + np.array([0.0, -0.005 * blen * u, 0.0]))
             widths.append(bw * (0.86 + 0.24 * math.sin(u * math.pi)) * (1.0 - 0.78 * (u ** 1.55)))
-        bp, bu, bi = _sculpted_lock(pts, widths, thickness=0.0075, side_hint=np.array([0.0, 0.0, 1.0]))
+        bp, bu, bi = _sculpted_lock(pts, widths, thickness=0.008, side_hint=np.array([0.0, 0.0, 1.0]))
         hair_parts.append((bp, bu, bi))
         v_cursor += len(bp)
-
-    # 2b. 10 Tousled Crown & Side Windswept Anime Tufts breaking up the smooth circular top/side dome silhouette!
-    #     Matches `char_design_sheet.png`'s sharp jagged windswept locks at crown & temples/sides.
-    tuft_specs = [
-        # (az_deg, el_deg, dir_xyz, length, base_w)
-        (  12, 74, ( 0.55,  0.42, -0.25), 0.072, 0.022),  # parted crown cowlick arching left-up
-        ( -16, 72, (-0.52,  0.40, -0.22), 0.068, 0.021),  # parted crown cowlick arching right-up
-        (  46, 56, ( 0.78,  0.22, -0.28), 0.088, 0.024),  # upper-left windswept crown spike
-        ( -48, 54, (-0.76,  0.18, -0.32), 0.086, 0.024),  # upper-right windswept crown spike
-        (  68, 36, ( 0.86, -0.10, -0.30), 0.102, 0.025),  # mid-left flaring side tuft
-        ( -68, 34, (-0.84, -0.12, -0.32), 0.098, 0.025),  # mid-right flaring side tuft
-        (  84, 18, ( 0.82, -0.36, -0.35), 0.112, 0.024),  # lower-left swept ear tuft
-        ( -84, 16, (-0.80, -0.38, -0.38), 0.108, 0.024),  # lower-right swept ear tuft
-        ( 104, 42, ( 0.64,  0.08, -0.68), 0.106, 0.026),  # rear-upper-left tousled spike
-        (-106, 40, (-0.58,  0.05, -0.72), 0.104, 0.026),  # rear-upper-right tousled spike
-    ]
-    for az_d, el_d, dvec, tlen, tw in tuft_specs:
-        r0 = _ronin_head_point(math.radians(az_d), math.radians(el_d), cfg)
-        out = r0 - hc
-        out /= max(float(np.linalg.norm(out)), 1e-6)
-        r0 = r0 + out * 0.008
-        dv = np.array(dvec, dtype=np.float64)
-        dv /= max(float(np.linalg.norm(dv)), 1e-6)
-        # Gentle organic arc curving slightly back/down at tip
-        pts = [
-            r0,
-            r0 + dv * (tlen * 0.36) + np.array([0.0, 0.005, -0.004]),
-            r0 + dv * (tlen * 0.72) + np.array([0.0, -0.004, -0.010]),
-            r0 + dv * (tlen * 1.00) + np.array([0.0, -0.014, -0.016]),
-        ]
-        tp, tu, ti = _sculpted_lock(pts, [tw, tw * 0.84, tw * 0.48, tw * 0.12],
-                                   thickness=0.007, side_hint=np.array([0.0, 0.0, 1.0]))
-        hair_parts.append((tp, tu, ti))
-        v_cursor += len(tp)
 
     # 3. Cheek-hugging jawline side locks draping gently down along ears/jaw (matching char_design_sheet.png!)
     for side in (-1.0, 1.0):
@@ -739,7 +795,8 @@ def _build_grounded_foot_and_waraji(p_ank: np.ndarray, p_mid_calf: np.ndarray, s
         r0 = (nr - 1) * n_rad
         for ti in range(n_rad):
             I.append([tc, r0 + ti, r0 + ((ti + 1) % n_rad)])
-        return _rot_xz(np.array(P, dtype=np.float64)), np.array(U, dtype=np.float64), np.array(I, dtype=np.int32)
+        v_rot = _rot_xz(np.array(P, dtype=np.float64))
+        return v_rot, np.array(U, dtype=np.float64), orient_outward(v_rot, np.array(I, dtype=np.int32))
 
     # 1. Flat woven straw waraji sole resting firmly on y = [0.000, 0.025] (length 0.24 m, width 0.094 m!)
     sole = _horiz_loft([
@@ -783,18 +840,20 @@ def _build_grounded_foot_and_waraji(p_ank: np.ndarray, p_mid_calf: np.ndarray, s
         strap_parts.append(_sculpted_lock(list(pts), [0.010, 0.011, 0.010], thickness=0.006,
                                           side_hint=np.array([0.0, 1.0, 0.0])))
 
-    # 4. Ochre straw-cord spiral wraps around kyahan shin guards + ankle knot (char_obi, matching design sheet!)
+    # 4. Twisted `braid()` ochre straw-cord spiral wraps around kyahan shin guards (0 open edges, matching design sheet!)
     obi_parts = [sole]
-    for k in range(5):
-        u = 0.06 + 0.84 * (k / 4.0)
-        y_c = p_ank[1] + 0.010 + u * (p_mid_calf[1] - p_ank[1])
-        r_shin = 0.047 + u * 0.017
-        tilt = 0.010 * (1.0 if k % 2 == 0 else -1.0)
-        ring = [
-            ([p_ank[0], y_c - 0.007 + tilt * 0.3, p_ank[2]], r_shin + 0.004, r_shin + 0.005, 0.0),
-            ([p_ank[0], y_c + 0.007 - tilt * 0.3, p_ank[2]], r_shin + 0.004, r_shin + 0.005, 1.0),
-        ]
-        obi_parts.append(_loft_tube(ring, n_rad=14, u_scale=2.0, v_scale=0.35))
+    for k in range(4):
+        u = 0.08 + 0.80 * (k / 3.0)
+        y_c = p_ank[1] + 0.014 + u * (p_mid_calf[1] - p_ank[1])
+        r_shin = 0.049 + u * 0.016
+        tilt = 0.016 * (1.0 if k % 2 == 0 else -1.0)
+        ths = np.linspace(0.0, 2.0 * math.pi, 17)
+        ring_pts = np.stack([
+            p_ank[0] + (r_shin + 0.004) * np.cos(ths),
+            y_c + tilt * np.sin(ths),
+            p_ank[2] + (r_shin + 0.005) * np.sin(ths),
+        ], axis=1)
+        obi_parts.append(braid(ring_pts, r=0.0068, closed=True, turns=5.0, sides=6, step=0.016, strands=2))
 
     return foot_skin, _merge_parts(strap_parts), _merge_parts(obi_parts)
 
@@ -803,14 +862,14 @@ def _build_ronin_geometry(cfg: dict) -> tuple[list[dict], list[dict], list[dict]
     """Build all 6 primitives of the custom stylized ronin hero."""
     head_skin, face_part = _build_ronin_head_and_face(cfg)
 
-    # ---- Part 0: char_skin (sculpted head/ears + clean tapered neck + exposed collar V-throat + sculpted hands + grounded feet)
+    # ---- Part 0: char_skin (watertight sculpted head/ears + neck + wrists/hands + grounded feet -> 0 open edges!)
     nt = float(cfg["neck_taper"])
     neck = _loft_tube([
         ([0.0, 1.38, 0.016], nt * 1.48, nt * 1.38, 0.0),   # upper chest throat base under kimono V-collar
         ([0.0, 1.44, 0.012], nt * 1.12, nt * 1.10, 0.35),
         ([0.0, 1.50, 0.016], nt * 1.00, nt * 1.00, 0.72),
         ([0.0, 1.55, 0.020], nt * 1.04, nt * 1.02, 1.00),
-    ], n_rad=20, u_scale=1.0, v_scale=1.0)
+    ], n_rad=20, cap_bottom=True, cap_top=True, u_scale=1.0, v_scale=1.0)
     # Exposed lower wrists emerging cleanly from layered inner kimono cuffs + sculpted hands
     l_wrist_skin = _limb_loft(JOINT_REST[8] + np.array([0.01, 0.06, -0.01]), JOINT_REST[8],
                               [(0.0, 0.030, 0.026), (1.0, 0.026, 0.022)], n_rad=10)
@@ -922,7 +981,7 @@ def _build_ronin_geometry(cfg: dict) -> tuple[list[dict], list[dict], list[dict]
         {"name": "char_face_sdf",     "base_color": (*cfg["skin_tint"], 1.0), "roughness": 0.50, "metallic": 0.0, "double_sided": False},
         {"name": "char_hair",         "base_color": (*cfg["hair_tint"], 1.0), "roughness": 0.42, "metallic": 0.0, "double_sided": True},
         {"name": "char_tunic_hakama", "base_color": (0.14, 0.17, 0.22, 1.0),  "roughness": 0.84, "metallic": 0.0, "double_sided": True},
-        {"name": "char_haori",        "base_color": (0.16, 0.20, 0.27, 1.0),  "roughness": 0.82, "metallic": 0.0, "double_sided": True},
+        {"name": "char_haori",        "base_color": (0.16, 0.20, 0.27, 1.0),  "roughness": 0.82, "metallic": 0.0, "double_sided": False},
         {"name": "char_obi",          "base_color": (0.76, 0.56, 0.28, 1.0),  "roughness": 0.80, "metallic": 0.0, "double_sided": True},
     ]
     return prims_raw, mats, verlet_chains
@@ -1038,7 +1097,23 @@ def _pose_arr(spec) -> np.ndarray:
     return arr
 
 
-def _solve_fk(joint_eulers: np.ndarray, root_off: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+# Per-joint overlap delays (seconds) for natural Phase 3 follow-through (`code-built-character-skill` principle 5!)
+RONIN_JOINT_DELAY: dict[str, float] = {
+    "spine":      0.015,
+    "chest":      0.025,
+    "neck":       0.035,
+    "head":       0.055,
+    "L_elbow":    0.045,
+    "R_elbow":    0.045,
+    "L_wrist":    0.065,
+    "R_wrist":    0.065,
+}
+
+
+def _solve_fk(joint_eulers: np.ndarray, root_off: np.ndarray,
+              enable_leg_ik: bool = True,
+              leg_ik_targets: dict[str, tuple[np.ndarray, np.ndarray]] | None = None) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Forward kinematics + soft 2-bone leg IK keeping waraji sandals planted flat on ground."""
     n = len(JOINT_SPEC)
     wR = np.zeros((n, 3, 3), dtype=np.float64)
     wp = np.zeros((n, 3), dtype=np.float64)
@@ -1056,6 +1131,36 @@ def _solve_fk(joint_eulers: np.ndarray, root_off: np.ndarray) -> tuple[np.ndarra
         M[:3, :3] = wR[j]
         M[:3, 3] = wp[j] - wR[j] @ JOINT_REST[j]
         sM[j] = M
+
+    # Soft 2-bone leg IK: pins planted feet cleanly onto y = rest_ankle_y (zero floor sinking / knee snap!)
+    if enable_leg_ik:
+        for side_lbl, j_hip, j_knee, j_ank in (("L", 12, 13, 14), ("R", 15, 16, 17)):
+            # Skip IK if hip/knee explicitly keyed in walk stride unless explicit IK target provided
+            has_leg_ang = (float(np.abs(joint_eulers[j_hip, 0])) > 1.5
+                           or float(np.abs(joint_eulers[j_knee, 0])) > 1.5)
+            if leg_ik_targets and side_lbl in leg_ik_targets:
+                tgt, pole = leg_ik_targets[side_lbl]
+            elif not has_leg_ang:
+                tgt = np.array([JOINT_REST[j_ank, 0], JOINT_REST[j_ank, 1], JOINT_REST[j_ank, 2]], dtype=np.float64)
+                pole = wp[j_hip] + np.array([0.0, -0.38, 0.55], dtype=np.float64)
+            else:
+                continue
+            Ru, Rl, E, W = solve_two_bone_ik(
+                wp[j_hip], JOINT_REST[j_knee], JOINT_REST[j_ank],
+                JOINT_REST[j_hip], tgt, pole, soft=0.004,
+            )
+            wR[j_hip] = Ru
+            wp[j_knee] = E
+            wR[j_knee] = Rl
+            wp[j_ank] = W
+            # Keep foot sole level & grounded (flat world orientation!)
+            wR[j_ank] = np.eye(3, dtype=np.float64)
+            for jb in (j_hip, j_knee, j_ank):
+                M = np.eye(4, dtype=np.float64)
+                M[:3, :3] = wR[jb]
+                M[:3, 3] = wp[jb] - wR[jb] @ JOINT_REST[jb]
+                sM[jb] = M
+
     return wR, wp, sM
 
 
@@ -1226,7 +1331,7 @@ def bake_custom_ronin(out_dir: Path, frame_count: int = 24, fps: float = 24.0,
         poses = [{"frame": 0, "pose": "calm", "ease": "hermite"},
                  {"frame": max(1, frame_count), "pose": "calm", "ease": "hermite"}]
 
-    sig = json.dumps({"v": 4, "name": name, "F": frame_count, "fps": fps, "poses": poses,
+    sig = json.dumps({"v": 5, "name": name, "F": frame_count, "fps": fps, "poses": poses,
                       "wind": wind_cfg or {}, "wp": list(world_pos), "cfg": cfg}, sort_keys=True)
     key = hashlib.sha1(sig.encode()).hexdigest()[:12]
     glb_path = out_dir / f"{name}.glb"
@@ -1267,22 +1372,35 @@ def bake_custom_ronin(out_dir: Path, frame_count: int = 24, fps: float = 24.0,
     if pose_keys[-1]["frame"] < frame_count:
         pose_keys.append({**pose_keys[-1], "frame": frame_count})
 
+    # Build monotone Hermite Clip with per-joint overlap delays for multi-frame clips!
+    dur_sec = max((frame_count - 1) / max(fps, 1.0), 1.0 / max(fps, 1.0))
+    use_overlap = (frame_count > 4) and (len(pose_keys) >= 2)
+    base_ch: dict[str, float] = {}
+    delay_ch: dict[str, float] = {}
+    for ji, (jname, _, _) in enumerate(JOINT_SPEC):
+        for ax in range(3):
+            ck = f"{ji}_{ax}"
+            base_ch[ck] = float(pose_keys[0]["angles"][ji, ax])
+            if use_overlap and jname in RONIN_JOINT_DELAY:
+                delay_ch[ck] = RONIN_JOINT_DELAY[jname]
+    clip = Clip(name, dur_sec, base_ch, delay=delay_ch, loop=False, fps=fps)
+    for pk in pose_keys:
+        t_k = pk["frame"] / max(fps, 1.0)
+        mode = "ease" if pk["ease"] in ("hermite", "ease") else "auto"
+        kv = {f"{ji}_{ax}": float(pk["angles"][ji, ax]) for ji in range(len(JOINT_SPEC)) for ax in range(3)}
+        clip.k(t_k, mode, **kv)
+
     def eval_pose(frame_f: float, t_sec: float):
-        ang = pose_keys[-1]["angles"].copy()
-        for i in range(len(pose_keys) - 1):
-            k0, k1 = pose_keys[i], pose_keys[i + 1]
-            if k0["frame"] <= frame_f <= k1["frame"]:
-                span = max(float(k1["frame"] - k0["frame"]), 1e-4)
-                u = max(0.0, min(1.0, (frame_f - k0["frame"]) / span))
-                w = u * u * (3.0 - 2.0 * u)
-                ang = k0["angles"] + (k1["angles"] - k0["angles"]) * w
-                break
+        ang = np.zeros((len(JOINT_SPEC), 3), dtype=np.float64)
+        for ji in range(len(JOINT_SPEC)):
+            for ax in range(3):
+                ang[ji, ax] = clip.value(f"{ji}_{ax}", t_sec)
         br = math.sin(t_sec * 2.0 * math.pi * 0.26)
         ang[JOINT_INDEX["chest"], 0] += -1.1 * br
         ang[JOINT_INDEX["L_shoulder"], 2] += 0.9 * br
         ang[JOINT_INDEX["R_shoulder"], 2] += -0.9 * br
         ang[JOINT_INDEX["head"], 0] += 0.5 * br
-        root_off = np.array([math.sin(t_sec * 1.05) * 0.005, 0.004 * br, 0.0], dtype=np.float64)
+        root_off = np.array([math.sin(t_sec * 1.05) * 0.005, -0.012 + 0.004 * br, 0.0], dtype=np.float64)
         return ang, root_off
 
     chains_state = []
@@ -1291,9 +1409,10 @@ def bake_custom_ronin(out_dir: Path, frame_count: int = 24, fps: float = 24.0,
         seg_lens = [max(float(np.linalg.norm(nodes[k] - nodes[k - 1])), 1e-4) for k in range(1, len(nodes))]
         chains_state.append({**ch, "cur": nodes.copy(), "prev": nodes.copy(), "seg_lens": seg_lens})
 
+    enable_ik = bool(cfg.get("enable_leg_ik", True))
     dt = 1.0 / max(fps, 1.0)
     ang0, roff0 = eval_pose(0.0, 0.0)
-    _, _, sm0 = _solve_fk(ang0, roff0)
+    _, _, sm0 = _solve_fk(ang0, roff0, enable_leg_ik=enable_ik)
     hc0 = (sm0[5, :3, :3] @ np.array([0.0, 1.616, 0.022])) + sm0[5, :3, 3]
     for pre in range(28):
         _step_back_hair(chains_state, sm0, hc0, -(28 - pre) * dt, dt, wind_cfg, 1.0)
@@ -1307,7 +1426,7 @@ def bake_custom_ronin(out_dir: Path, frame_count: int = 24, fps: float = 24.0,
     for f in range(frame_count):
         t = f * dt
         ang, roff = eval_pose(float(f), t)
-        wR, wp, sM = _solve_fk(ang, roff)
+        wR, wp, sM = _solve_fk(ang, roff, enable_leg_ik=enable_ik)
         joint_pos_seq[f] = wp
         joint_rot_seq[f] = wR
         skin_mat_seq[f] = sM
@@ -1325,6 +1444,34 @@ def bake_custom_ronin(out_dir: Path, frame_count: int = 24, fps: float = 24.0,
             rv = _reconstruct_lock_verts(st["cur"], st["widths"], st["thickness"])
             s0 = hair_part_off + st["v_start"]
             frames_pos[f, s0:s0 + st["v_count"]] = rv.astype(np.float32)
+
+    # Built-in `code-built-character-skill` QA gates: solid orientation, floor >= -5 mm, 0 brow hits!
+    solid_summary = {}
+    for p in prims_raw:
+        n_open, n_nm, comps = solid_report(p["pos"], p["idx"], min_tris=200)
+        inward = [c for c in comps if c["volume"] < 0.0]
+        if inward:
+            raise RuntimeError(f"solid_report gate failed on {p['name']}: inside-out components {inward}")
+        if p["name"] in ("char_skin", "char_haori") and n_open != 0:
+            raise RuntimeError(f"solid_report gate failed on {p['name']}: {n_open} open edges (expected 0)")
+        solid_summary[p["name"]] = {"open": n_open, "non_manifold": n_nm, "components": len(comps)}
+
+    floor_mm = round(float(frames_pos[:, :, 1].min()) * 1000.0, 2)
+    if floor_mm < -5.0:
+        raise RuntimeError(f"floor gate failed: min vertex y = {floor_mm} mm (< -5.0 mm)")
+
+    fpos_r, fuv_r = prims_raw[1]["pos"], prims_raw[1]["uv"]
+    hpos_r = prims_raw[2]["pos"]
+    front_h = hpos_r[hpos_r[:, 2] > 0.06]
+    brow_hits = 0
+    for hv in front_h:
+        d2 = (fpos_r[:, 0] - hv[0]) ** 2 + (fpos_r[:, 1] - hv[1]) ** 2
+        idx_n = int(np.argmin(d2))
+        if d2[idx_n] < 0.015 ** 2:
+            if abs(float(fuv_r[idx_n, 0]) - 0.5) <= 0.37 and float(fuv_r[idx_n, 1]) < 0.735:
+                brow_hits += 1
+    if brow_hits > 0:
+        raise RuntimeError(f"brow-clearance gate failed: {brow_hits} front hair vertices overlap brow zone")
 
     write_vcache(vcache_path, frames_pos, fps=fps, flags=0)
     np.savez_compressed(
@@ -1352,6 +1499,7 @@ def bake_custom_ronin(out_dir: Path, frame_count: int = 24, fps: float = 24.0,
         "joints": len(JOINT_SPEC),
         "parts": [p["name"] for p in prims_raw],
         "bounds": {"min": info["min"], "max": info["max"]},
+        "gates": {"solids": solid_summary, "floor_mm": floor_mm, "brow_hits": brow_hits},
         "cache_hit": False,
     }
     meta_path.write_text(json.dumps(meta, indent=1), encoding="utf-8")
