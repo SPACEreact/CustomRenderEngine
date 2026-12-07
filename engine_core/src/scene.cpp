@@ -117,6 +117,8 @@ static LookDesc parseLook(const json& jl) {
         lk.bloomThreshold = optFloat(o, "bloom_threshold", -1.f);
         lk.bloomKnee = optFloat(o, "bloom_knee", lk.bloomKnee);
         lk.halationStrength = optFloat(o, "halation_strength", lk.halationStrength);
+        lk.halationThreshold = optFloat(o, "halation_threshold", lk.halationThreshold);
+        lk.anamorphicBloom = optFloat(o, "anamorphic_bloom", lk.anamorphicBloom);
         lk.chromaticAberration = optFloat(o, "chromatic_aberration", lk.chromaticAberration);
         lk.vignette = optFloat(o, "vignette", -1.f);
         lk.grain = optFloat(o, "grain", -1.f);
@@ -243,6 +245,8 @@ SceneDesc loadScene(const std::string& path) {
         sh.fStop = std::max(0.f, optFloat(cam, "f_stop", optFloat(js, "f_stop", 0.f)));
         sh.focalDistance = std::max(0.f, optFloat(cam, "focal_distance", optFloat(js, "focal_distance", 0.f)));
         sh.dutchDeg = optFloat(cam, "dutch_deg", optFloat(js, "dutch_deg", 0.f));
+        sh.springShakeGain = std::max(0.f, optFloat(cam, "spring_shake_gain", optFloat(js, "spring_shake_gain", 1.f)));
+        sh.oceanRollDeg = optFloat(cam, "ocean_roll_deg", optFloat(js, "ocean_roll_deg", 0.f));
         sh.subframes = std::max(1, optInt(js, "subframes", optInt(cam, "subframes", 1)));
         sh.shutterAngle = std::clamp(optFloat(js, "shutter_angle", optFloat(cam, "shutter_angle", 180.f)), 1.f, 360.f);
         sh.sunJitterDeg = std::max(0.f, optFloat(js, "sun_jitter_deg", 0.53f));

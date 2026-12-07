@@ -7,6 +7,7 @@
 #include "MeshletManager.hpp"
 #include "DebrisPhysics.hpp"
 #include "DestructionRenderer.hpp"
+#include "OidnLoader.hpp"
 #include "SmokeParticles.hpp"
 #include "scene.hpp"
 #include "vk_core.hpp"
@@ -95,6 +96,7 @@ private:
     Image aoRaw, aoTemp, volFogA, volFogB, ssgiRT, ssrRT;
     Image hdrA, hdrB, accumHdr, tileMax, ldr;
     Image bloomMip[BLOOM_LEVELS];   // dual-Kawase chain: 1/2 .. 1/32 resolution, R11G11B10_FLOAT
+    Image halA, halB;               // Module 6: quarter-res Kodak Vision3 red-orange optical halation (0.44 MB @ 720p)
     Image oceanDisp, oceanNormal, oceanDispB, oceanNormalB, rippleTex;
     int oceanN = 256;
     float oceanPatchA = 120.f, oceanPatchB = 18.f;
@@ -114,7 +116,7 @@ private:
                sparkPipe = VK_NULL_HANDLE;
     VkDescriptorSet sparkSet = VK_NULL_HANDLE;
     ComputePass gtao, gtaoBlur, volFog, volFogBlur, lighting, volume, ssgiPass, ssgiBlendPass, ssrWater, ssrBlend,
-                shockwavePass, mbTile, mbGather, accumPass, bloomDown, bloomBlur, autoExposure, composite;
+                shockwavePass, mbTile, mbGather, accumPass, bloomDown, bloomBlur, halationPass, autoExposure, composite;
     ComputePass oceanSpectrum, oceanFFT, oceanFinalize, debris, sparkSim;
 
     // Module 4: Tier-2 GPU micro-debris, Tier-3 HDR sparks, water-crossing splashes, and 6-frame shockwaves
@@ -129,6 +131,18 @@ private:
     std::vector<BlastDesc> shotBlasts;
     std::vector<SplashEvent> gpuSplashes;
     uint32_t gpuSplashSeq = 1u;
+
+    // Module 6: Dynamic Blender 5.x OIDN denoiser + concussive damped-spring camera rig
+    OidnDenoiser oidn;
+    struct CameraSpringState {
+        glm::vec3 pos{0.f}, posVel{0.f};
+        glm::vec3 rot{0.f}, rotVel{0.f}; // x = pitch (rad), y = yaw (rad), z = roll (rad)
+        std::vector<uint8_t> blastFired;
+        void reset(size_t n) {
+            pos = posVel = rot = rotVel = glm::vec3(0.f);
+            blastFired.assign(n, 0u);
+        }
+    } camSpring;
 
     // geometry scaling: octahedral impostors (Task 1) + meshlet LOD heroes (Task 2)
     Ibl ibl;
@@ -171,6 +185,8 @@ private:
     void stepSim(const ShotDesc& shot, int frame, std::vector<DrawRuntime>& draws, uint32_t debrisOffset, float tSim,
                  float dtSim, float tOcean, bool firstStep, bool recordStats, bool updateOcean, const glm::vec3& camPos,
                  const glm::vec3& camFwd);
+    void stepCameraSpring(const ShotDesc& shot, float tSim, float dtStep, const glm::vec3& camPos);
+    void applyCameraRig(const ShotDesc& shot, CameraState& cam, float tOcean) const;
     void renderFrame(const ShotDesc& shot, int frame, std::vector<DrawRuntime>& draws, uint32_t debrisOffset, bool outputFrame);
     void floatOnOcean(const ShotDesc& shot, std::vector<DrawRuntime>& draws, float t, float dt, bool logDebug = false);
     std::vector<HullCollider> hullColliders(const std::vector<DrawRuntime>& draws, float t) const;

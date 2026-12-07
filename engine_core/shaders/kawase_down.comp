@@ -33,6 +33,12 @@ void main() {
     if (any(greaterThanEqual(px, sz))) return;
     vec2 uv = (vec2(px) + 0.5) / vec2(sz);
     vec2 t = 1.0 / vec2(textureSize(src, 0));
+    // Module 6: Panavision anamorphic horizontal bloom kernel stretch on mip passes >= 1 (keep pass 0 isotropic for Karis)
+    float anam = clamp(F.cinemaParams.z, 0.0, 1.5);
+    if (pc.p.x < 0.5 && anam > 1e-4) {
+        t.x *= (1.0 + anam * 1.85);
+        t.y *= max(1.0 - anam * 0.30, 0.50);
+    }
 
     // 13-tap box pattern (Jimenez 2014): 5 inner diamond + 4 corners + 4 mid-edges
     vec3 a = textureLod(src, uv + vec2(-2.0, -2.0) * t, 0.0).rgb;

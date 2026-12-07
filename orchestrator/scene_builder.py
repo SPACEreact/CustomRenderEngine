@@ -595,6 +595,15 @@ class SceneBuilder:
         return {"id": s["id"], "start_frame": start, "frame_count": n, "duration": dur,
                 "sim_time_scale": round(sim_scale, 4), "sim_prewarm": round(sim_prewarm, 4),
                 "cam_clearance": round(cam_clearance, 3), "sim_ramps": sim_ramps,
+                "subframes": int(s.get("subframes", 1)),
+                "shutter_angle": round(float(s.get("shutter_angle", 180.0)), 2),
+                "sun_jitter_deg": round(float(s.get("sun_jitter_deg", 0.53)), 3),
+                "focal_mm": camera["focal_mm"],
+                "f_stop": camera["f_stop"],
+                "focal_distance": camera["focal_distance"],
+                "dutch_deg": camera["dutch_deg"],
+                "spring_shake_gain": round(float(s.get("spring_shake_gain", 1.0)), 3),
+                "ocean_roll_deg": round(float(s.get("ocean_roll_deg", 0.0)), 3),
                 "camera": camera,
                 "lighting": lighting, "draws": draws, "destructibles": destructibles,
                 "fracture_impacts": fracture_impacts, "deformations": deformations,
@@ -804,16 +813,27 @@ class SceneBuilder:
             keys = [(0, p0, p0 + (focus - p0) * [1, 0, 1] * 0.3 + [0, -2.0, 0]), (1, at(az, D, 0), focus)]
         else:
             keys = [(0, at(az, D, height * 0.05), focus), (1, at(az, D, height * 0.05), focus)]
+        focal_mm = float(c.get("focal_mm", 0.0))
+        f_stop = float(c.get("f_stop", 0.0))
+        focal_dist = float(c.get("focal_distance", 0.0))
+        dutch_deg = float(c.get("dutch_deg", 0.0))
+        lens_fov = math.degrees(2.0 * math.atan(12.0 / focal_mm)) if focal_mm > 1.0 else None
         out = []
         for item in keys:
             u, p, tgt = item[0], item[1], item[2]
-            kfov = float(item[3]) if len(item) > 3 else fov
+            kfov = lens_fov if lens_fov is not None else (float(item[3]) if len(item) > 3 else fov)
             p = np.array(p, float)
             p[1] = max(p[1], min_y)
-            out.append({"t": round(u * dur, 4), "pos": [round(float(x), 3) for x in p],
-                        "target": [round(float(x), 3) for x in np.array(tgt, float)], "fov": round(kfov, 2)})
+            krec = {"t": round(u * dur, 4), "pos": [round(float(x), 3) for x in p],
+                    "target": [round(float(x), 3) for x in np.array(tgt, float)], "fov": round(kfov, 2)}
+            if focal_mm > 1.0:
+                krec["focal_mm"] = round(focal_mm, 3)
+            out.append(krec)
+        eff_focal_mm = round(focal_mm, 3) if focal_mm > 1.0 else round(12.0 / math.tan(math.radians(fov) * 0.5), 2)
         return {"keys": out, "shake": max(c["shake"], 0.7 if move == "through_fleet" else 0.0),
-                "seed": int(rng.integers(1, 1 << 30))}
+                "seed": int(rng.integers(1, 1 << 30)),
+                "focal_mm": eff_focal_mm, "f_stop": round(f_stop, 3),
+                "focal_distance": round(focal_dist, 3), "dutch_deg": round(dutch_deg, 3)}
 
     def _debris_id(self, manifest):
         return "debris_splinter" if "debris_splinter" in manifest["meshes"] else "debris_shard"

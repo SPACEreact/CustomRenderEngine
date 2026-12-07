@@ -9,10 +9,6 @@
 
 #include <stb_image.h>
 
-#ifdef ENGINE_WITH_OIDN
-#include <OpenImageDenoise/oidn.h>
-#endif
-
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -175,9 +171,11 @@ Renderer::Renderer(VkCore& vk_, const SceneDesc& scene_, const RenderOptions& op
     loadAssets();
     createPipelines();
     loadGeometryScaling();
+    if (opt.denoise) oidn.init(W, H, false);
 }
 
 Renderer::~Renderer() {
+    oidn.destroy();
     frameWriter.destroy(vk);
     vkDeviceWaitIdle(vk.device);
     vk.destroyFence(oceanFence);
@@ -186,7 +184,8 @@ Renderer::~Renderer() {
     vk.freeCommandBuffer(simCb);
     for (ComputePass* p : {&gtao, &gtaoBlur, &volFog, &volFogBlur, &lighting, &volume, &ssgiPass, &ssgiBlendPass,
                            &ssrWater, &ssrBlend, &shockwavePass, &mbTile, &mbGather, &accumPass, &bloomDown, &bloomBlur,
-                           &autoExposure, &composite, &oceanSpectrum, &oceanFFT, &oceanFinalize, &debris, &sparkSim})
+                           &halationPass, &autoExposure, &composite, &oceanSpectrum, &oceanFFT, &oceanFinalize, &debris,
+                           &sparkSim})
         p->destroy(vk);
     clusterCull.destroy(vk);
     for (VkPipeline p : {gbufferPipe, oceanPipe, shadowPipe, sparkPipe, impostorPipe, impostorShadowPipe, meshletPipe})
@@ -217,7 +216,7 @@ Renderer::~Renderer() {
     for (Image* i : {&texWhite, &texFlatNormal, &texDefaultORM, &texMicroDetail, &volumeTex, &volumeDummy, &lutTex,
                      &gAlbedo, &gNormal, &gEmissive, &gMotion, &gDepth, &shadowMap,
                      &aoRaw, &aoTemp, &volFogA, &volFogB, &ssgiRT, &ssrRT,
-                     &hdrA, &hdrB, &accumHdr, &tileMax, &ldr, &oceanDisp, &oceanNormal,
+                     &hdrA, &hdrB, &accumHdr, &halA, &halB, &tileMax, &ldr, &oceanDisp, &oceanNormal,
                      &oceanDispB, &oceanNormalB, &rippleTex})
         vk.destroyImage(*i);
     for (auto& b : bloomMip) vk.destroyImage(b);
@@ -231,7 +230,8 @@ void Renderer::createTargets() {
     const VkImageUsageFlags rt = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
     const VkImageUsageFlags st = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
                                  VK_IMAGE_USAGE_TRANSFER_DST_BIT;
-    VkExtent3D full{W, H, 1}, half{std::max(1u, W / 2), std::max(1u, H / 2), 1};
+    VkExtent3D full{W, H, 1}, half{std::max(1u, W / 2), std::max(1u, H / 2), 1},
+        quarter{std::max(1u, W / 4), std::max(1u, H / 4), 1};
     // Hardware sRGB target eliminates 8-bit linear banding in dark wood & shadows (alpha AO stays linear, 0 extra VRAM)
     gAlbedo = vk.createImage(full, VK_FORMAT_R8G8B8A8_SRGB, rt);
     gNormal = vk.createImage(full, FMT_HDR, rt);
@@ -253,6 +253,8 @@ void Renderer::createTargets() {
     tileMax = vk.createImage({groups(W, 16), groups(H, 16), 1}, VK_FORMAT_R16G16_SFLOAT, st);
     for (int i = 0; i < BLOOM_LEVELS; ++i)
         bloomMip[i] = vk.createImage({std::max(1u, W >> (i + 1)), std::max(1u, H >> (i + 1)), 1}, FMT_HDR_COLOR, st);
+    halA = vk.createImage(quarter, FMT_HDR_COLOR, st, VK_IMAGE_TYPE_2D, 1, "render_targets");
+    halB = vk.createImage(quarter, FMT_HDR_COLOR, st, VK_IMAGE_TYPE_2D, 1, "render_targets");
     ldr = vk.createImage(full, VK_FORMAT_R8G8B8A8_UNORM, st);
     uint32_t N = (uint32_t)oceanN;
     oceanDisp = vk.createImage({N, N, 1}, FMT_HDR, st);
@@ -264,7 +266,7 @@ void Renderer::createTargets() {
     VkCommandBuffer cb = vk.beginOneShot();
     std::vector<Image*> all = {&gAlbedo, &gNormal, &gEmissive, &gMotion, &gDepth, &shadowMap,
                                &aoRaw, &aoTemp, &volFogA, &volFogB, &ssgiRT, &ssrRT,
-                               &hdrA, &hdrB, &accumHdr, &tileMax, &ldr,
+                               &hdrA, &hdrB, &accumHdr, &halA, &halB, &tileMax, &ldr,
                                &oceanDisp, &oceanNormal, &oceanDispB, &oceanNormalB};
     for (auto& b : bloomMip) all.push_back(&b);
     for (Image* i : all)
@@ -285,6 +287,8 @@ void Renderer::createTargets() {
     vkCmdClearColorImage(cb, ssgiRT.image, VK_IMAGE_LAYOUT_GENERAL, &zero, 1, &rng);
     vkCmdClearColorImage(cb, ssrRT.image, VK_IMAGE_LAYOUT_GENERAL, &zero, 1, &rng);
     vkCmdClearColorImage(cb, accumHdr.image, VK_IMAGE_LAYOUT_GENERAL, &zero, 1, &rng);
+    vkCmdClearColorImage(cb, halA.image, VK_IMAGE_LAYOUT_GENERAL, &zero, 1, &rng);
+    vkCmdClearColorImage(cb, halB.image, VK_IMAGE_LAYOUT_GENERAL, &zero, 1, &rng);
     vk.endOneShot(cb);
 
     ubo = vk.createBuffer(sizeof(FrameUBO), VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, true);
@@ -838,11 +842,14 @@ void Renderer::createPipelines() {
     mbGather.create(vk, d + "mb_gather.comp.spv", {UB, CIS, CIS, CIS, CIS, SI});
     mbGather.addSet(vk, {{UB, 0, 0, {}, ubo.buffer}, {CIS, hdrA.view, linearClamp}, {CIS, gMotion.view, nearestClamp},
                          {CIS, gDepth.view, nearestClamp}, {CIS, tileMax.view, nearestClamp}, {SI, hdrB.view}});
-    // Module 1: Welford FP16 running-mean sub-frame accumulator (hdrA -> accumHdr -> hdrB on final sub-frame)
+    // Module 1/6: Welford FP16 running-mean sub-frame accumulator (set 0: hdrA -> accumHdr -> hdrB;
+    // set 1: hdrB -> accumHdr copy for N==1 dynamic OIDN denoising without descriptor aliasing)
     accumPass.create(vk, d + "accum.comp.spv", {UB, CIS, SI, SI}, 16);
     accumPass.addSet(vk, {{UB, 0, 0, {}, ubo.buffer}, {CIS, hdrA.view, nearestClamp}, {SI, accumHdr.view},
                           {SI, hdrB.view}});
-    // 13-tap Karis anti-firefly bloom down chain + 9-tap tent up chain
+    accumPass.addSet(vk, {{UB, 0, 0, {}, ubo.buffer}, {CIS, hdrB.view, nearestClamp}, {SI, accumHdr.view},
+                          {SI, hdrA.view}});
+    // 13-tap Karis anti-firefly bloom down chain + 9-tap tent up chain (with anamorphic horizontal stretch)
     bloomDown.create(vk, d + "kawase_down.comp.spv", {UB, CIS, SI}, 16);
     for (int i = 0; i < BLOOM_LEVELS; ++i)
         bloomDown.addSet(vk, {{UB, 0, 0, {}, ubo.buffer}, {CIS, i == 0 ? hdrB.view : bloomMip[i - 1].view, linearClamp},
@@ -850,13 +857,19 @@ void Renderer::createPipelines() {
     bloomBlur.create(vk, d + "kawase_up.comp.spv", {UB, CIS, SI});
     for (int i = 0; i < BLOOM_LEVELS - 1; ++i)
         bloomBlur.addSet(vk, {{UB, 0, 0, {}, ubo.buffer}, {CIS, bloomMip[i + 1].view, linearClamp}, {SI, bloomMip[i].view}});
+    // Module 6: Quarter-res Kodak Vision3 red-orange optical halation (extract -> H blur -> V blur)
+    halationPass.create(vk, d + "halation.comp.spv", {UB, CIS, SI}, 16);
+    halationPass.addSet(vk, {{UB, 0, 0, {}, ubo.buffer}, {CIS, hdrB.view, linearClamp}, {SI, halA.view}});
+    halationPass.addSet(vk, {{UB, 0, 0, {}, ubo.buffer}, {CIS, halA.view, linearClamp}, {SI, halB.view}});
+    halationPass.addSet(vk, {{UB, 0, 0, {}, ubo.buffer}, {CIS, halB.view, linearClamp}, {SI, halA.view}});
     // Optional 256-bin histogram auto-exposure
     autoExposure.create(vk, d + "auto_exposure.comp.spv", {UB, CIS, SB}, 16);
     autoExposure.addSet(vk, {{UB, 0, 0, {}, ubo.buffer}, {CIS, hdrB.view, nearestClamp}, {SB, 0, 0, {}, exposureBuf.buffer}});
-    // AgX / ACES + float color grading + optional 3D LUT + post-sRGB grain + IGN dither
-    composite.create(vk, d + "composite.comp.spv", {UB, CIS, CIS, SI, CIS, SB});
+    // AgX / ACES + Vision3 halation + float color grading + optional 3D LUT + post-sRGB grain + IGN dither
+    composite.create(vk, d + "composite.comp.spv", {UB, CIS, CIS, SI, CIS, SB, CIS});
     composite.addSet(vk, {{UB, 0, 0, {}, ubo.buffer}, {CIS, hdrB.view, linearClamp}, {CIS, bloomMip[0].view, linearClamp},
-                          {SI, ldr.view}, {CIS, lutTex.view, linearClamp, RO}, {SB, 0, 0, {}, exposureBuf.buffer}});
+                          {SI, ldr.view}, {CIS, lutTex.view, linearClamp, RO}, {SB, 0, 0, {}, exposureBuf.buffer},
+                          {CIS, halA.view, linearClamp}});
     oceanSpectrum.create(vk, d + "ocean_spectrum.comp.spv", {SB, SB}, 16);
     oceanSpectrum.addSet(vk, {{SB, 0, 0, {}, oceanH0.buffer}, {SB, 0, 0, {}, oceanFields.buffer}});
     oceanSpectrum.addSet(vk, {{SB, 0, 0, {}, oceanH0B.buffer}, {SB, 0, 0, {}, oceanFields.buffer}});
@@ -1196,6 +1209,7 @@ void Renderer::setupShot(const ShotDesc& shot, std::vector<DrawRuntime>& draws, 
     }
     uint32_t mOff = debrisOffset + (shot.debris.enabled ? (uint32_t)shot.debris.count : 0u);
     initMicroAndSparks(shot, mOff);
+    camSpring.reset(shotBlasts.size());
     for (auto& v : shot.volumes)
         if (v.kind == 0 && !v.grid.empty()) { loadVolume(v.grid); break; }
 
@@ -1243,6 +1257,7 @@ void Renderer::setupShot(const ShotDesc& shot, std::vector<DrawRuntime>& draws, 
                 physics.write(&inst[debrisOffset].model);
             }
             stepGpuParticles(shot, shotSimTime, preDt, glm::vec3(1e6f));
+            stepCameraSpring(shot, shotSimTime, preDt, evalCamera(shot, 0.f).pos);
         }
         for (auto& r : draws)
             for (size_t i = 0; i < r.base.size(); ++i) {
@@ -1266,9 +1281,9 @@ void Renderer::initMicroAndSparks(const ShotDesc& shot, uint32_t offset) {
     gpuSplashSeq = 1u;
     if (microSplashBuf.mapped) std::memset(microSplashBuf.mapped, 0, sizeof(MicroSplashBufGPU));
     if (shockwaveBuf.mapped) std::memset(shockwaveBuf.mapped, 0, sizeof(ShockwaveBufGPU));
-    if (microDebrisCap == 0 && sparkCap == 0) return;
 
-    // 1. Collect all blast origins (fracture impacts + dents + explosion volume bursts) in world space
+    // 1. Collect all blast origins (fracture impacts + explosion volume bursts) in world space
+    // Always populate shotBlasts before GPU particle check so Module 6 concussive camera spring fires cleanly
     for (const FractureImpactDesc& imp : shot.fractureImpacts) {
         glm::vec3 wp = imp.localOrigin;
         for (const DestructibleInstanceDesc& di : shot.destructibles) {
@@ -1289,7 +1304,7 @@ void Renderer::initMicroAndSparks(const ShotDesc& shot, uint32_t offset) {
         }
         if (!dup) shotBlasts.push_back({c, V.startTime, std::min(ext.x, ext.z), 20.f, V.emissionStrength < 40.f});
     }
-    if (shotBlasts.empty()) return;
+    if (shotBlasts.empty() || (microDebrisCap == 0 && sparkCap == 0)) return;
 
     // 2. Choose crisp micro-debris mesh matching shot material (wood splinters vs stone gravel)
     if (shot.debris.enabled && meshes.count(shot.debris.mesh)) {
@@ -1618,6 +1633,97 @@ void Renderer::stepSim(const ShotDesc& shot, int frame, std::vector<DrawRuntime>
         }
     }
     stepGpuParticles(shot, tSim, dtSim, camPos);
+    stepCameraSpring(shot, tSim, dtSim, camPos);
+}
+
+static float springHash(uint32_t x) {
+    x ^= x >> 16;
+    x *= 0x7feb352du;
+    x ^= x >> 15;
+    x *= 0x846ca68bu;
+    x ^= x >> 16;
+    return (float)(x & 0x00ffffffu) * (2.f / 16777215.f) - 1.f;
+}
+
+void Renderer::stepCameraSpring(const ShotDesc& shot, float tSim, float dtStep, const glm::vec3& camPos) {
+    if (camSpring.blastFired.size() != shotBlasts.size()) camSpring.reset(shotBlasts.size());
+    if (shot.springShakeGain > 1e-4f) {
+        constexpr float cSound = 343.f;
+        for (size_t i = 0; i < shotBlasts.size(); ++i) {
+            if (camSpring.blastFired[i]) continue;
+            const BlastDesc& b = shotBlasts[i];
+            glm::vec3 fromBlast = camPos - b.pos;
+            float dist = std::max(glm::length(fromBlast), 2.f);
+            float arrival = b.time + dist / cSound;
+            if (tSim >= arrival) {
+                camSpring.blastFired[i] = 1u;
+                float energy = std::max(b.impulse, 8.f) * (b.isDent ? 0.55f : 1.0f);
+                float atten = 1.f / std::pow(std::max(dist * 0.08f, 0.7f), 1.35f);
+                float amp = std::clamp(shot.springShakeGain * (energy / 20.f) * atten, 0.f, 2.2f);
+                uint32_t hSeed = (uint32_t)(i * 1973u + (uint32_t)shot.camSeed * 9277u + 137u);
+                float hx = springHash(hSeed);
+                float hy = springHash(hSeed + 17u);
+                float hz = springHash(hSeed + 53u);
+                glm::vec3 pushDir = fromBlast / dist;
+                camSpring.posVel += (pushDir * 0.70f + glm::vec3(hx, 0.35f + 0.50f * hy, hz) * 0.55f) * (5.2f * amp);
+                camSpring.rotVel += glm::vec3(0.45f + 0.55f * hx, 0.75f * hy, 0.95f * hz) * (1.25f * amp);
+            }
+        }
+    }
+    if (dtStep <= 1e-6f) return;
+    // Sub-stepped damped harmonic oscillator (omega = 28 rad/s, zeta = 0.28): unconditionally stable at both N=1 and N=8
+    constexpr float omega = 28.f;
+    constexpr float zeta = 0.28f;
+    constexpr float k = omega * omega;
+    constexpr float c = 2.f * zeta * omega;
+    int subSteps = std::clamp((int)std::ceil(dtStep / 0.004f), 1, 64);
+    float h = dtStep / (float)subSteps;
+    for (int s = 0; s < subSteps; ++s) {
+        glm::vec3 accP = -k * camSpring.pos - c * camSpring.posVel;
+        camSpring.posVel += accP * h;
+        camSpring.pos += camSpring.posVel * h;
+        glm::vec3 accR = -k * camSpring.rot - c * camSpring.rotVel;
+        camSpring.rotVel += accR * h;
+        camSpring.rot += camSpring.rotVel * h;
+    }
+    float pLen = glm::length(camSpring.pos);
+    if (pLen > 0.90f) camSpring.pos *= (0.90f / pLen);
+    camSpring.rot = glm::clamp(camSpring.rot, glm::vec3(-0.16f), glm::vec3(0.16f));
+}
+
+void Renderer::applyCameraRig(const ShotDesc& shot, CameraState& cam, float tOcean) const {
+    glm::vec3 toT = cam.target - cam.pos;
+    float focusLen = std::max(glm::length(toT), 0.1f);
+    glm::vec3 fwd = toT / focusLen;
+    glm::vec3 worldUp(0.f, 1.f, 0.f);
+    glm::vec3 right = glm::length(glm::cross(fwd, worldUp)) > 1e-4f
+                          ? glm::normalize(glm::cross(fwd, worldUp))
+                          : glm::vec3(1.f, 0.f, 0.f);
+
+    if (glm::dot(camSpring.pos, camSpring.pos) > 1e-10f) {
+        cam.pos += camSpring.pos;
+        cam.target += camSpring.pos;
+    }
+    if (glm::dot(camSpring.rot, camSpring.rot) > 1e-10f) {
+        glm::mat4 R = glm::rotate(glm::mat4(1.f), camSpring.rot.y, worldUp) *
+                      glm::rotate(glm::mat4(1.f), camSpring.rot.x, right);
+        glm::vec3 newFwd = glm::normalize(glm::vec3(R * glm::vec4(fwd, 0.f)));
+        cam.target = cam.pos + newFwd * focusLen;
+        cam.dutchDeg += glm::degrees(camSpring.rot.z);
+    }
+    if (std::fabs(shot.oceanRollDeg) > 1e-4f) {
+        float phase = (float)(shot.camSeed % 97) * 0.37f;
+        cam.dutchDeg += shot.oceanRollDeg * (0.65f * std::sin(tOcean * 0.85f + phase) +
+                                             0.35f * std::sin(tOcean * 1.43f + phase * 1.7f + 1.1f));
+    }
+    if (shot.ocean.enabled) {
+        float h = sampleOceanHeight(cam.pos.x, cam.pos.z);
+        float minY = h + 1.6f;
+        if (cam.pos.y < minY) {
+            cam.target.y += (minY - cam.pos.y) * 0.6f;
+            cam.pos.y = minY;
+        }
+    }
 }
 
 void Renderer::renderFrame(const ShotDesc& shot, int frame, std::vector<DrawRuntime>& draws, uint32_t debrisOffset,
@@ -1659,7 +1765,13 @@ void Renderer::renderFrame(const ShotDesc& shot, int frame, std::vector<DrawRunt
             glm::vec3 fwd = glm::normalize(cam.target - cam.pos);
             stepSim(shot, frame, draws, debrisOffset, shotSimTime, dtSim, shotOceanTime, first, /*recordStats=*/true,
                     /*updateOcean=*/false, cam.pos, fwd);
-            glm::mat4 view = glm::lookAt(cam.pos, cam.target, glm::vec3(0, 1, 0));
+            applyCameraRig(shot, cam, shotOceanTime);
+            glm::vec3 upR(0, 1, 0);
+            if (std::fabs(cam.dutchDeg) > 1e-4f) {
+                glm::vec3 fR = glm::normalize(cam.target - cam.pos);
+                upR = glm::vec3(glm::rotate(glm::mat4(1.f), glm::radians(cam.dutchDeg), fR) * glm::vec4(0, 1, 0, 0));
+            }
+            glm::mat4 view = glm::lookAt(cam.pos, cam.target, upR);
             glm::mat4 proj = glm::perspective(glm::radians(cam.fov), (float)W / (float)H, 0.1f, 3000.f);
             proj[1][1] *= -1.f;
             lastVpm = proj * view;
@@ -1676,7 +1788,13 @@ void Renderer::renderFrame(const ShotDesc& shot, int frame, std::vector<DrawRunt
                 stepSim(shot, frame, draws, debrisOffset, shotSimTime, dtSimS, shotOceanTime, first && s == 0,
                         /*recordStats=*/(s == N - 1), /*updateOcean=*/false, cam.pos, fwd);
                 if (s == N - 1) {
-                    glm::mat4 view = glm::lookAt(cam.pos, cam.target, glm::vec3(0, 1, 0));
+                    applyCameraRig(shot, cam, shotOceanTime);
+                    glm::vec3 upR(0, 1, 0);
+                    if (std::fabs(cam.dutchDeg) > 1e-4f) {
+                        glm::vec3 fR = glm::normalize(cam.target - cam.pos);
+                        upR = glm::vec3(glm::rotate(glm::mat4(1.f), glm::radians(cam.dutchDeg), fR) * glm::vec4(0, 1, 0, 0));
+                    }
+                    glm::mat4 view = glm::lookAt(cam.pos, cam.target, upR);
                     glm::mat4 proj = glm::perspective(glm::radians(cam.fov), (float)W / (float)H, 0.1f, 3000.f);
                     proj[1][1] *= -1.f;
                     lastVpm = proj * view;
@@ -1734,6 +1852,8 @@ void Renderer::renderFrame(const ShotDesc& shot, int frame, std::vector<DrawRunt
         glm::vec3 fwd = glm::normalize(cam.target - cam.pos);
         stepSim(shot, frame, draws, debrisOffset, tSim, dtSim, tOcean, first && s == 0, /*recordStats=*/isFinal,
                 /*updateOcean=*/false, cam.pos, fwd);
+        applyCameraRig(shot, cam, tOcean);
+        fwd = glm::normalize(cam.target - cam.pos);
 
         // 2. Camera optics: Dutch roll, Halton(5,7) thin-lens bokeh DoF (off-axis skewed frustum), Halton(2,3) SSAA
         glm::vec3 baseUp(0.f, 1.f, 0.f);
@@ -1866,7 +1986,7 @@ void Renderer::renderFrame(const ShotDesc& shot, int frame, std::vector<DrawRunt
         u.lookHighTint = glm::vec4(K.highlightTint, 0.f);
         u.subframeParams = glm::vec4((float)s, (float)N, apertureR, effFocalDist);
         u.sampleInfo = glm::ivec4((int)sampleIdx, 0, 0, 0);
-        u.cinemaParams = glm::vec4(K.ssgiStrength, 3.0f, 0.f, 0.f);
+        u.cinemaParams = glm::vec4(K.ssgiStrength, K.halationThreshold, K.anamorphicBloom, 0.f);
         {
             std::vector<const VolumeDesc*> vols;
             for (auto& v : shot.volumes) {
@@ -2287,54 +2407,43 @@ void Renderer::renderFrame(const ShotDesc& shot, int frame, std::vector<DrawRunt
             fullBarrier(cb);
         } else {
             // Module 1: Welford running-mean accumulation into RGBA16F accumHdr; resolves to hdrB on final sub-frame
-            glm::vec4 apc((float)s, (float)N, isFinal ? 1.f : 0.f, 0.f);
-            accumPass.bind(cb);
+            bool willDenoise = isFinal && opt.denoise && oidn.available();
+            glm::vec4 apc((float)s, (float)N, (isFinal && !willDenoise) ? 1.f : 0.f, 0.f);
+            accumPass.bind(cb, 0);
             vkCmdPushConstants(cb, accumPass.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, 16, &apc);
             vkCmdDispatch(cb, groups(W, 8), groups(H, 8), 1);
             fullBarrier(cb);
         }
 
         if (isFinal) {
-#ifdef ENGINE_WITH_OIDN
-            if (opt.denoise) {
+            if (opt.denoise && oidn.available()) {
+                if (N == 1) {
+                    // Copy R11G11B10F hdrB -> RGBA16F accumHdr so OIDN always receives exact 8 B/px RGBA16F
+                    glm::vec4 cpc(0.f, 1.f, 0.f, 0.f);
+                    accumPass.bind(cb, 1);
+                    vkCmdPushConstants(cb, accumPass.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, 16, &cpc);
+                    vkCmdDispatch(cb, groups(W, 8), groups(H, 8), 1);
+                    fullBarrier(cb);
+                }
                 VkBufferImageCopy c{};
                 c.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
                 c.imageExtent = {W, H, 1};
-                vkCmdCopyImageToBuffer(cb, (N > 1 ? accumHdr : hdrB).image, VK_IMAGE_LAYOUT_GENERAL, hdrReadback.buffer, 1, &c);
+                vkCmdCopyImageToBuffer(cb, accumHdr.image, VK_IMAGE_LAYOUT_GENERAL, hdrReadback.buffer, 1, &c);
                 VkCore::memoryBarrier(cb, VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
                                       VK_PIPELINE_STAGE_2_HOST_BIT, VK_ACCESS_2_HOST_READ_BIT);
                 vk.submitWithFence(cb, fence);
                 vk.waitFence(fence);
-                static OIDNDevice dev = [] { OIDNDevice d = oidnNewDevice(OIDN_DEVICE_TYPE_DEFAULT); oidnCommitDevice(d); return d; }();
-                std::vector<float> rgb((size_t)W * H * 3);
-                const uint16_t* hp = (const uint16_t*)hdrReadback.mapped;
-                for (size_t i = 0; i < (size_t)W * H; ++i)
-                    for (int k = 0; k < 3; ++k) rgb[i * 3 + k] = halfToFloat(hp[i * 4 + k]);
-                OIDNBuffer buf = oidnNewBuffer(dev, rgb.size() * 4);
-                std::memcpy(oidnGetBufferData(buf), rgb.data(), rgb.size() * 4);
-                OIDNFilter flt = oidnNewFilter(dev, "RT");
-                oidnSetFilterImage(flt, "color", buf, OIDN_FORMAT_FLOAT3, W, H, 0, 0, 0);
-                oidnSetFilterImage(flt, "output", buf, OIDN_FORMAT_FLOAT3, W, H, 0, 0, 0);
-                oidnSetFilterBool(flt, "hdr", true);
-                oidnCommitFilter(flt);
-                oidnExecuteFilter(flt);
-                const char* err;
-                if (oidnGetDeviceError(dev, &err) != OIDN_ERROR_NONE) std::fprintf(stderr, "[oidn] %s\n", err);
-                std::memcpy(rgb.data(), oidnGetBufferData(buf), rgb.size() * 4);
-                oidnReleaseFilter(flt);
-                oidnReleaseBuffer(buf);
-                uint16_t* wp = (uint16_t*)hdrReadback.mapped;
-                for (size_t i = 0; i < (size_t)W * H; ++i) {
-                    for (int k = 0; k < 3; ++k) wp[i * 4 + k] = floatToHalf(rgb[i * 3 + k]);
-                    wp[i * 4 + 3] = floatToHalf(1.f);
-                }
+                oidn.denoiseRGBA16F((uint16_t*)hdrReadback.mapped);
                 vk.beginCommandBuffer(cb);
-                vkCmdCopyBufferToImage(cb, hdrReadback.buffer, (N > 1 ? accumHdr : hdrB).image, VK_IMAGE_LAYOUT_GENERAL, 1, &c);
+                vkCmdCopyBufferToImage(cb, hdrReadback.buffer, accumHdr.image, VK_IMAGE_LAYOUT_GENERAL, 1, &c);
+                fullBarrier(cb);
+                // Resolve denoised RGBA16F accumHdr -> R11G11B10F hdrB for bloom, halation, autoExposure & composite
+                glm::vec4 rpc(0.f, 1.f, 1.f, 1.f);
+                accumPass.bind(cb, 0);
+                vkCmdPushConstants(cb, accumPass.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, 16, &rpc);
+                vkCmdDispatch(cb, groups(W, 8), groups(H, 8), 1);
                 fullBarrier(cb);
             }
-#else
-            (void)&floatToHalf;
-#endif
             for (int i = 0; i < BLOOM_LEVELS; ++i) {
                 glm::vec4 pc(i == 0 ? 1.f : 0.f, 0.f, 0.f, 0.f);
                 bloomDown.bind(cb, (size_t)i);
@@ -2345,6 +2454,22 @@ void Renderer::renderFrame(const ShotDesc& shot, int frame, std::vector<DrawRunt
             for (int i = BLOOM_LEVELS - 2; i >= 0; --i) {
                 bloomBlur.bind(cb, (size_t)i);
                 vkCmdDispatch(cb, groups(bloomMip[i].extent.width, 8), groups(bloomMip[i].extent.height, 8), 1);
+                fullBarrier(cb);
+            }
+            if (K.halationStrength > 0.001f) {
+                uint32_t hw = halA.extent.width, hh = halA.extent.height;
+                glm::vec4 h0(0.f, 0.f, 0.f, 0.f), h1(1.f, 0.f, 0.f, 0.f), h2(2.f, 0.f, 0.f, 0.f);
+                halationPass.bind(cb, 0);
+                vkCmdPushConstants(cb, halationPass.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, 16, &h0);
+                vkCmdDispatch(cb, groups(hw, 8), groups(hh, 8), 1);
+                fullBarrier(cb);
+                halationPass.bind(cb, 1);
+                vkCmdPushConstants(cb, halationPass.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, 16, &h1);
+                vkCmdDispatch(cb, groups(hw, 8), groups(hh, 8), 1);
+                fullBarrier(cb);
+                halationPass.bind(cb, 2);
+                vkCmdPushConstants(cb, halationPass.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, 16, &h2);
+                vkCmdDispatch(cb, groups(hw, 8), groups(hh, 8), 1);
                 fullBarrier(cb);
             }
             if (K.autoExposure > 0.001f) {

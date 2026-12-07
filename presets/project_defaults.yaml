@@ -10,6 +10,14 @@ render:
   device_name: ""                # Optional GPU substring match (e.g. "Quadro P1000")
   validation: false
   fail_on_validation_error: false
+  subframes: 0                   # 0 = use scene/shot default (1 legacy, 8 cinema accumulation)
+  shutter_angle: 180.0           # Shutter angle in degrees (180 = cinematic half-frame open)
+
+post:
+  upscale: ""                    # Optional target upscale WxH (e.g. "1920x1080")
+  upscale_filter: "lanczos_cas"  # lanczos_cas | lanczos | zscale | none
+  crf: 18                        # libx264 CRF (16 = high-bitrate cinema mastering, 18 = standard)
+  x264_preset: "medium"          # libx264 speed/quality preset (medium, slow, fast)
 
 look:
   preset: ""                     # Default look preset name/path ("" = scene/mood default)

@@ -1,0 +1,37 @@
+TITLE: Cinema Overhaul V2
+LOOK: cinema_overhaul_v2
+STYLE: cinematic, film grain, letterbox
+AUDIO: epic score, wind, ocean waves
+RESOLUTION: 1280x720
+FPS: 24
+SUBFRAMES: 8
+SHUTTER: 180
+ASSET: galleon = destructible: 32, style: ship
+ASSET: bridge = destructible: 36, style: bridge
+
+SHOT 1 - EXT. STORMY ATLANTIC SEA - DAY
+DURATION: 2.5s
+LENS: 35mm f/2.0
+SPRING SHAKE: 1.2
+OCEAN ROLL: 1.5
+TIME SCALE: 1.0 -> 0.22 @ 0.45-1.1s
+CLEARANCE: 1.8m
+CAMERA: dolly in on the galleon, medium
+LIGHTING: stormy day
+DENT: galleon bow at 0.18s radius=4.8 depth=0.9
+DESTROY: galleon split midships at 0.40s radius=12.5 impulse=28 splinters=700
+DESTROY: galleon dismast mast at 0.52s radius=9.5 impulse=24 splinters=450
+A war galleon pitches and rolls across violent rolling storm ocean swells with glowing turquoise wave crests and cellular wake foam. A scorching shell dents the bow before a blazing broadside and midships hull breach detonation erupts in blinding flames, a fireball, shockwave, and billowing dark smoke, splitting hull timbers and snapping the mainmast as thousands of glowing sparks and splinters blast outward and splash into the storm waves.
+
+SHOT 2 - EXT. COASTAL STONE ARCH BRIDGE - GOLDEN HOUR
+DURATION: 2.5s
+LENS: 50mm f/2.2
+SPRING SHAKE: 1.1
+TIME SCALE: 1.0 -> 0.25 @ 0.35-0.9s
+CLEARANCE: 2.2m
+CAMERA: through the collapsing bridge, wide
+LIGHTING: golden hour
+DENT: bridge center_span at 0.12s radius=5.5 depth=0.85
+DESTROY: bridge collapse center_span at 0.30s radius=9.0 impulse=24 splinters=450
+DESTROY: bridge shatter center_span at 0.42s radius=7.5 impulse=26 splinters=320
+Over sunlit choppy coastal sea waves at golden hour, an arched stone bridge explodes across its center span as the camera surges through the collapsing arch. Fracturing masonry slabs plunge into the waves between anchored stone piers in towering splashes while incandescent sparks reflect in the water and orange firelight illuminates the shadowed stone undersides.

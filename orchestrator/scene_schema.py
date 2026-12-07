@@ -7,11 +7,23 @@ turn it deterministically into the explicit render manifest consumed by the C++ 
 from __future__ import annotations
 
 import copy
+import json
 import re
+from functools import lru_cache
+from pathlib import Path
 
 CAMERA_MOVES = ["static", "dolly_in", "dolly_out", "orbit", "crane_up", "crane_down", "pan_left",
                 "pan_right", "tracking", "flyover", "push_in_low", "reveal", "through_fleet",
                 "through_breach", "mast_orbit", "through_bridge", "low_debris_glide", "through_debris"]
+
+
+@lru_cache(maxsize=1)
+def load_director_kb() -> dict:
+    """Load reusable 24fps 8-subframe camera presets & look archetypes from orchestrator/director_kb.json."""
+    kb_path = Path(__file__).with_name("director_kb.json")
+    if kb_path.is_file():
+        return json.loads(kb_path.read_text(encoding="utf-8"))
+    return {"camera_presets": {}, "look_archetypes": {}}
 FRAMINGS = ["extreme_wide", "wide", "medium", "close"]
 LIGHT_MOODS = ["stormy_day", "stormy_night", "night", "overcast", "golden_hour", "noon", "dawn", "foggy", "dusk"]
 TIMES = ["day", "night", "dawn", "dusk", "golden_hour"]
@@ -58,9 +70,15 @@ SCENE_SCHEMA = _obj({
         "cam_clearance": _num,
         "sim_ramps": {"type": "array", "items": _obj({
             "start_t": _num, "end_t": _num, "from_scale": _num, "to_scale": _num})},
+        "subframes": _int,
+        "shutter_angle": _num,
+        "sun_jitter_deg": _num,
+        "spring_shake_gain": _num,
+        "ocean_roll_deg": _num,
         "time_of_day": _enum(TIMES),
         "camera": _obj({"move": _enum(CAMERA_MOVES), "framing": _enum(FRAMINGS), "subject": _str,
-                        "shake": _num}),
+                        "shake": _num, "preset": _str, "focal_mm": _num, "f_stop": _num,
+                        "focal_distance": _num, "dutch_deg": _num}),
         "lighting": _obj({"mood": _enum(LIGHT_MOODS), "lightning": _bool,
                           "practical_lights": {"type": "array", "items": _obj({
                               "color": _str, "intensity": _num, "attach_to": _str})}}),
@@ -94,8 +112,11 @@ DEFAULT_DESTRUCTION_EVENT = {
 DEFAULT_SHOT = {
     "id": "shot_01", "heading": "", "description": "", "duration": 4.0,
     "sim_time_scale": 1.0, "sim_prewarm": 0.0, "cam_clearance": 0.0, "sim_ramps": [],
+    "subframes": 1, "shutter_angle": 180.0, "sun_jitter_deg": 0.53,
+    "spring_shake_gain": 1.0, "ocean_roll_deg": 0.0,
     "time_of_day": "night",
-    "camera": {"move": "dolly_in", "framing": "wide", "subject": "", "shake": 0.0},
+    "camera": {"move": "dolly_in", "framing": "wide", "subject": "", "shake": 0.0,
+               "preset": "", "focal_mm": 0.0, "f_stop": 0.0, "focal_distance": 0.0, "dutch_deg": 0.0},
     "lighting": {"mood": "overcast", "lightning": False, "practical_lights": []},
     "elements": [],
     "vfx": {"ocean": False, "storm_intensity": 0.0, "debris": False, "smoke": False, "fire": False,
@@ -193,12 +214,22 @@ def normalize_scene(scene: dict) -> dict:
             })
         ramps.sort(key=lambda x: x["start_t"])
         s["sim_ramps"] = ramps
+        s["subframes"] = max(1, min(int(s.get("subframes", 1)), 32))
+        s["shutter_angle"] = max(1.0, min(float(s.get("shutter_angle", 180.0)), 360.0))
+        s["sun_jitter_deg"] = max(0.0, min(float(s.get("sun_jitter_deg", 0.53)), 5.0))
+        s["spring_shake_gain"] = max(0.0, min(float(s.get("spring_shake_gain", 1.0)), 5.0))
+        s["ocean_roll_deg"] = max(-15.0, min(float(s.get("ocean_roll_deg", 0.0)), 15.0))
         s["time_of_day"] = _pick(s["time_of_day"], TIMES, "night")
         c = s["camera"]
         c["move"] = _pick(c["move"], CAMERA_MOVES, "dolly_in")
         c["framing"] = _pick(c["framing"], FRAMINGS, "wide")
         c["shake"] = max(0.0, min(float(c["shake"]), 1.0))
         c["subject"] = slug(c["subject"]) if c["subject"] else ""
+        c["preset"] = slug(c["preset"]) if c.get("preset") else ""
+        c["focal_mm"] = max(0.0, min(float(c.get("focal_mm", 0.0)), 300.0))
+        c["f_stop"] = max(0.0, min(float(c.get("f_stop", 0.0)), 32.0))
+        c["focal_distance"] = max(0.0, min(float(c.get("focal_distance", 0.0)), 1000.0))
+        c["dutch_deg"] = max(-35.0, min(float(c.get("dutch_deg", 0.0)), 35.0))
         L = s["lighting"]
         L["mood"] = _pick(L["mood"], LIGHT_MOODS, "overcast")
         L["practical_lights"] = [_merge({"color": "#ffb060", "intensity": 30.0, "attach_to": ""}, pl)

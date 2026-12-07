@@ -99,7 +99,7 @@ add_executable(engine_core
   src/main.cpp src/vk_core.cpp src/scene.cpp src/renderer.cpp src/stb_impl.cpp src/FrameWriter.cpp
   src/ImpostorBaker.cpp src/ImpostorRenderer.cpp src/MeshletManager.cpp src/GltfLoader.cpp src/Ktx2Texture.cpp
   src/VramTracker.cpp src/AssetTools.cpp src/Ibl.cpp src/SmokeParticles.cpp src/DebrisPhysics.cpp
-  src/FractureTools.cpp src/DestructionRenderer.cpp)
+  src/FractureTools.cpp src/DestructionRenderer.cpp src/OidnLoader.cpp)
 target_include_directories(engine_core PRIVATE src third_party/stb third_party)
 # Vulkan clip space is z in [0, 1]: must be set for every translation unit before glm is first included
 target_compile_definitions(engine_core PRIVATE GLM_FORCE_DEPTH_ZERO_TO_ONE)
@@ -114,14 +114,9 @@ else()
 endif()
 
 if(ENGINE_WITH_OIDN)
-  find_package(OpenImageDenoise 2 CONFIG QUIET)
-  if(OpenImageDenoise_FOUND)
-    target_link_libraries(engine_core PRIVATE OpenImageDenoise)
-    target_compile_definitions(engine_core PRIVATE ENGINE_WITH_OIDN)
-    message(STATUS "OpenImageDenoise found: --denoise enabled")
-  else()
-    message(STATUS "OpenImageDenoise not found: building without denoiser")
-  endif()
+  # Dynamic runtime loader (src/OidnLoader.cpp) auto-discovers OpenImageDenoise.dll (Blender 5.x/4.x or OIDN_DLL)
+  target_compile_definitions(engine_core PRIVATE ENGINE_WITH_OIDN)
+  message(STATUS "OpenImageDenoise dynamic runtime loader enabled (--denoise)")
 endif()
 
 # ---- GLSL -> SPIR-V (glslc from the Vulkan SDK / shaderc, or glslangValidator)

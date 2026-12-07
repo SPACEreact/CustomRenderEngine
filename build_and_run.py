@@ -180,6 +180,7 @@ def _execute_render_and_post(a, cfg: dict, job: dict, exe: Path, env: dict[str, 
     timings = job["timings"]
     rcfg = cfg.get("render") or {}
     pcfg = cfg.get("pipeline") or {}
+    post_cfg = cfg.get("post") or {}
     overlap_audio = bool(pcfg.get("overlap_audio", True)) and a.stage != "assets"
 
     audio_pool = ThreadPoolExecutor(max_workers=1) if overlap_audio else None
@@ -219,6 +220,8 @@ def _execute_render_and_post(a, cfg: dict, job: dict, exe: Path, env: dict[str, 
         device_name = a.device_name if a.device_name is not None else (rcfg.get("device_name") or "")
         validation = a.validation or bool(rcfg.get("validation", False))
         fail_val = a.fail_on_validation_error or bool(rcfg.get("fail_on_validation_error", False))
+        subframes = a.subframes if a.subframes is not None else int(rcfg.get("subframes", 0))
+        shutter_angle = a.shutter_angle if a.shutter_angle is not None else float(rcfg.get("shutter_angle", 180.0))
 
         base_cmd = [
             str(exe), "--scene", str(out_dir / "render_scene.json"), "--root", str(ROOT),
@@ -226,6 +229,10 @@ def _execute_render_and_post(a, cfg: dict, job: dict, exe: Path, env: dict[str, 
             "--writer-threads", str(writer_threads), "--readback-slots", str(readback_slots),
             "--png-level", str(png_level),
         ]
+        if subframes > 0:
+            base_cmd += ["--subframes", str(subframes)]
+        if a.shutter_angle is not None or abs(shutter_angle - 180.0) > 1e-3:
+            base_cmd += ["--shutter-angle", f"{shutter_angle:.2f}"]
         if device is not None:
             base_cmd += ["--device", str(device)]
         if device_name:
@@ -284,11 +291,19 @@ def _execute_render_and_post(a, cfg: dict, job: dict, exe: Path, env: dict[str, 
         h = max(64, round(manifest["height"] * scale)) & ~1
         n_frames = expected_n
         duration = n_frames / manifest["fps"]
+        upscale = a.upscale if a.upscale is not None else (post_cfg.get("upscale") or "")
+        upscale_filter = a.upscale_filter if a.upscale_filter is not None else (post_cfg.get("upscale_filter") or "lanczos_cas")
+        crf = a.crf if a.crf is not None else int(post_cfg.get("crf", 18))
+        x264_preset = a.x264_preset if a.x264_preset is not None else (post_cfg.get("x264_preset") or "medium")
         post = {
             **scene["post"],
             "overlays": events["overlays"],
             "engine_film": "post" in manifest,
             "engine_grade": bool(manifest.get("post", {}).get("engine_grade", False) or "look" in manifest),
+            "upscale": upscale,
+            "upscale_filter": upscale_filter,
+            "crf": crf,
+            "x264_preset": x264_preset,
         }
         if a.frames:
             post.update(fade_in=0, fade_out=0, title_card="", overlays=[])
@@ -326,6 +341,13 @@ def main():
     ap.add_argument("--writer-threads", type=int, default=None, help="async PNG encoder worker threads (0=auto)")
     ap.add_argument("--readback-slots", type=int, default=None, help="HOST_CACHED readback ring slots (default 4)")
     ap.add_argument("--png-level", type=int, default=None, help="PNG zlib compression level 0..9 (default 3)")
+    ap.add_argument("--subframes", type=int, default=None, help="offline shutter sub-frames per output frame (e.g. 8)")
+    ap.add_argument("--shutter-angle", type=float, default=None, help="camera shutter angle in degrees (default 180)")
+    ap.add_argument("--upscale", default=None, help="upscale video in FFmpeg post-production (e.g. '1920x1080')")
+    ap.add_argument("--upscale-filter", choices=["lanczos_cas", "lanczos", "zscale", "none"], default=None,
+                    help="FFmpeg upscale kernel (default lanczos_cas)")
+    ap.add_argument("--crf", type=int, default=None, help="libx264 CRF quality (16=cinema high bitrate, default 18)")
+    ap.add_argument("--x264-preset", default=None, help="libx264 encoder preset (medium, slow, fast)")
     ap.add_argument("--look", default=None, help="reusable look preset name or .yaml path")
     ap.add_argument("--look-set", action="append", default=None, help="override look param 'section.key=value' (repeatable)")
     ap.add_argument("--save-look", default=None, help="save resolved look tweaks to presets/looks/<name>.yaml")

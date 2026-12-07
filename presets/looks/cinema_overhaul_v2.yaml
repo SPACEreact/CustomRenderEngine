@@ -1,0 +1,36 @@
+name: cinema_overhaul_v2
+version: 2
+inherits: default
+description: >-
+  IMAX 35mm theatrical showcase look: ACES Filmic tone mapping calibrated for
+  highlight headroom, deepened shadow floor, cool-teal / warm-amber split-toning,
+  Kodak Vision3 red-orange optical halation, Panavision anamorphic horizontal
+  bloom stretch, full 1-bounce SSGI, crisp turquoise storm-crest SSS, and 35mm grain.
+lighting:
+  exposure_ev: -0.45
+  ssgi_strength: 1.0
+  contact_shadow_strength: 0.90
+  gtao_strength: 1.08
+ocean:
+  sss_strength: 1.15
+  foam_strength: 1.15
+  ssr_strength: 0.92
+color:
+  tonemap: aces
+  contrast: 1.14
+  saturation: 1.06
+  vibrance: 0.14
+  lift: [-0.018, -0.012, -0.004]
+  gamma: [0.99, 1.00, 1.01]
+  gain: [1.02, 1.00, 0.98]
+  shadow_tint: [0.80, 0.96, 1.08]
+  highlight_tint: [1.08, 0.97, 0.85]
+post:
+  bloom_strength_mul: 0.72
+  halation_strength: 0.52
+  halation_threshold: 3.0
+  anamorphic_bloom: 0.70
+  chromatic_aberration: 0.0014
+  vignette: 0.22
+  grain: 0.024
+  sharpen: 0.18

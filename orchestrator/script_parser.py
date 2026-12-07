@@ -21,7 +21,7 @@ from __future__ import annotations
 
 import re
 
-from .scene_schema import normalize_scene, slug
+from .scene_schema import load_director_kb, normalize_scene, slug
 
 CAMERA_KW = [
     ("through_breach", ["through the hull", "through the breach", "through the shattered", "through midships",
@@ -120,6 +120,68 @@ def _duration(text: str) -> float | None:
     return float(m.group(1)) if m else None
 
 
+def _parse_lens(val: str) -> tuple[float | None, float | None]:
+    """Parse 'LENS: 35mm f/2.0', 'LENS: 50 f/2.2', 'LENS: 35mm', or 'LENS: f/2.8'."""
+    low = val.lower().strip()
+    f_stop = None
+    fm = re.search(r"\bf\s*/\s*(\d+(?:\.\d+)?)", low)
+    if fm:
+        f_stop = float(fm.group(1))
+        low = low[:fm.start()] + " " + low[fm.end():]
+    focal = None
+    mm = re.search(r"(\d+(?:\.\d+)?)\s*(?:mm\b)?", low)
+    if mm:
+        focal = float(mm.group(1))
+    return focal, f_stop
+
+
+def _parse_signed_float(val: str) -> float | None:
+    m = re.search(r"([+-]?\d+(?:\.\d+)?)", val)
+    return float(m.group(1)) if m else None
+
+
+def _extract_optics_directives(kv: dict[str, str]) -> dict:
+    """Extract optional optics, sub-frame accumulation, and spring-rig directives."""
+    out: dict = {}
+    if "CAMERA PRESET" in kv and kv["CAMERA PRESET"].strip():
+        out["preset"] = slug(kv["CAMERA PRESET"].strip())
+    if "LENS" in kv and kv["LENS"].strip():
+        focal, fstop = _parse_lens(kv["LENS"])
+        if focal is not None:
+            out["focal_mm"] = focal
+        if fstop is not None:
+            out["f_stop"] = fstop
+    if "FOCUS" in kv:
+        v = _parse_signed_float(kv["FOCUS"])
+        if v is not None:
+            out["focal_distance"] = max(0.0, v)
+    if "DUTCH" in kv:
+        v = _parse_signed_float(kv["DUTCH"])
+        if v is not None:
+            out["dutch_deg"] = v
+    if "SUBFRAMES" in kv:
+        v = _parse_signed_float(kv["SUBFRAMES"])
+        if v is not None:
+            out["subframes"] = max(1, int(round(v)))
+    if "SHUTTER" in kv:
+        v = _parse_signed_float(kv["SHUTTER"])
+        if v is not None:
+            out["shutter_angle"] = v
+    if "SUN JITTER" in kv:
+        v = _parse_signed_float(kv["SUN JITTER"])
+        if v is not None:
+            out["sun_jitter_deg"] = max(0.0, v)
+    if "SPRING SHAKE" in kv:
+        v = _parse_signed_float(kv["SPRING SHAKE"])
+        if v is not None:
+            out["spring_shake_gain"] = max(0.0, v)
+    if "OCEAN ROLL" in kv:
+        v = _parse_signed_float(kv["OCEAN ROLL"])
+        if v is not None:
+            out["ocean_roll_deg"] = v
+    return out
+
+
 def parse_script(text: str) -> dict:
     header, blocks, cur = [], [], None
     for line in text.splitlines():
@@ -139,6 +201,7 @@ def parse_script(text: str) -> dict:
                   for i, p in enumerate(p for p in paras if p not in directive_only)]
 
     scene: dict = {"assets": [], "shots": [], "audio": {}, "post": {}}
+    hdr_optics_raw: dict[str, str] = {}
     hdr_text = "\n".join(header)
     for line in header:
         m = DIRECTIVE_RE.match(line)
@@ -171,9 +234,13 @@ def parse_script(text: str) -> dict:
             scene["fps"] = int(float(val))
         elif key == "ASSET":
             _asset_directive(scene, val)
+        elif key in ("LENS", "FOCUS", "DUTCH", "SUBFRAMES", "SHUTTER", "SUN JITTER",
+                     "SPRING SHAKE", "OCEAN ROLL", "CAMERA PRESET"):
+            hdr_optics_raw[key] = val
 
+    hdr_optics = _extract_optics_directives(hdr_optics_raw)
     for i, b in enumerate(blocks):
-        scene["shots"].append(_parse_shot(i, b, scene))
+        scene["shots"].append(_parse_shot(i, b, scene, hdr_optics))
     if not scene.get("title"):
         scene["title"] = blocks[0]["heading"].title() if blocks else "Untitled"
     if not scene["audio"].get("beds"):
@@ -373,14 +440,15 @@ def _infer_destruction_events(full: str, dur: float, elements: list[dict], scene
     return events
 
 
-def _parse_shot(i: int, block: dict, scene: dict) -> dict:
+def _parse_shot(i: int, block: dict, scene: dict, hdr_optics: dict | None = None) -> dict:
     directives, action, destroy_lines = {}, [], []
     for line in block["lines"]:
         m = DIRECTIVE_RE.match(line)
         if m and m.group(1).strip().upper() in ("DURATION", "CAMERA", "LIGHTING", "LIGHT", "SUPER", "TEXT",
                                                   "TITLE CARD", "AUDIO", "SFX", "ASSET", "VFX", "DESTROY", "DENT",
                                                   "TIME SCALE", "SLOWMO", "SLOW-MO", "BULLET TIME", "PREWARM",
-                                                  "CLEARANCE"):
+                                                  "CLEARANCE", "LENS", "FOCUS", "DUTCH", "SUBFRAMES", "SHUTTER",
+                                                  "SUN JITTER", "SPRING SHAKE", "OCEAN ROLL", "CAMERA PRESET"):
             dk = m.group(1).strip().upper()
             if dk in ("DESTROY", "DENT"):
                 destroy_lines.append((dk, m.group(2).strip()))
@@ -396,10 +464,50 @@ def _parse_shot(i: int, block: dict, scene: dict) -> dict:
     cam = directives.get("CAMERA", "").lower() or full
     light = (directives.get("LIGHTING") or directives.get("LIGHT") or "").lower() + " " + full
 
+    # Resolve Director KB camera preset + header defaults + per-shot optical/rig overrides
+    kb_presets = load_director_kb().get("camera_presets") or {}
+    hdr_opt = dict(hdr_optics or {})
+    shot_opt = _extract_optics_directives(directives)
+    optics: dict = {
+        "preset": "", "focal_mm": 0.0, "f_stop": 0.0, "focal_distance": 0.0, "dutch_deg": 0.0,
+        "subframes": 1, "shutter_angle": 180.0, "sun_jitter_deg": 0.53,
+        "spring_shake_gain": 1.0, "ocean_roll_deg": 0.0,
+    }
+    preset_cfg = None
+    if hdr_opt.get("preset") in kb_presets:
+        preset_cfg = kb_presets[hdr_opt["preset"]]
+        optics["preset"] = hdr_opt["preset"]
+        for k in ("focal_mm", "f_stop", "focal_distance", "dutch_deg",
+                  "subframes", "shutter_angle", "spring_shake_gain", "ocean_roll_deg"):
+            if k in preset_cfg:
+                optics[k] = preset_cfg[k]
+    for k, v in hdr_opt.items():
+        if k != "preset":
+            optics[k] = v
+    if shot_opt.get("preset") in kb_presets:
+        preset_cfg = kb_presets[shot_opt["preset"]]
+        optics["preset"] = shot_opt["preset"]
+        for k in ("focal_mm", "f_stop", "focal_distance", "dutch_deg",
+                  "subframes", "shutter_angle", "spring_shake_gain", "ocean_roll_deg"):
+            if k in preset_cfg:
+                optics[k] = preset_cfg[k]
+    for k, v in shot_opt.items():
+        if k != "preset":
+            optics[k] = v
+
     dur = _duration(directives.get("DURATION", "")) or _duration(full) or 4.0
-    move = _first(cam, CAMERA_KW, "dolly_in")
-    framing = _first(cam, FRAMING_KW, "wide")
-    shake = 0.6 if _has(cam, "handheld", "shaky", "shake", "turbulent") else 0.15 if _has(full, "storm") else 0.0
+    default_move = preset_cfg.get("move", "dolly_in") if preset_cfg else "dolly_in"
+    default_framing = preset_cfg.get("framing", "wide") if preset_cfg else "wide"
+    move = _first(cam, CAMERA_KW, default_move)
+    framing = _first(cam, FRAMING_KW, default_framing)
+    if _has(cam, "handheld", "shaky", "shake", "turbulent"):
+        shake = 0.6
+    elif preset_cfg and "shake" in preset_cfg:
+        shake = float(preset_cfg["shake"])
+    elif _has(full, "storm"):
+        shake = 0.15
+    else:
+        shake = 0.0
 
     mood = _first(light, MOOD_KW, None)
     if mood is None:
@@ -481,8 +589,16 @@ def _parse_shot(i: int, block: dict, scene: dict) -> dict:
         "id": f"shot_{i + 1:02d}", "heading": heading, "description": action_text, "duration": dur,
         "sim_time_scale": sim_scale, "sim_prewarm": sim_prewarm, "cam_clearance": cam_clearance,
         "sim_ramps": sim_ramps,
+        "subframes": int(optics["subframes"]),
+        "shutter_angle": float(optics["shutter_angle"]),
+        "sun_jitter_deg": float(optics["sun_jitter_deg"]),
+        "spring_shake_gain": float(optics["spring_shake_gain"]),
+        "ocean_roll_deg": float(optics["ocean_roll_deg"]),
         "time_of_day": tod,
-        "camera": {"move": move, "framing": framing, "subject": subject, "shake": shake},
+        "camera": {"move": move, "framing": framing, "subject": subject, "shake": shake,
+                   "preset": optics["preset"], "focal_mm": float(optics["focal_mm"]),
+                   "f_stop": float(optics["f_stop"]), "focal_distance": float(optics["focal_distance"]),
+                   "dutch_deg": float(optics["dutch_deg"])},
         "lighting": {"mood": mood, "lightning": lightning, "practical_lights": practical},
         "elements": elements,
         "vfx": {"ocean": ocean, "storm_intensity": storm, "debris": debris, "smoke": smoke, "fire": fire,

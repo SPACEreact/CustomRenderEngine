@@ -20,6 +20,7 @@ layout(set = 0, binding = 5, std430) readonly buffer ExposureBuf {
     float pad0;
     float pad1;
 } E;
+layout(set = 0, binding = 6) uniform sampler2D halTex;
 
 float luma(vec3 c) { return dot(c, vec3(0.2126, 0.7152, 0.0722)); }
 
@@ -136,13 +137,13 @@ void main() {
         c = clamp(c + detail, mn * 0.85, mx * 1.15);
     }
 
-    // 2. Karis bloom + warm crimson-amber film halation around extreme highlights
+    // 2. Karis anamorphic bloom + dedicated Kodak Vision3 red-orange optical halation
     vec3 bloom = textureLod(bloomTex, uv, 0.0).rgb / max(F.postParams.z, 1.0);
     c += bloom * F.fogParams.z;
     float halation = F.lookColorB.w;
+    vec3 halRaw = (halation > 0.001) ? textureLod(halTex, uv, 0.0).rgb : vec3(0.0);
     if (halation > 0.001) {
-        vec3 halMask = max(bloom - vec3(0.35), vec3(0.0));
-        c += halMask * vec3(1.0, 0.28, 0.06) * (halation * F.fogParams.z * 1.4);
+        c += halRaw * (halation * 0.65);
     }
 
     // 3. Rain streaks in HDR
@@ -166,6 +167,15 @@ void main() {
     if (tm == 0) c = ACESFitted(c);
     else if (tm == 2) c = AgXTonemap(c, false);
     else c = AgXTonemap(c, true);
+
+    // Kodak Vision3 red-emulsion backing scatter: preserves unmistakable crimson-orange perimeter glow
+    // around bright white-gold cores without ACES RRT desaturating the halo to pale yellow
+    if (halation > 0.001) {
+        vec3 halExp = halRaw * (F.fogParams.y * autoMul);
+        vec3 halSoft = halExp / (vec3(1.0) + halExp * 1.15);
+        float coreProtect = 1.0 - smoothstep(0.78, 0.98, luma(c));
+        c = clamp(c + halSoft * (halation * 0.52 * coreProtect), 0.0, 1.0);
+    }
 
     // 6. Float-precision cinematic color grading (before sRGB quantization -> zero banding!)
     // Contrast pivoted around 0.18 middle grey

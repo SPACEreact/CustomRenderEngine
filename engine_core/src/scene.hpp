@@ -55,7 +55,7 @@ struct LookDesc {
     glm::vec3 shadowTint{1.f}, highlightTint{1.f};
     // post (-1.f = inherit shot/scene value; >=0.f = explicit override)
     float bloomStrengthMul = 1.f, bloomStrength = -1.f, bloomThreshold = -1.f, bloomKnee = 0.5f;
-    float halationStrength = 0.2f, chromaticAberration = 0.0012f;
+    float halationStrength = 0.2f, halationThreshold = 3.f, anamorphicBloom = 0.f, chromaticAberration = 0.0012f;
     float vignette = -1.f, grain = -1.f, sharpen = 0.15f;
 };
 
@@ -212,6 +212,9 @@ struct ShotDesc {
     float fStop = 0.f;           // 0 = pinhole; >0 (e.g. 2.0, 2.8) enables thin-lens bokeh DoF
     float focalDistance = 0.f;   // 0 = auto focus to length(target - pos)
     float dutchDeg = 0.f;        // default camera roll (degrees)
+    // Module 6: physical concussive spring-damper camera shake + ocean-swell horizon roll
+    float springShakeGain = 1.f; // blast-triggered damped spring impulse gain (0 = disable)
+    float oceanRollDeg = 0.f;    // low-frequency ocean-swell camera horizon roll amplitude (degrees)
 };
 
 // Octahedral impostor asset (Task 1): baked BC7/KTX2 atlases + a packed instance file

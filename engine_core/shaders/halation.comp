@@ -1,0 +1,70 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+// Module 6: Dedicated Kodak Vision3 500T red-orange optical halation pass (quarter-res R11G11B10F).
+// Simulates high-intensity light penetrating film emulsion layers and back-scattering off the film base
+// into the red-sensitive bottom emulsion layer:
+//   mode 0 (pc.p.x < 0.5): 4-tap area downsample hdrB -> halA + exposure-normalized soft-knee extract
+//                          above F.cinemaParams.y (default 3.0) tinted Vision3 crimson-orange vec3(1.0, 0.14, 0.02)
+//   mode 1 (0.5..1.5):     13-tap wide Gaussian horizontal blur halA -> halB
+//   mode 2 (> 1.5):        13-tap wide Gaussian vertical blur   halB -> halA
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = 0, binding = 1) uniform sampler2D src;
+layout(set = 0, binding = 2, r11f_g11f_b10f) uniform writeonly image2D dst;
+layout(push_constant) uniform PC { vec4 p; } pc; // x = mode (0 extract, 1 H blur, 2 V blur)
+
+float luma(vec3 c) { return dot(c, vec3(0.2126, 0.7152, 0.0722)); }
+
+vec3 extractHalation(vec3 c) {
+    if (any(isnan(c)) || any(isinf(c))) return vec3(0.0);
+    float exposure = max(F.fogParams.y, 1e-3);
+    float thr = max(F.cinemaParams.y, 0.2);
+    vec3 ce = clamp(c, vec3(0.0), vec3(6.0e4));
+    float lc = luma(ce);
+    float lum = lc * exposure;
+    float knee = max(thr * 0.35, 0.15);
+    float soft = clamp(lum - thr + knee, 0.0, 2.0 * knee);
+    soft = (soft * soft) / (4.0 * knee + 1e-5);
+    float excess = max(soft, lum - thr);
+    if (excess <= 1e-5) return vec3(0.0);
+    // Gentle highlight compression so incandescent 6000K sparks & fireballs halo richly without flooding the frame
+    float energy = excess / (1.0 + excess * 0.10);
+    vec3 chromaBias = mix(vec3(1.0), clamp(ce / max(lc, 1e-4), vec3(0.0), vec3(2.5)), 0.15);
+    const vec3 vision3Tint = vec3(1.0, 0.10, 0.015);
+    return (energy / exposure) * chromaBias * vision3Tint;
+}
+
+void main() {
+    ivec2 px = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 sz = imageSize(dst);
+    if (any(greaterThanEqual(px, sz))) return;
+    vec2 uv = (vec2(px) + 0.5) / vec2(sz);
+    vec2 texel = 1.0 / vec2(textureSize(src, 0));
+
+    int mode = int(pc.p.x + 0.5);
+    vec3 outCol = vec3(0.0);
+
+    if (mode == 0) {
+        // 4 bilinear taps covering the exact 4x4 full-res footprint (zero flickering on thin HDR sparks)
+        vec3 s0 = extractHalation(textureLod(src, uv + vec2(-1.0, -1.0) * texel, 0.0).rgb);
+        vec3 s1 = extractHalation(textureLod(src, uv + vec2( 1.0, -1.0) * texel, 0.0).rgb);
+        vec3 s2 = extractHalation(textureLod(src, uv + vec2(-1.0,  1.0) * texel, 0.0).rgb);
+        vec3 s3 = extractHalation(textureLod(src, uv + vec2( 1.0,  1.0) * texel, 0.0).rgb);
+        outCol = (s0 + s1 + s2 + s3) * 0.25;
+    } else {
+        // Separable 13-tap Gaussian (sigma ~ 3.2 quarter-res texels, step 1.35 -> ~32 full-res px soft emulsion aura)
+        const float w[7] = float[7](1.0, 0.952344, 0.822578, 0.644388, 0.457833, 0.295022, 0.172421);
+        vec2 axis = (mode == 1) ? vec2(texel.x * 1.35, 0.0) : vec2(0.0, texel.y * 1.35);
+        vec3 acc = textureLod(src, uv, 0.0).rgb * w[0];
+        float wSum = w[0];
+        for (int i = 1; i <= 6; ++i) {
+            vec2 off = axis * float(i);
+            acc += (textureLod(src, uv + off, 0.0).rgb + textureLod(src, uv - off, 0.0).rgb) * w[i];
+            wSum += 2.0 * w[i];
+        }
+        outCol = acc / wSum;
+    }
+
+    if (any(isnan(outCol)) || any(isinf(outCol))) outCol = vec3(0.0);
+    imageStore(dst, px, vec4(clamp(outCol, vec3(0.0), vec3(6.0e4)), 1.0));
+}

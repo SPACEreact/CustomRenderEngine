@@ -44,6 +44,17 @@ def _ffpath(p: Path) -> str:
     return str(p).replace("\\", "/").replace(":", "\\:")
 
 
+def parse_resolution(spec: str | None) -> tuple[int, int] | None:
+    if not spec:
+        return None
+    s = str(spec).strip().lower().replace(":", "x")
+    if "x" not in s:
+        return None
+    a, b = s.split("x", 1)
+    w, h = max(64, int(a)) & ~1, max(64, int(b)) & ~1
+    return w, h
+
+
 def build_filter(post: dict, width: int, height: int, duration: float) -> str:
     # When in-engine float color grading ran (manifest contains "look" / engine_grade=True),
     # skip FFmpeg's 8-bit sRGB colorbalance/eq pass to prevent double-grading and sky banding.
@@ -59,6 +70,19 @@ def build_filter(post: dict, width: int, height: int, duration: float) -> str:
     grain = 0.0 if film_in_engine else float(post.get("grain", 0.0))
     if grain > 0:
         f.append(f"noise=alls={max(1, int(grain * 180))}:allf=t")
+    # Crisp high-res upscale BEFORE letterbox/drawtext so bars and titles render at native target sharpness.
+    up = parse_resolution(post.get("upscale"))
+    up_filter = str(post.get("upscale_filter") or "lanczos_cas").strip().lower()
+    if up and up != (width, height) and up_filter != "none":
+        uw, uh = up
+        if up_filter == "lanczos":
+            f.append(f"scale={uw}:{uh}:flags=lanczos+accurate_rnd+full_chroma_int")
+        elif up_filter == "zscale":
+            f.append(f"format=gbrp,zscale=w={uw}:h={uh}:f=lanczos:d=error_diffusion,format=gbrp,cas=strength=0.18")
+        else:  # default "lanczos_cas"
+            f.append(f"scale={uw}:{uh}:flags=lanczos+accurate_rnd+full_chroma_int")
+            f.append("cas=strength=0.22")
+        width, height = uw, uh
     if post.get("letterbox"):
         bar = max(0, int((height - width / 2.39) / 2))
         if bar > 0:
@@ -85,7 +109,9 @@ def build_filter(post: dict, width: int, height: int, duration: float) -> str:
         f.append(f"fade=t=in:st=0:d={fi:.3f}")
     if fo > 0:
         f.append(f"fade=t=out:st={max(0.0, duration - fo):.3f}:d={fo:.3f}")
+    f.append("scale=out_color_matrix=bt709:out_range=tv")
     f.append("format=yuv420p")
+    f.append("setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709:range=tv")
     return ",".join(f)
 
 
@@ -117,10 +143,20 @@ def compose(frames_dir: Path, fps: int, width: int, height: int, duration: float
         fc += f";[1:a]apad,atrim=0:{duration:.3f},{afade}[a]"
         maps += ["-map", "[a]"]
     cmd += ["-filter_complex", fc] + maps
-    cmd += ["-c:v", "libx264", "-preset", "medium", "-crf", "18", "-pix_fmt", "yuv420p", "-r", str(fps)]
+    crf = max(0, min(51, int(post.get("crf", 18))))
+    preset = str(post.get("x264_preset") or "medium")
+    cmd += [
+        "-c:v", "libx264", "-preset", preset, "-crf", str(crf), "-pix_fmt", "yuv420p",
+        "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709",
+        "-r", str(fps),
+    ]
     if audio_inputs:
         cmd += ["-c:a", "aac", "-b:a", "192k"]
     cmd += ["-t", f"{duration:.3f}", "-movflags", "+faststart", str(out_path)]
-    log("[post] " + " ".join(c if " " not in c else f'"{c}"' for c in cmd[:12]) + " ...")
+    up = parse_resolution(post.get("upscale"))
+    up_flt = str(post.get("upscale_filter") or "lanczos_cas").strip().lower()
+    up_note = f" upscale {width}x{height}->{up[0]}x{up[1]} ({up_flt})" if up and up != (width, height) and up_flt != "none" else ""
+    log(f"[post] libx264 preset={preset} crf={crf} bt709{up_note}: "
+        + " ".join(c if " " not in c else f'"{c}"' for c in cmd[:10]) + " ...")
     subprocess.run(cmd, check=True)
     return out_path

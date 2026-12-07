@@ -60,6 +60,14 @@ def load_project_defaults(root: Path, config_path: Path | None = None) -> dict:
             "device_name": "",
             "validation": False,
             "fail_on_validation_error": False,
+            "subframes": 0,
+            "shutter_angle": 180.0,
+        },
+        "post": {
+            "upscale": "",
+            "upscale_filter": "lanczos_cas",
+            "crf": 18,
+            "x264_preset": "medium",
         },
         "look": {"preset": "", "overrides": []},
         "pipeline": {"overlap_audio": True, "cpu_asset_workers": 0},
@@ -300,7 +308,8 @@ def estimate_scene_vram_mb(manifest: dict, scale: float = 1.0, readback_slots: i
     h = max(64, round(manifest.get("height", 540) * scale)) & ~1
     px_scale = (w * h) / (1920.0 * 1080.0)
     # G-buffer + HDR + GTAO + VolFog + SSR + bloom + CSM + ocean + readback staging ring
-    rt_mb = 125.0 * px_scale + 20.0 + (w * h * 4 * max(1, readback_slots)) / 1048576.0
+    # + 30 MB Modules 1-6 headroom (accumHdr RGBA16F, half-res SSGI, dual-cascade ocean, GPU Tier-2/3, Vision3 halation)
+    rt_mb = 125.0 * px_scale + 50.0 + (w * h * 4 * max(1, readback_slots)) / 1048576.0
     tex_paths = {
         v[k]
         for v in (manifest.get("materials") or {}).values()

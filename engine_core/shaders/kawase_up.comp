@@ -12,6 +12,12 @@ void main() {
     if (any(greaterThanEqual(px, sz))) return;
     vec2 uv = (vec2(px) + 0.5) / vec2(sz);
     vec2 t = 1.0 / vec2(textureSize(coarse, 0));
+    // Module 6: Panavision anamorphic horizontal flare stretch
+    float anam = clamp(F.cinemaParams.z, 0.0, 1.5);
+    if (anam > 1e-4) {
+        t.x *= (1.0 + anam * 2.40);
+        t.y *= max(1.0 - anam * 0.40, 0.42);
+    }
 
     vec3 c = textureLod(coarse, uv + vec2(-t.x, -t.y), 0.0).rgb
            + textureLod(coarse, uv + vec2( 0.0, -t.y), 0.0).rgb * 2.0

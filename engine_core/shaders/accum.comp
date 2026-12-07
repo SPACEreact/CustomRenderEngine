@@ -8,12 +8,19 @@ layout(local_size_x = 8, local_size_y = 8) in;
 layout(set = 0, binding = 1) uniform sampler2D hdrIn;
 layout(set = 0, binding = 2, rgba16f) uniform image2D accumImg;
 layout(set = 0, binding = 3, r11f_g11f_b10f) uniform writeonly image2D hdrOut;
-layout(push_constant) uniform PC { vec4 p; } pc; // x = subIdx, y = subCount, z = writeOut (0/1), w = 0
+layout(push_constant) uniform PC { vec4 p; } pc; // x = subIdx, y = subCount, z = writeOut (0/1), w = resolveOnly (0/1)
 
 void main() {
     ivec2 px = ivec2(gl_GlobalInvocationID.xy);
     ivec2 sz = ivec2(F.screen.xy);
     if (any(greaterThanEqual(px, sz))) return;
+
+    if (pc.p.w > 0.5) {
+        vec3 denoised = imageLoad(accumImg, px).rgb;
+        if (any(isnan(denoised)) || any(isinf(denoised))) denoised = vec3(0.0);
+        imageStore(hdrOut, px, vec4(clamp(denoised, vec3(0.0), vec3(6.0e4)), 1.0));
+        return;
+    }
 
     vec3 cur = max(texelFetch(hdrIn, px, 0).rgb, vec3(0.0));
     if (any(isnan(cur)) || any(isinf(cur))) cur = vec3(0.0);
