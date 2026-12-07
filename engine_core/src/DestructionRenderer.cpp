@@ -71,26 +71,18 @@ static float smoothstep01(float x) {
     return x * x * (3.f - 2.f * x);
 }
 
-static glm::mat4 evalOceanTransform(const DestructibleInstanceDesc& d, float t, bool oceanEnabled,
-                                    const std::function<float(float, float)>& water) {
-    glm::mat4 M = d.transform;
+static glm::mat4 evalOceanTransform(const DestructibleInstanceDesc& d, const FracturedAssetMeta& meta, float t, float dt,
+                                    bool oceanEnabled, const std::function<float(float, float)>& water,
+                                    BuoyancyState& buoyancy) {
     if (!d.floatOnOcean) {
+        glm::mat4 M = d.transform;
         if (glm::dot(d.velocity, d.velocity) > 1e-6f) M[3] += glm::vec4(d.velocity * t, 0.f);
         return M;
     }
-    glm::vec3 p = glm::vec3(M[3]) + d.velocity * t;
-    float h = oceanEnabled ? water(p.x, p.z) : 0.f;
-    float e = std::max(0.2f, d.floatSpan);
-    float hx = oceanEnabled ? (water(p.x + e, p.z) - water(p.x - e, p.z)) : 0.f;
-    float hz = oceanEnabled ? (water(p.x, p.z + e) - water(p.x, p.z - e)) : 0.f;
-    glm::vec3 n = glm::normalize(glm::vec3(-hx, 2.f * e, -hz));
-    glm::vec3 axis = glm::cross(glm::vec3(0, 1, 0), n);
-    float ang = std::asin(std::clamp(glm::length(axis), 0.f, 1.f)) * 0.8f;
-    glm::mat4 tilt = glm::length(axis) > 1e-5f ? glm::rotate(glm::mat4(1.f), ang, glm::normalize(axis)) : glm::mat4(1.f);
-    glm::mat4 T = glm::translate(glm::mat4(1.f), glm::vec3(p.x, p.y + h, p.z));
-    glm::mat4 local = M;
-    local[3] = glm::vec4(0, 0, 0, 1);
-    return T * tilt * local;
+    glm::vec3 ext = glm::max(meta.bmax - meta.bmin, glm::vec3(1.f));
+    float halfLen = std::max(ext.z * 0.5f, d.floatSpan);
+    float halfBeam = std::max(ext.x * 0.5f, d.floatSpan * 0.35f);
+    return evalBuoyancy4Pt(d.transform, d.velocity, halfLen, halfBeam, t, dt, oceanEnabled, water, buoyancy);
 }
 
 }  // namespace
@@ -286,11 +278,11 @@ void DestructionRenderer::stepDestruction(const ShotDesc& shot, int frame, float
         return;
     }
 
-    // 2. Compute parent transforms for each destructible body (floating ocean heave/pitch + velocity, or static)
+    // 2. Compute parent transforms for each destructible body (4-point ocean buoyancy spring + velocity, or static)
     std::vector<glm::mat4> parents;
     parents.reserve(activeBodies.size());
     for (ActiveBody& ab : activeBodies) {
-        ab.curParent = evalOceanTransform(ab.desc, t, shot.ocean.enabled, water);
+        ab.curParent = evalOceanTransform(ab.desc, ab.asset->meta, t, dt, shot.ocean.enabled, water, ab.buoyancy);
         parents.push_back(ab.curParent);
     }
 

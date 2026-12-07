@@ -192,6 +192,7 @@ Renderer::~Renderer() {
     for (VkPipeline p : {gbufferPipe, oceanPipe, shadowPipe, sparkPipe, impostorPipe, impostorShadowPipe, meshletPipe})
         if (p) vkDestroyPipeline(vk.device, p, nullptr);
     vkDestroyPipelineLayout(vk.device, gfxLayout, nullptr);
+    if (oceanPipeLayout) vkDestroyPipelineLayout(vk.device, oceanPipeLayout, nullptr);
     if (sparkPipeLayout) vkDestroyPipelineLayout(vk.device, sparkPipeLayout, nullptr);
     if (impostorLayout) vkDestroyPipelineLayout(vk.device, impostorLayout, nullptr);
     impostors.destroy(vk);
@@ -207,7 +208,7 @@ Renderer::~Renderer() {
     }
     vk.destroyBuffer(cullStats);
     if (atlasSampler) vkDestroySampler(vk.device, atlasSampler, nullptr);
-    for (auto l : {frameLayout, materialLayout, instanceLayout, gfxInstanceLayout, sparkSetLayout})
+    for (auto l : {frameLayout, materialLayout, oceanSetLayout, instanceLayout, gfxInstanceLayout, sparkSetLayout})
         if (l) vkDestroyDescriptorSetLayout(vk.device, l, nullptr);
     for (auto& [k, m] : meshes) { vk.destroyBuffer(m.vbo); vk.destroyBuffer(m.ibo); }
     vk.destroyBuffer(oceanGrid.vbo);
@@ -216,11 +217,12 @@ Renderer::~Renderer() {
     for (Image* i : {&texWhite, &texFlatNormal, &texDefaultORM, &texMicroDetail, &volumeTex, &volumeDummy, &lutTex,
                      &gAlbedo, &gNormal, &gEmissive, &gMotion, &gDepth, &shadowMap,
                      &aoRaw, &aoTemp, &volFogA, &volFogB, &ssgiRT, &ssrRT,
-                     &hdrA, &hdrB, &accumHdr, &tileMax, &ldr, &oceanDisp, &oceanNormal, &rippleTex})
+                     &hdrA, &hdrB, &accumHdr, &tileMax, &ldr, &oceanDisp, &oceanNormal,
+                     &oceanDispB, &oceanNormalB, &rippleTex})
         vk.destroyImage(*i);
     for (auto& b : bloomMip) vk.destroyImage(b);
     for (Buffer* b : {&ubo, &instances, &exposureBuf, &particles, &microParticles, &microSplashBuf, &sparkBuf,
-                      &shockwaveBuf, &hdrReadback, &oceanH0, &oceanFields, &oceanReadback})
+                      &shockwaveBuf, &hdrReadback, &oceanH0, &oceanH0B, &oceanFields, &oceanReadback})
         vk.destroyBuffer(*b);
     for (VkSampler s : {linearRepeat, linearClamp, nearestClamp, shadowSampler}) vkDestroySampler(vk.device, s, nullptr);
 }
@@ -255,12 +257,15 @@ void Renderer::createTargets() {
     uint32_t N = (uint32_t)oceanN;
     oceanDisp = vk.createImage({N, N, 1}, FMT_HDR, st);
     oceanNormal = vk.createImage({N, N, 1}, FMT_HDR, st);
+    oceanDispB = vk.createImage({N, N, 1}, FMT_HDR, st);
+    oceanNormalB = vk.createImage({N, N, 1}, FMT_HDR, st);
 
     // everything lives in GENERAL for the whole run (offline renderer: simplicity over micro-perf)
     VkCommandBuffer cb = vk.beginOneShot();
     std::vector<Image*> all = {&gAlbedo, &gNormal, &gEmissive, &gMotion, &gDepth, &shadowMap,
                                &aoRaw, &aoTemp, &volFogA, &volFogB, &ssgiRT, &ssrRT,
-                               &hdrA, &hdrB, &accumHdr, &tileMax, &ldr, &oceanDisp, &oceanNormal};
+                               &hdrA, &hdrB, &accumHdr, &tileMax, &ldr,
+                               &oceanDisp, &oceanNormal, &oceanDispB, &oceanNormalB};
     for (auto& b : bloomMip) all.push_back(&b);
     for (Image* i : all)
         VkCore::imageBarrier(cb, i->image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_NONE, 0,
@@ -271,6 +276,8 @@ void Renderer::createTargets() {
     VkImageSubresourceRange rng{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
     vkCmdClearColorImage(cb, oceanDisp.image, VK_IMAGE_LAYOUT_GENERAL, &zero, 1, &rng);
     vkCmdClearColorImage(cb, oceanNormal.image, VK_IMAGE_LAYOUT_GENERAL, &zero, 1, &rng);
+    vkCmdClearColorImage(cb, oceanDispB.image, VK_IMAGE_LAYOUT_GENERAL, &zero, 1, &rng);
+    vkCmdClearColorImage(cb, oceanNormalB.image, VK_IMAGE_LAYOUT_GENERAL, &zero, 1, &rng);
     vkCmdClearColorImage(cb, aoRaw.image, VK_IMAGE_LAYOUT_GENERAL, &one, 1, &rng);
     vkCmdClearColorImage(cb, aoTemp.image, VK_IMAGE_LAYOUT_GENERAL, &one, 1, &rng);
     vkCmdClearColorImage(cb, volFogA.image, VK_IMAGE_LAYOUT_GENERAL, &zero, 1, &rng);
@@ -291,6 +298,7 @@ void Renderer::createTargets() {
                                       VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
                                       BufferMem::HostReadback, "host_visible");
     oceanH0 = vk.createBuffer((VkDeviceSize)N * N * 16, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, true);
+    oceanH0B = vk.createBuffer((VkDeviceSize)N * N * 16, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, true);
     oceanFields = vk.createBuffer((VkDeviceSize)N * N * 8 * 3, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, false);
     oceanReadback = vk.createBuffer((VkDeviceSize)N * N * 8, VK_BUFFER_USAGE_TRANSFER_DST_BIT,
                                     BufferMem::HostReadback, "host_visible");
@@ -724,6 +732,8 @@ void Renderer::createPipelines() {
         VK_CHECK(vkCreateDescriptorSetLayout(vk.device, &li, nullptr, &frameLayout));
     }
     materialLayout = layout({CIS, CIS, CIS}, VF);
+    // Module 5: Dedicated 5-binding oceanSetLayout (dispA, normalA, dispB, normalB, rippleTex)
+    oceanSetLayout = layout({CIS, CIS, CIS, CIS, CIS}, VF);
     instanceLayout = layout({SB}, VK_SHADER_STAGE_VERTEX_BIT);            // 1-binding: impostorLayout
     gfxInstanceLayout = layout({SB, SB}, VK_SHADER_STAGE_VERTEX_BIT);     // 2-binding: instances + deformBuffer
     VkDescriptorSetLayout sets[3] = {frameLayout, materialLayout, gfxInstanceLayout};
@@ -734,8 +744,15 @@ void Renderer::createPipelines() {
     pli.pushConstantRangeCount = 1;
     pli.pPushConstantRanges = &pr;
     VK_CHECK(vkCreatePipelineLayout(vk.device, &pli, nullptr, &gfxLayout));
+    {
+        VkDescriptorSetLayout oSets[2] = {frameLayout, oceanSetLayout};
+        VkPipelineLayoutCreateInfo opli{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+        opli.setLayoutCount = 2;
+        opli.pSetLayouts = oSets;
+        VK_CHECK(vkCreatePipelineLayout(vk.device, &opli, nullptr, &oceanPipeLayout));
+    }
     gbufferPipe = createGraphicsPipeline("gbuffer.vert.spv", "gbuffer.frag.spv", false, 2);
-    oceanPipe = createGraphicsPipeline("ocean.vert.spv", "ocean.frag.spv", false, 1);
+    oceanPipe = createGraphicsPipeline("ocean.vert.spv", "ocean.frag.spv", false, 1, oceanPipeLayout);
     shadowPipe = createGraphicsPipeline("shadow.vert.spv", "", true, 1);
 
     auto alloc = [&](VkDescriptorSetLayout l) {
@@ -759,10 +776,12 @@ void Renderer::createPipelines() {
                                  {CIS, texture(m.orm, false, texDefaultORM).view, linearRepeat, RO}});
         materialSets[name] = s;
     }
-    oceanSet = alloc(materialLayout);
+    oceanSet = alloc(oceanSetLayout);
     bakeRipples();
     writeDescriptors(vk, oceanSet, {{CIS, oceanDisp.view, linearRepeat, G},
                                     {CIS, oceanNormal.view, linearRepeat, G},
+                                    {CIS, oceanDispB.view, linearRepeat, G},
+                                    {CIS, oceanNormalB.view, linearRepeat, G},
                                     {CIS, rippleTex.view, linearRepeat, RO}});
 
     const std::string d = opt.shaderDir + "/";
@@ -840,10 +859,12 @@ void Renderer::createPipelines() {
                           {SI, ldr.view}, {CIS, lutTex.view, linearClamp, RO}, {SB, 0, 0, {}, exposureBuf.buffer}});
     oceanSpectrum.create(vk, d + "ocean_spectrum.comp.spv", {SB, SB}, 16);
     oceanSpectrum.addSet(vk, {{SB, 0, 0, {}, oceanH0.buffer}, {SB, 0, 0, {}, oceanFields.buffer}});
+    oceanSpectrum.addSet(vk, {{SB, 0, 0, {}, oceanH0B.buffer}, {SB, 0, 0, {}, oceanFields.buffer}});
     oceanFFT.create(vk, d + "ocean_fft.comp.spv", {SB}, 16);
     oceanFFT.addSet(vk, {{SB, 0, 0, {}, oceanFields.buffer}});
     oceanFinalize.create(vk, d + "ocean_finalize.comp.spv", {SB, SI, SI}, 24);
     oceanFinalize.addSet(vk, {{SB, 0, 0, {}, oceanFields.buffer}, {SI, oceanDisp.view}, {SI, oceanNormal.view}});
+    oceanFinalize.addSet(vk, {{SB, 0, 0, {}, oceanFields.buffer}, {SI, oceanDispB.view}, {SI, oceanNormalB.view}});
     // Module 4: Tier-2 GPU micro-debris compute sim (6,144 splinters/gravel + atomic water-crossing splashes)
     debris.create(vk, d + "debris.comp.spv", {SB, SB, CIS, SB}, 48);
     debris.addSet(vk, {{SB, 0, 0, {}, microParticles.buffer}, {SB, 0, 0, {}, instances.buffer},
@@ -1037,36 +1058,52 @@ void Renderer::writeReports() {
 // ===================================================================================== per shot
 void Renderer::initOcean(const OceanDesc& o) {
     const int N = oceanN;
-    std::mt19937 rng((uint32_t)o.seed);
-    std::normal_distribution<float> g(0.f, 1.f);
-    const float L = o.windSpeed * o.windSpeed / 9.81f;
-    const float l = L * 0.0008f;
-    std::vector<glm::vec2> h0((size_t)N * N);
-    double var = 0;
-    for (int y = 0; y < N; ++y)
-        for (int x = 0; x < N; ++x) {
-            glm::vec2 k = 6.2831853f * glm::vec2(x - N / 2, y - N / 2) / o.patchSize;
-            float kl = glm::length(k);
-            float P = 0.f;
-            if (kl > 1e-6f) {
-                float kd = glm::dot(k / kl, o.windDir);
-                P = std::exp(-1.f / (kl * L * kl * L)) / (kl * kl * kl * kl) * kd * kd * std::exp(-kl * kl * l * l);
-                if (kd < 0) P *= 0.07f;  // waves mostly travel with the wind
+    // Module 5: Dual-cascade band-split Phillips spectrum:
+    //   Cascade A = 120m rolling storm swells (k <= kCut), read back to CPU for physical 4-point hull buoyancy
+    //   Cascade B = 18m sharp wind ripples (k > kCut), incommensurate ratio 6.67 -> zero tiling (+2.0 MB VRAM)
+    oceanPatchA = (o.patchSize > 10.f) ? std::min(o.patchSize, 120.f) : 120.f;
+    oceanPatchB = 18.f;
+    const float kCut = 0.55f;   // ~11.4m wavelength crossover between swell and wind-chop cascades
+
+    auto buildCascade = [&](Buffer& dst, float patchSize, float amplitude, uint32_t seed, bool highBand) {
+        std::mt19937 rng(seed);
+        std::normal_distribution<float> g(0.f, 1.f);
+        const float L = std::max(o.windSpeed * o.windSpeed / 9.81f, 2.f);
+        const float l = highBand ? 0.018f : (L * 0.0008f);
+        std::vector<glm::vec2> h0((size_t)N * N);
+        double var = 0.0;
+        for (int y = 0; y < N; ++y)
+            for (int x = 0; x < N; ++x) {
+                glm::vec2 k = 6.2831853f * glm::vec2(x - N / 2, y - N / 2) / patchSize;
+                float kl = glm::length(k);
+                float P = 0.f;
+                if (kl > 1e-6f) {
+                    float kd = glm::dot(k / kl, o.windDir);
+                    P = std::exp(-1.f / (kl * L * kl * L)) / (kl * kl * kl * kl) * kd * kd * std::exp(-kl * kl * l * l);
+                    if (kd < 0.f) P *= highBand ? 0.14f : 0.07f;   // waves mostly travel with the wind
+                    float u = kl / kCut;
+                    float u4 = u * u * u * u;
+                    float band = highBand ? (1.f - std::exp(-u4 * 0.85f)) : std::exp(-u4 * 0.65f);
+                    P *= band;
+                }
+                glm::vec2 h = glm::vec2(g(rng), g(rng)) * std::sqrt(std::max(P, 0.f) * 0.5f);
+                h0[(size_t)y * N + x] = h;
+                var += glm::dot(h, h);
             }
-            glm::vec2 h = glm::vec2(g(rng), g(rng)) * std::sqrt(P * 0.5f);
-            h0[(size_t)y * N + x] = h;
-            var += glm::dot(h, h);
-        }
-    float scale = (float)(o.amplitude * 0.4 / std::sqrt(std::max(2.0 * var, 1e-20)));
-    std::vector<glm::vec4> packed((size_t)N * N);
-    for (int y = 0; y < N; ++y)
-        for (int x = 0; x < N; ++x) {
-            glm::vec2 a = h0[(size_t)y * N + x] * scale;
-            int mx = (N - x) % N, my = (N - y) % N;
-            glm::vec2 b = h0[(size_t)my * N + mx] * scale;
-            packed[(size_t)y * N + x] = glm::vec4(a, b.x, -b.y);
-        }
-    vk.upload(oceanH0, packed.data(), packed.size() * sizeof(glm::vec4));
+        float scale = (float)(amplitude * 0.40 / std::sqrt(std::max(2.0 * var, 1e-20)));
+        std::vector<glm::vec4> packed((size_t)N * N);
+        for (int y = 0; y < N; ++y)
+            for (int x = 0; x < N; ++x) {
+                glm::vec2 a = h0[(size_t)y * N + x] * scale;
+                int mx = (N - x) % N, my = (N - y) % N;
+                glm::vec2 b = h0[(size_t)my * N + mx] * scale;
+                packed[(size_t)y * N + x] = glm::vec4(a, b.x, -b.y);
+            }
+        vk.upload(dst, packed.data(), packed.size() * sizeof(glm::vec4));
+    };
+
+    buildCascade(oceanH0, oceanPatchA, o.amplitude, (uint32_t)o.seed, false);
+    buildCascade(oceanH0B, oceanPatchB, o.amplitude * 0.15f, (uint32_t)o.seed + 7919u, true);
 }
 
 void Renderer::initDebris(const DebrisDesc& d, uint32_t offset) {
@@ -1135,7 +1172,7 @@ void Renderer::setupShot(const ShotDesc& shot, std::vector<DrawRuntime>& draws, 
             std::fprintf(stderr, "[engine] warning: mesh '%s' not in manifest, skipped\n", d.mesh.c_str());
             continue;
         }
-        DrawRuntime r{&d, off, d.instances, d.instances};
+        DrawRuntime r{&d, off, d.instances, d.instances, std::vector<BuoyancyState>(d.instances.size())};
         for (size_t i = 0; i < d.instances.size(); ++i) inst[off + i] = {d.instances[i], d.instances[i]};
         off += (uint32_t)d.instances.size();
         draws.push_back(std::move(r));
@@ -1190,7 +1227,7 @@ void Renderer::setupShot(const ShotDesc& shot, std::vector<DrawRuntime>& draws, 
             shotOceanTime += preDt;
             if (shot.ocean.enabled && ((k + 1) % 6 == 0 || k + 1 == preSteps))
                 dispatchOcean(shot, shotOceanTime, preDt);
-            floatOnOcean(shot, draws, shotSimTime);
+            floatOnOcean(shot, draws, shotSimTime, preDt);
             if (destruction.hasActiveShotDestructibles() || !shot.deformations.empty()) {
                 destruction.stepDestruction(shot, -1, shotSimTime, preDt, physics, &inst[0].model, debrisOffset,
                                             hullColliders(draws, shotSimTime), water, /*recordStats=*/false,
@@ -1342,7 +1379,7 @@ void Renderer::stepGpuParticles(const ShotDesc& shot, float tSim, float dtSim, c
             uint32_t count, offset;
             glm::vec4 camPosClear;
         } pc{dtSim, tSim, 0.f, shot.debris.enabled ? shot.debris.gravity : -9.81f,
-             shot.ocean.enabled ? shot.ocean.patchSize : 140.f, shot.ocean.enabled ? 1.f : 0.f,
+             shot.ocean.enabled ? oceanPatchA : 120.f, shot.ocean.enabled ? 1.f : 0.f,
              microDebrisCount, microOffset, glm::vec4(camPos, shot.camClearance)};
         debris.bind(simCb);
         vkCmdPushConstants(simCb, debris.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
@@ -1353,7 +1390,7 @@ void Renderer::stepGpuParticles(const ShotDesc& shot, float tSim, float dtSim, c
             float dt, t, gravity, patch, oceanOn, windStrength;
             uint32_t count, pad;
         } spc{dtSim, tSim, shot.debris.enabled ? shot.debris.gravity : -9.81f,
-              shot.ocean.enabled ? shot.ocean.patchSize : 140.f, shot.ocean.enabled ? 1.f : 0.f,
+              shot.ocean.enabled ? oceanPatchA : 120.f, shot.ocean.enabled ? 1.f : 0.f,
               11.5f, sparkCount, 0u};
         sparkSim.bind(simCb);
         vkCmdPushConstants(simCb, sparkSim.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(spc), &spc);
@@ -1400,24 +1437,32 @@ void Renderer::dispatchOcean(const ShotDesc& shot, float oceanTime, float dtSim)
     const int N = oceanN;
     int logN = 0;
     while ((1 << logN) < N) ++logN;
-    struct { float time, patch; int n, pad; } sp{oceanTime, shot.ocean.patchSize, N, 0};
-    oceanSpectrum.bind(cb);
-    vkCmdPushConstants(cb, oceanSpectrum.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, 16, &sp);
-    vkCmdDispatch(cb, groups(N, 16), groups(N, 16), 1);
-    fullBarrier(cb);
-    oceanFFT.bind(cb);
-    for (int dir = 0; dir < 2; ++dir) {
-        int pc[4] = {dir, N, logN, 0};
-        vkCmdPushConstants(cb, oceanFFT.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, 16, pc);
-        vkCmdDispatch(cb, (uint32_t)N, 3, 1);
+
+    // Run both 256^2 cascades sequentially through the single shared oceanFields scratch buffer (+0 MB scratch)
+    auto runCascade = [&](size_t setIdx, float patchSize, float choppy, float foam) {
+        struct { float time, patch; int n, pad; } sp{oceanTime, patchSize, N, 0};
+        oceanSpectrum.bind(cb, setIdx);
+        vkCmdPushConstants(cb, oceanSpectrum.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, 16, &sp);
+        vkCmdDispatch(cb, groups(N, 16), groups(N, 16), 1);
         fullBarrier(cb);
-    }
-    struct { float choppy, scale; int n; float foam, patch, dt; } fp{shot.ocean.choppiness, 1.f, N, shot.ocean.foam,
-                                                                      shot.ocean.patchSize, dtSim};
-    oceanFinalize.bind(cb);
-    vkCmdPushConstants(cb, oceanFinalize.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, 24, &fp);
-    vkCmdDispatch(cb, groups(N, 16), groups(N, 16), 1);
-    fullBarrier(cb);
+        oceanFFT.bind(cb);
+        for (int dir = 0; dir < 2; ++dir) {
+            int pc[4] = {dir, N, logN, 0};
+            vkCmdPushConstants(cb, oceanFFT.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, 16, pc);
+            vkCmdDispatch(cb, (uint32_t)N, 3, 1);
+            fullBarrier(cb);
+        }
+        struct { float choppy, scale; int n; float foam, patch, dt; } fp{choppy, 1.f, N, foam, patchSize, dtSim};
+        oceanFinalize.bind(cb, setIdx);
+        vkCmdPushConstants(cb, oceanFinalize.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, 24, &fp);
+        vkCmdDispatch(cb, groups(N, 16), groups(N, 16), 1);
+        fullBarrier(cb);
+    };
+
+    // Cascade B (18m wind ripples) first, then Cascade A (120m rolling swells) + readback for CPU buoyancy/physics
+    runCascade(1, oceanPatchB, std::min(shot.ocean.choppiness * 0.95f, 1.35f), shot.ocean.foam * 0.85f);
+    runCascade(0, oceanPatchA, shot.ocean.choppiness, shot.ocean.foam);
+
     VkBufferImageCopy c{};
     c.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
     c.imageExtent = {(uint32_t)N, (uint32_t)N, 1};
@@ -1442,9 +1487,7 @@ std::vector<HullCollider> Renderer::hullColliders(const std::vector<DrawRuntime>
 
 float Renderer::sampleOceanHeight(float x, float z) const {
     const int N = oceanN;
-    float L = 140.f;
-    for (auto& s : scene.shots)
-        if (s.ocean.enabled) { L = s.ocean.patchSize; break; }
+    const float L = oceanPatchA;
     float fx = x / L * N - 0.5f, fz = z / L * N - 0.5f;
     int x0 = (int)std::floor(fx), z0 = (int)std::floor(fz);
     float tx = fx - x0, tz = fz - z0;
@@ -1457,27 +1500,28 @@ float Renderer::sampleOceanHeight(float x, float z) const {
     return glm::mix(glm::mix(at(x0, z0), at(x0 + 1, z0), tx), glm::mix(at(x0, z0 + 1), at(x0 + 1, z0 + 1), tx), tz);
 }
 
-void Renderer::floatOnOcean(const ShotDesc& shot, std::vector<DrawRuntime>& draws, float t) {
+void Renderer::floatOnOcean(const ShotDesc& shot, std::vector<DrawRuntime>& draws, float t, float dt, bool logDebug) {
     auto* inst = (InstanceGPU*)instances.mapped;
+    auto water = [&](float x, float z) { return shot.ocean.enabled ? sampleOceanHeight(x, z) : 0.f; };
+    const bool dbg = logDebug && (std::getenv("BUOYANCY_DEBUG") != nullptr);
+    bool printedHull = false;
     for (auto& r : draws) {
         if (!r.desc->floatOnOcean) continue;
+        if (r.buoyancy.size() != r.base.size()) r.buoyancy.resize(r.base.size());
+        const GpuMesh& m = meshes.at(r.desc->mesh);
+        float halfLen = std::max(r.desc->floatSpan, (m.bmax.z - m.bmin.z) * 0.5f);
+        float halfBeam = std::max(r.desc->floatSpan * 0.4f, (m.bmax.x - m.bmin.x) * 0.5f);
         for (size_t i = 0; i < r.base.size(); ++i) {
-            glm::mat4 M = r.base[i];
-            glm::vec3 p = glm::vec3(M[3]) + r.desc->velocity * t;   // under way
-            float h = shot.ocean.enabled ? sampleOceanHeight(p.x, p.z) : 0.f;
-            float e = r.desc->floatSpan;
-            float hx = shot.ocean.enabled ? sampleOceanHeight(p.x + e, p.z) - sampleOceanHeight(p.x - e, p.z) : 0.f;
-            float hz = shot.ocean.enabled ? sampleOceanHeight(p.x, p.z + e) - sampleOceanHeight(p.x, p.z - e) : 0.f;
-            glm::vec3 n = glm::normalize(glm::vec3(-hx, 2 * e, -hz));
-            glm::vec3 axis = glm::cross(glm::vec3(0, 1, 0), n);
-            float ang = std::asin(glm::clamp(glm::length(axis), 0.f, 1.f)) * 0.8f;
-            glm::mat4 tilt = glm::length(axis) > 1e-5f ? glm::rotate(glm::mat4(1), ang, glm::normalize(axis)) : glm::mat4(1);
-            glm::mat4 T = glm::translate(glm::mat4(1), glm::vec3(p.x, p.y + h, p.z));
-            glm::mat4 local = M;
-            local[3] = glm::vec4(0, 0, 0, 1);
-            glm::mat4 cur = T * tilt * local;
+            glm::mat4 cur = evalBuoyancy4Pt(r.base[i], r.desc->velocity, halfLen, halfBeam, t, dt,
+                                            shot.ocean.enabled, water, r.buoyancy[i]);
             inst[r.firstInstance + i] = {cur, r.prev[i]};
             r.prev[i] = cur;
+            if (dbg && !printedHull && i == 0 && (m.bmax.z - m.bmin.z) >= 15.f) {
+                const BuoyancyState& bs = r.buoyancy[i];
+                std::printf("[buoyancy] %s[0] t=%.3fs heave=%+.3fm pitch=%+.2fdeg roll=%+.2fdeg\n",
+                            r.desc->mesh.c_str(), t, bs.heave, glm::degrees(bs.pitch), glm::degrees(bs.roll));
+                printedHull = true;
+            }
         }
     }
 }
@@ -1539,7 +1583,7 @@ void Renderer::stepSim(const ShotDesc& shot, int frame, std::vector<DrawRuntime>
     if (firstStep && shot.simPrewarm <= 0.f) {
         for (auto& r : draws) r.prev = r.base;
     }
-    floatOnOcean(shot, draws, tSim);
+    floatOnOcean(shot, draws, tSim, dtSim, recordStats);
     if (firstStep) {
         auto* inst = (InstanceGPU*)instances.mapped;
         for (auto& r : draws)
@@ -1802,10 +1846,12 @@ void Renderer::renderFrame(const ShotDesc& shot, int frame, std::vector<DrawRunt
         u.fogColor = glm::vec4(L.fogColor, L.fogDensity * K.fogDensityMul);
         u.fogParams = glm::vec4(L.fogFalloff, effExposure, effBloomStr, effBloomThr);
         u.screen = glm::vec4((float)W, (float)H, 1.f / W, 1.f / H);
-        u.oceanParams = glm::vec4(shot.ocean.patchSize, shot.ocean.enabled ? 1.f : 0.f, shot.ocean.foam * K.foamStrength,
+        u.oceanParams = glm::vec4(oceanPatchA, shot.ocean.enabled ? 1.f : 0.f, shot.ocean.foam * K.foamStrength,
                                   shot.ocean.choppiness);
         u.oceanDeep = glm::vec4(shot.ocean.deep * K.deepColorTint, shot.ocean.amplitude);
-        u.oceanSSS = glm::vec4(shot.ocean.sss * K.sssStrength, K.glintSharpness);
+        // Module 5: Vivid turquoise backlit wave-crest subsurface scattering on steep storm swells
+        glm::vec3 crestSSS = glm::mix(shot.ocean.sss, glm::vec3(0.02f, 0.44f, 0.38f), 0.70f);
+        u.oceanSSS = glm::vec4(crestSSS * K.sssStrength, K.glintSharpness);
         u.oceanWind = glm::vec4(shot.ocean.windDir.x, shot.ocean.windDir.y, shot.ocean.windSpeed, K.ssrStrength);
         u.lookLight = glm::vec4(K.contactShadowStrength, K.contactShadowLength, K.gtaoStrength, K.gtaoRadius);
         u.lookAtmo = glm::vec4(K.mieG, K.mieIntensity, K.godRaysStrength, K.godRaysDensity);
@@ -1998,8 +2044,13 @@ void Renderer::renderFrame(const ShotDesc& shot, int frame, std::vector<DrawRunt
                 }
             };
             vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, shadowPass ? shadowPipe : gbufferPipe);
-            sets[1] = materialSets.empty() ? oceanSet : materialSets.begin()->second;
-            vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, gfxLayout, 0, 3, sets, 0, nullptr);
+            if (!materialSets.empty()) {
+                sets[1] = materialSets.begin()->second;
+                vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, gfxLayout, 0, 3, sets, 0, nullptr);
+            } else {
+                vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, gfxLayout, 0, 1, &frameSet, 0, nullptr);
+                vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, gfxLayout, 2, 1, &instanceSet, 0, nullptr);
+            }
             for (auto& r : draws) {
                 if (tSim < r.desc->visibleFrom || tSim >= r.desc->visibleUntil) continue;
                 drawMesh(meshes.at(r.desc->mesh), r.desc->material, r.firstInstance, (uint32_t)r.base.size());
@@ -2041,7 +2092,8 @@ void Renderer::renderFrame(const ShotDesc& shot, int frame, std::vector<DrawRunt
             }
             if (!shadowPass && shot.ocean.enabled) {
                 vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, oceanPipe);
-                vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, gfxLayout, 1, 1, &oceanSet, 0, nullptr);
+                VkDescriptorSet oSets[2] = {frameSet, oceanSet};
+                vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, oceanPipeLayout, 0, 2, oSets, 0, nullptr);
                 vkCmdBindVertexBuffers(cb, 0, 1, &oceanGrid.vbo.buffer, &zero);
                 vkCmdBindIndexBuffer(cb, oceanGrid.ibo.buffer, 0, VK_INDEX_TYPE_UINT32);
                 vkCmdDrawIndexed(cb, oceanGrid.indexCount, 1, 0, 0, 0);

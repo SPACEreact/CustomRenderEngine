@@ -15,7 +15,8 @@ void main() {
     int idx = id.y * N + id.x;
     vec2 k = 6.28318530718 * vec2(id - N / 2) / pc.patchSize;
     float kl = max(length(k), 1e-5);
-    float w = sqrt(9.81 * kl);
+    // Deep-water gravity + capillary dispersion relation (exact across both 120m swells & 18m wind ripples)
+    float w = sqrt(9.81 * kl + 7.4e-5 * kl * kl * kl);
     float c = cos(w * pc.time), s = sin(w * pc.time);
     vec4 h = h0[idx];
     vec2 ht = cmul(h.xy, vec2(c, s)) + cmul(h.zw, vec2(c, -s));

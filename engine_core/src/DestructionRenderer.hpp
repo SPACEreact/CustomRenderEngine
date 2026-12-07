@@ -105,6 +105,7 @@ private:
         const FracturedGpuAsset* asset = nullptr;
         uint32_t instanceOffset = 0;
         glm::mat4 curParent{1.f};
+        BuoyancyState buoyancy;
     };
     struct ShotStats {
         std::string shotId;

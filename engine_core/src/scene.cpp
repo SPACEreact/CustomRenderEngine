@@ -1,6 +1,7 @@
 #include "scene.hpp"
 
 #include <glm/gtc/type_ptr.hpp>
+#include <glm/gtc/matrix_transform.hpp>
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
@@ -647,4 +648,69 @@ float lightningFlash(const LightingDesc& l, float t) {
         f += std::exp(-d * 18.f) + 0.6f * std::exp(-std::fabs(d - 0.12f) * 40.f) + 0.4f * std::exp(-std::fabs(d - 0.26f) * 35.f);
     }
     return f;
+}
+
+glm::mat4 evalBuoyancy4Pt(const glm::mat4& baseTransform, const glm::vec3& velocity, float halfLen, float halfBeam,
+                          float t, float dt, bool oceanEnabled, const std::function<float(float, float)>& water,
+                          BuoyancyState& state) {
+    glm::vec3 basePos = glm::vec3(baseTransform[3]) + velocity * t;
+    float sx = std::max(glm::length(glm::vec3(baseTransform[0])), 1e-4f);
+    float sy = std::max(glm::length(glm::vec3(baseTransform[1])), 1e-4f);
+    float sz = std::max(glm::length(glm::vec3(baseTransform[2])), 1e-4f);
+    glm::mat4 Rbase(1.f);
+    Rbase[0] = glm::vec4(glm::vec3(baseTransform[0]) / sx, 0.f);
+    Rbase[1] = glm::vec4(glm::vec3(baseTransform[1]) / sy, 0.f);
+    Rbase[2] = glm::vec4(glm::vec3(baseTransform[2]) / sz, 0.f);
+    glm::mat4 Sbase = glm::scale(glm::mat4(1.f), glm::vec3(sx, sy, sz));
+
+    if (!oceanEnabled) {
+        return glm::translate(glm::mat4(1.f), basePos) * Rbase * Sbase;
+    }
+
+    glm::vec2 fwdXZ(Rbase[2].x, Rbase[2].z);
+    fwdXZ = glm::length(fwdXZ) > 1e-4f ? glm::normalize(fwdXZ) : glm::vec2(0.f, 1.f);
+    glm::vec2 rightXZ(Rbase[0].x, Rbase[0].z);
+    rightXZ = glm::length(rightXZ) > 1e-4f ? glm::normalize(rightXZ) : glm::vec2(1.f, 0.f);
+
+    float pLen = std::max(0.45f, halfLen * sz * 0.72f);
+    float pBeam = std::max(0.35f, halfBeam * sx * 0.75f);
+
+    float hBow = water(basePos.x + fwdXZ.x * pLen, basePos.z + fwdXZ.y * pLen);
+    float hStern = water(basePos.x - fwdXZ.x * pLen, basePos.z - fwdXZ.y * pLen);
+    float hStbd = water(basePos.x + rightXZ.x * pBeam, basePos.z + rightXZ.y * pBeam);
+    float hPort = water(basePos.x - rightXZ.x * pBeam, basePos.z - rightXZ.y * pBeam);
+    float hMid = water(basePos.x, basePos.z);
+
+    float targetHeave = 0.20f * hMid + 0.20f * (hBow + hStern + hStbd + hPort);
+    float targetPitch = std::clamp(std::atan2(hStern - hBow, 2.f * pLen), -0.32f, 0.32f);
+    float targetRoll = std::clamp(std::atan2(hStbd - hPort, 2.f * pBeam), -0.40f, 0.40f);
+
+    float vesselLen = 2.f * halfLen * sz;
+    float bigShip = std::clamp((vesselLen - 4.f) / 28.f, 0.f, 1.f);
+    float wHeave = glm::mix(5.2f, 2.65f, bigShip);
+    float wPitch = glm::mix(4.6f, 2.25f, bigShip);
+    float wRoll = glm::mix(4.2f, 1.95f, bigShip);
+    float zeta = glm::mix(0.78f, 0.70f, bigShip);
+
+    if (!state.initialized) {
+        state.heave = targetHeave;
+        state.pitch = targetPitch;
+        state.roll = targetRoll;
+        state.heaveVel = state.pitchVel = state.rollVel = 0.f;
+        state.initialized = true;
+    } else if (dt > 1e-6f) {
+        auto stepSpring = [](float& x, float& v, float target, float omega, float z, float stepDt) {
+            float dtc = std::min(stepDt, 0.05f);
+            float a = omega * omega * (target - x) - 2.f * z * omega * v;
+            v += a * dtc;
+            x += v * dtc;
+        };
+        stepSpring(state.heave, state.heaveVel, targetHeave, wHeave, zeta, dt);
+        stepSpring(state.pitch, state.pitchVel, targetPitch, wPitch, zeta, dt);
+        stepSpring(state.roll, state.rollVel, targetRoll, wRoll, zeta, dt);
+    }
+
+    return glm::translate(glm::mat4(1.f), glm::vec3(basePos.x, basePos.y + state.heave, basePos.z)) * Rbase *
+           glm::rotate(glm::mat4(1.f), state.pitch, glm::vec3(1.f, 0.f, 0.f)) *
+           glm::rotate(glm::mat4(1.f), state.roll, glm::vec3(0.f, 0.f, 1.f)) * Sbase;
 }

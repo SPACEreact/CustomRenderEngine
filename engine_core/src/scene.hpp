@@ -2,6 +2,7 @@
 #pragma once
 #include <glm/glm.hpp>
 
+#include <functional>
 #include <map>
 #include <string>
 #include <vector>
@@ -261,3 +262,15 @@ struct CameraState {
 CameraState evalCamera(const ShotDesc& s, float t);
 float evalSimTimeScale(const ShotDesc& s, float tCam);
 float lightningFlash(const LightingDesc& l, float t);
+
+// Module 5: Critically-damped 4-point physical hull buoyancy spring state (bow/stern/port/starboard)
+struct BuoyancyState {
+    float heave = 0.f, heaveVel = 0.f;
+    float pitch = 0.f, pitchVel = 0.f;
+    float roll = 0.f, rollVel = 0.f;
+    bool initialized = false;
+};
+
+glm::mat4 evalBuoyancy4Pt(const glm::mat4& baseTransform, const glm::vec3& velocity, float halfLen, float halfBeam,
+                          float t, float dt, bool oceanEnabled, const std::function<float(float, float)>& water,
+                          BuoyancyState& state);

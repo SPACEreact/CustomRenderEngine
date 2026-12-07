@@ -30,8 +30,9 @@ struct GpuMesh {
 struct DrawRuntime {
     const DrawDesc* desc;
     uint32_t firstInstance;
-    std::vector<glm::mat4> base;      // authored transforms
-    std::vector<glm::mat4> prev;      // last frame's transforms
+    std::vector<glm::mat4> base;          // authored transforms
+    std::vector<glm::mat4> prev;          // last frame's transforms
+    std::vector<BuoyancyState> buoyancy;  // Module 5: 4-point physical hull buoyancy spring per instance
 };
 
 // Hero mesh at runtime: meshlet LOD path (GPU culled, indirect) or plain mesh when <= 50k triangles.
@@ -83,7 +84,7 @@ private:
 
     // shared resources
     Buffer ubo, instances, exposureBuf, particles, microParticles, microSplashBuf, sparkBuf, shockwaveBuf,
-           hdrReadback, oceanH0, oceanFields, oceanReadback;
+           hdrReadback, oceanH0, oceanH0B, oceanFields, oceanReadback;
     FrameWriter frameWriter;
     VkCommandBuffer oceanCb = VK_NULL_HANDLE, simCb = VK_NULL_HANDLE;
     VkFence oceanFence = VK_NULL_HANDLE, simFence = VK_NULL_HANDLE;
@@ -94,8 +95,9 @@ private:
     Image aoRaw, aoTemp, volFogA, volFogB, ssgiRT, ssrRT;
     Image hdrA, hdrB, accumHdr, tileMax, ldr;
     Image bloomMip[BLOOM_LEVELS];   // dual-Kawase chain: 1/2 .. 1/32 resolution, R11G11B10_FLOAT
-    Image oceanDisp, oceanNormal, rippleTex;
+    Image oceanDisp, oceanNormal, oceanDispB, oceanNormalB, rippleTex;
     int oceanN = 256;
+    float oceanPatchA = 120.f, oceanPatchB = 18.f;
     std::map<std::string, Image> textures;
     std::map<std::string, GpuMesh> meshes;
     GpuMesh oceanGrid;
@@ -104,9 +106,10 @@ private:
     std::string loadedVolume;
 
     VkDescriptorSetLayout frameLayout = VK_NULL_HANDLE, materialLayout = VK_NULL_HANDLE,
+                          oceanSetLayout = VK_NULL_HANDLE,
                           instanceLayout = VK_NULL_HANDLE, gfxInstanceLayout = VK_NULL_HANDLE,
                           sparkSetLayout = VK_NULL_HANDLE;
-    VkPipelineLayout gfxLayout = VK_NULL_HANDLE, sparkPipeLayout = VK_NULL_HANDLE;
+    VkPipelineLayout gfxLayout = VK_NULL_HANDLE, oceanPipeLayout = VK_NULL_HANDLE, sparkPipeLayout = VK_NULL_HANDLE;
     VkPipeline gbufferPipe = VK_NULL_HANDLE, oceanPipe = VK_NULL_HANDLE, shadowPipe = VK_NULL_HANDLE,
                sparkPipe = VK_NULL_HANDLE;
     VkDescriptorSet sparkSet = VK_NULL_HANDLE;
@@ -169,7 +172,7 @@ private:
                  float dtSim, float tOcean, bool firstStep, bool recordStats, bool updateOcean, const glm::vec3& camPos,
                  const glm::vec3& camFwd);
     void renderFrame(const ShotDesc& shot, int frame, std::vector<DrawRuntime>& draws, uint32_t debrisOffset, bool outputFrame);
-    void floatOnOcean(const ShotDesc& shot, std::vector<DrawRuntime>& draws, float t);
+    void floatOnOcean(const ShotDesc& shot, std::vector<DrawRuntime>& draws, float t, float dt, bool logDebug = false);
     std::vector<HullCollider> hullColliders(const std::vector<DrawRuntime>& draws, float t) const;
     float sampleOceanHeight(float x, float z) const;
 };
