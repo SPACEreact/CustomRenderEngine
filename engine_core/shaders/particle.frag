@@ -74,7 +74,7 @@ void main() {
         float sceneDist = length(wp.xyz / wp.w - F.camPos.xyz);
         a *= clamp((sceneDist - dist) / max(p.posSize.w * 0.35, 0.5), 0.0, 1.0);
     }
-    a *= clamp((dist - 1.0) / 4.0, 0.0, 1.0);
+    a *= smoothstep(0.8, 4.8, dist);
     if (a < 0.002) discard;
 
     vec3 N = normalize(vRight * nt.x + vUp * nt.y - vFwd * max(nt.z, 0.05));

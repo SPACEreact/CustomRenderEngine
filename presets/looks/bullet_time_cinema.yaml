@@ -1,0 +1,58 @@
+name: bullet_time_cinema
+version: 1
+description: >-
+  High-impact bullet-time slow-motion destruction look: crisp deep shadows and
+  tactile close-up debris micro-detail, strong rim & volumetric god rays cutting
+  through blast smoke, vivid SSR fire reflections on dark waves, non-yellowed
+  AgX Punchy embers/sparks, controlled film halation, and fine 35mm grain.
+inherits: default
+lighting:
+  exposure_ev: -0.08
+  sun_intensity_mul: 1.15
+  rim_intensity_mul: 1.28
+  ibl_intensity_mul: 1.02
+  shadow_softness: 1.15
+  contact_shadow_strength: 0.94
+  contact_shadow_length: 0.85
+  gtao_strength: 1.28
+  gtao_radius: 1.75
+atmosphere:
+  fog_density_mul: 0.62
+  mie_g: 0.78
+  mie_intensity: 0.30
+  god_rays_strength: 0.56
+  god_rays_density: 1.05
+  halo_strength: 0.95
+materials:
+  micro_detail_strength: 0.75
+  micro_detail_scale: 14.0
+  waterline_wetness: 1.0
+  wet_clearcoat_strength: 0.98
+  specular_aa_strength: 1.05
+  subsurface_strength: 0.92
+ocean:
+  sss_strength: 1.05
+  foam_strength: 1.35
+  ssr_strength: 0.95
+  glint_sharpness: 1.28
+  deep_color_tint: [0.52, 0.78, 1.12]
+color:
+  tonemap: agx_punchy
+  temperature: -0.03
+  tint: 0.01
+  contrast: 1.18
+  saturation: 1.08
+  vibrance: 0.16
+  lift: [-0.022, -0.015, 0.002]
+  gamma: [0.99, 0.98, 0.98]
+  gain: [1.05, 1.00, 0.94]
+  shadow_tint: [0.87, 0.94, 1.07]
+  highlight_tint: [1.07, 1.00, 0.90]
+post:
+  bloom_strength_mul: 0.72
+  bloom_knee: 0.58
+  halation_strength: 0.32
+  chromatic_aberration: 0.0015
+  vignette: 0.25
+  grain: 0.026
+  sharpen: 0.22

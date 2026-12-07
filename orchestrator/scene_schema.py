@@ -10,7 +10,8 @@ import copy
 import re
 
 CAMERA_MOVES = ["static", "dolly_in", "dolly_out", "orbit", "crane_up", "crane_down", "pan_left",
-                "pan_right", "tracking", "flyover", "push_in_low", "reveal", "through_fleet"]
+                "pan_right", "tracking", "flyover", "push_in_low", "reveal", "through_fleet",
+                "through_breach", "mast_orbit", "through_bridge", "low_debris_glide", "through_debris"]
 FRAMINGS = ["extreme_wide", "wide", "medium", "close"]
 LIGHT_MOODS = ["stormy_day", "stormy_night", "night", "overcast", "golden_hour", "noon", "dawn", "foggy", "dusk"]
 TIMES = ["day", "night", "dawn", "dusk", "golden_hour"]
@@ -52,6 +53,11 @@ SCENE_SCHEMA = _obj({
         "heading": _str,
         "description": _str,
         "duration": _num,
+        "sim_time_scale": _num,
+        "sim_prewarm": _num,
+        "cam_clearance": _num,
+        "sim_ramps": {"type": "array", "items": _obj({
+            "start_t": _num, "end_t": _num, "from_scale": _num, "to_scale": _num})},
         "time_of_day": _enum(TIMES),
         "camera": _obj({"move": _enum(CAMERA_MOVES), "framing": _enum(FRAMINGS), "subject": _str,
                         "shake": _num}),
@@ -86,7 +92,9 @@ DEFAULT_DESTRUCTION_EVENT = {
 }
 
 DEFAULT_SHOT = {
-    "id": "shot_01", "heading": "", "description": "", "duration": 4.0, "time_of_day": "night",
+    "id": "shot_01", "heading": "", "description": "", "duration": 4.0,
+    "sim_time_scale": 1.0, "sim_prewarm": 0.0, "cam_clearance": 0.0, "sim_ramps": [],
+    "time_of_day": "night",
     "camera": {"move": "dolly_in", "framing": "wide", "subject": "", "shake": 0.0},
     "lighting": {"mood": "overcast", "lightning": False, "practical_lights": []},
     "elements": [],
@@ -169,6 +177,22 @@ def normalize_scene(scene: dict) -> dict:
         s = _merge(DEFAULT_SHOT, s)
         s["id"] = slug(s["id"]) if s["id"] and s["id"] != "shot_01" else f"shot_{i + 1:02d}"
         s["duration"] = max(0.5, min(float(s["duration"]), 60.0))
+        s["sim_time_scale"] = max(0.0, min(float(s.get("sim_time_scale", 1.0)), 10.0))
+        s["sim_prewarm"] = max(0.0, min(float(s.get("sim_prewarm", 0.0)), 10.0))
+        s["cam_clearance"] = max(0.0, min(float(s.get("cam_clearance", 0.0)), 6.0))
+        ramps = []
+        for r in s.get("sim_ramps") or []:
+            if not isinstance(r, dict):
+                continue
+            st = max(0.0, min(float(r.get("start_t", 0.0)), s["duration"]))
+            et = max(st, min(float(r.get("end_t", st)), s["duration"]))
+            ramps.append({
+                "start_t": round(st, 4), "end_t": round(et, 4),
+                "from_scale": max(0.0, min(float(r.get("from_scale", s["sim_time_scale"])), 10.0)),
+                "to_scale": max(0.0, min(float(r.get("to_scale", s["sim_time_scale"])), 10.0)),
+            })
+        ramps.sort(key=lambda x: x["start_t"])
+        s["sim_ramps"] = ramps
         s["time_of_day"] = _pick(s["time_of_day"], TIMES, "night")
         c = s["camera"]
         c["move"] = _pick(c["move"], CAMERA_MOVES, "dolly_in")
@@ -210,7 +234,7 @@ def normalize_scene(scene: dict) -> dict:
             d["instance"] = max(0, int(d["instance"]))
             d["kind"] = _pick(d["kind"], DESTRUCTION_KINDS, "shatter")
             d["region"] = _pick(d["region"], DESTRUCTION_REGIONS, "center")
-            d["time"] = max(0.0, min(float(d["time"]), s["duration"]))
+            d["time"] = max(0.0, min(float(d["time"]), max(s["duration"], s["sim_prewarm"] + s["duration"])))
             d["radius"] = max(0.5, min(float(d["radius"]), 40.0))
             d["impulse"] = max(0.0, min(float(d["impulse"]), 200.0))
             d["dent_depth"] = max(0.0, min(float(d["dent_depth"]), 4.0))

@@ -165,6 +165,15 @@ uint32_t SmokeParticles::update(const ShotDesc& shot, float t, const glm::vec3& 
     if (!ok) return 0;
     std::vector<SpriteGPU> out;
     const glm::vec3 wind(0.9f, 0.f, 0.35f);
+    auto lensFade = [&](const glm::vec3& p, float rad) -> float {
+        float d = glm::length(p - camPos);
+        float lo = std::max(0.55f, rad * 0.32f);
+        float hi = std::max(lo + 0.8f, rad * 0.95f);
+        if (d <= lo) return 0.f;
+        if (d >= hi) return 1.f;
+        float u = (d - lo) / (hi - lo);
+        return u * u * (3.f - 2.f * u);
+    };
     for (const VolumeDesc& V : shot.volumes) {
         if (V.kind != 1 || t < V.startTime) continue;
         float age = t - V.startTime;
@@ -183,10 +192,13 @@ uint32_t SmokeParticles::update(const ShotDesc& shot, float t, const glm::vec3& 
             if (a < 0.f || a > life) continue;
             const float k = 3.2f;
             glm::vec3 p = c + dir * speed * (1.f - std::exp(-k * a)) / k + glm::vec3(0, 1, 0) * (V.riseSpeed * 1.6f * a);
+            float sz = size * (0.55f + 0.45f * (1.f - std::exp(-a * 4.f)));
+            float lf = lensFade(p, sz);
+            if (lf <= 0.01f) continue;
             SpriteGPU s;
-            s.posSize = glm::vec4(p, size * (0.55f + 0.45f * (1.f - std::exp(-a * 4.f))));
-            s.params = glm::vec4(a / life * 63.f, rot + spin * a, 1.f, 1.f);
-            s.tint = glm::vec4(V.albedo * 0.6f, V.emissionStrength * 0.08f);
+            s.posSize = glm::vec4(p, sz);
+            s.params = glm::vec4(a / life * 63.f, rot + spin * a, 1.f, lf);
+            s.tint = glm::vec4(V.albedo * 0.6f, V.emissionStrength * 0.08f * lf);
             s.emis = glm::vec4(V.emission, flowFire);
             out.push_back(s);
         }
@@ -202,15 +214,17 @@ uint32_t SmokeParticles::update(const ShotDesc& shot, float t, const glm::vec3& 
             const float k = 1.4f;
             glm::vec3 p = c + dir * speed * (1.f - std::exp(-k * a)) / k +
                           glm::vec3(0, 1, 0) * (V.riseSpeed * (1.4f + 1.2f * rng.range(0.f, 1.f)) * a + R * 0.25f) + wind * a * 0.6f;
+            float sz = size * (0.8f + 0.35f * std::sqrt(a));
+            float lf = lensFade(p, sz);
+            if (lf <= 0.01f) continue;
             SpriteGPU s;
-            s.posSize = glm::vec4(p, size * (0.8f + 0.35f * std::sqrt(a)));
-            s.params = glm::vec4(a / life * 63.f, rot + spin * a, 0.f, std::min(1.f, a * 4.f) * 0.9f);
+            s.posSize = glm::vec4(p, sz);
+            s.params = glm::vec4(a / life * 63.f, rot + spin * a, 0.f, std::min(1.f, a * 4.f) * 0.9f * lf);
             s.tint = glm::vec4(V.albedo * shade, 0.f);
             s.emis = glm::vec4(0.f, 0.f, 0.f, flowSmoke);
             out.push_back(s);
         }
     }
-    (void)camPos;   // ordering happens on the GPU (particle_sort.comp)
     count = (uint32_t)std::min<size_t>(out.size(), capacity);
     padded = 1;
     while (padded < count) padded <<= 1;

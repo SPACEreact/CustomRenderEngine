@@ -24,6 +24,16 @@ import re
 from .scene_schema import normalize_scene, slug
 
 CAMERA_KW = [
+    ("through_breach", ["through the hull", "through the breach", "through the shattered", "through midships",
+                        "through the blast", "hull breach fly-through", "through_breach"]),
+    ("mast_orbit", ["mast orbit", "around the mast", "through the mast", "falling mast", "snapping mast",
+                    "mainmast orbit", "mast_orbit"]),
+    ("through_bridge", ["through the bridge", "down the bridge", "bridge fly-through", "bridge deck",
+                        "through the arch", "through the collapsing bridge", "through_bridge"]),
+    ("low_debris_glide", ["low water", "low-water", "above the waves", "skimming the waves", "splash corridor",
+                          "waterline glide", "low debris", "low_debris_glide"]),
+    ("through_debris", ["through the debris", "through debris", "debris fly-through", "through the wreckage",
+                        "through the rubble", "through_debris"]),
     ("through_fleet", ["through the fleet", "between the ships", "through the battle", "weaves", "weaving",
                        "among the ships", "amid the ships", "through the armada"]),
     ("orbit", ["orbit", "circles", "circling", "360", "around the"]),
@@ -79,7 +89,7 @@ MUSIC_KW = [("epic", ["epic", "heroic", "orchestral"]), ("tense", ["tense", "sus
             ("melancholic", ["sad", "melancholic", "melancholy"]), ("ominous", ["ominous", "dark", "dread"])]
 
 SHOT_RE = re.compile(r"^\s*(?:(SHOT|SCENE)\s*\d*\b|(INT\.|EXT\.|INT/EXT\.))", re.I)
-DIRECTIVE_RE = re.compile(r"^\s*([A-Z][A-Z /]+?)\s*:\s*(.*)$")
+DIRECTIVE_RE = re.compile(r"^\s*([A-Z][A-Z /-]+?)\s*:\s*(.*)$")
 
 
 def _first(text: str, table, default=None):
@@ -260,13 +270,64 @@ def _parse_destruction_directive(kind_prefix: str, val: str, dur: float, element
     ], "mast" if kind == "dismast" else ("center_span" if target == "bridge" else "center"))
     inst_m = re.search(r"#(\d+)", low)
     inst = int(inst_m.group(1)) if inst_m else 0
+    rad_m = re.search(r"\bradius\s*=?\s*(\d+(?:\.\d+)?)", low)
+    imp_m = re.search(r"\bimpulse\s*=?\s*(\d+(?:\.\d+)?)", low)
+    spl_m = re.search(r"\bsplinters?\s*=?\s*(\d+)", low)
+    dep_m = re.search(r"\bdepth\s*=?\s*(\d+(?:\.\d+)?)", low)
     return {
-        "target": target, "instance": inst, "kind": kind, "time": round(min(t_val, max(0.1, dur - 0.1)), 3),
-        "region": region, "radius": 4.2 if kind == "dent" else (7.5 if target == "bridge" else 6.8),
-        "impulse": 0.0 if kind == "dent" else (18.0 if kind == "collapse" else 24.0),
-        "dent_depth": 0.85 if kind == "dent" else 0.75, "char_strength": 0.9 if kind == "dent" else 0.85,
-        "splinters": 0 if kind == "dent" else 300,
+        "target": target, "instance": inst, "kind": kind, "time": round(min(t_val, max(0.1, dur - 0.05)), 3),
+        "region": region,
+        "radius": float(rad_m.group(1)) if rad_m else (4.2 if kind == "dent" else (7.5 if target == "bridge" else 6.8)),
+        "impulse": float(imp_m.group(1)) if imp_m else (0.0 if kind == "dent" else (18.0 if kind == "collapse" else 24.0)),
+        "dent_depth": float(dep_m.group(1)) if dep_m else (0.85 if kind == "dent" else 0.75),
+        "char_strength": 0.9 if kind == "dent" else 0.85,
+        "splinters": int(spl_m.group(1)) if spl_m else (0 if kind == "dent" else 300),
     }
+
+
+def _parse_sim_timing(directives: dict, full: str, dur: float, move: str) -> tuple[float, float, float, list[dict]]:
+    """Parse per-shot TIME SCALE / PREWARM / CLEARANCE directives + natural-language slow-mo cues."""
+    sim_scale = 1.0
+    sim_ramps: list[dict] = []
+    ts_raw = (directives.get("TIME SCALE") or directives.get("SLOWMO")
+              or directives.get("SLOW-MO") or directives.get("BULLET TIME") or "").strip().lower()
+    if ts_raw:
+        # Ramp syntax: "1.0 -> 0.08 @ 2.4-3.2s" or "ramp 0.09 to 1.0 at 2.0-5.2s"
+        rm = re.search(
+            r"(\d+(?:\.\d+)?)\s*x?\s*(?:->|to)\s*(\d+(?:\.\d+)?)\s*x?.*?"
+            r"(?:@|at|from)?\s*(\d+(?:\.\d+)?)\s*s?\s*(?:-|to|\.\.)\s*(\d+(?:\.\d+)?)\s*s?",
+            ts_raw,
+        )
+        if rm:
+            f_sc, t_sc, s_t, e_t = float(rm.group(1)), float(rm.group(2)), float(rm.group(3)), float(rm.group(4))
+            sim_scale = f_sc
+            sim_ramps.append({"start_t": round(s_t, 3), "end_t": round(max(s_t, e_t), 3),
+                              "from_scale": f_sc, "to_scale": t_sc})
+        else:
+            sm = re.search(r"(\d+(?:\.\d+)?)", ts_raw)
+            if sm:
+                sim_scale = float(sm.group(1))
+    elif _has(full, "bullet time", "bullet-time", "slow motion", "slow-motion", "slow mo", "slow-mo"):
+        sim_scale = 0.08
+
+    sim_prewarm = 0.0
+    pw_raw = (directives.get("PREWARM") or "").strip().lower()
+    if pw_raw:
+        pm = re.search(r"(\d+(?:\.\d+)?)", pw_raw)
+        if pm:
+            sim_prewarm = float(pm.group(1))
+
+    cam_clearance = 0.0
+    cl_raw = (directives.get("CLEARANCE") or "").strip().lower()
+    if cl_raw:
+        cm = re.search(r"(\d+(?:\.\d+)?)", cl_raw)
+        if cm:
+            cam_clearance = float(cm.group(1))
+    elif sim_scale < 0.5 or sim_ramps or move in ("through_breach", "mast_orbit", "through_bridge",
+                                                  "low_debris_glide", "through_debris"):
+        cam_clearance = 1.65
+
+    return sim_scale, sim_prewarm, cam_clearance, sim_ramps
 
 
 def _infer_destruction_events(full: str, dur: float, elements: list[dict], scene: dict) -> list[dict]:
@@ -317,7 +378,9 @@ def _parse_shot(i: int, block: dict, scene: dict) -> dict:
     for line in block["lines"]:
         m = DIRECTIVE_RE.match(line)
         if m and m.group(1).strip().upper() in ("DURATION", "CAMERA", "LIGHTING", "LIGHT", "SUPER", "TEXT",
-                                                  "TITLE CARD", "AUDIO", "SFX", "ASSET", "VFX", "DESTROY", "DENT"):
+                                                  "TITLE CARD", "AUDIO", "SFX", "ASSET", "VFX", "DESTROY", "DENT",
+                                                  "TIME SCALE", "SLOWMO", "SLOW-MO", "BULLET TIME", "PREWARM",
+                                                  "CLEARANCE"):
             dk = m.group(1).strip().upper()
             if dk in ("DESTROY", "DENT"):
                 destroy_lines.append((dk, m.group(2).strip()))
@@ -413,8 +476,11 @@ def _parse_shot(i: int, block: dict, scene: dict) -> dict:
     fire = _has(full, "fire", "flames", "burning", "blaze", "explosion", "explodes") or battle
     smoke = fire or _has(full, "smoke", "smoking", "smoulder", "smolder", "ash", "dust")
     overlay = directives.get("SUPER") or directives.get("TEXT") or directives.get("TITLE CARD") or ""
+    sim_scale, sim_prewarm, cam_clearance, sim_ramps = _parse_sim_timing(directives, full, dur, move)
     return {
         "id": f"shot_{i + 1:02d}", "heading": heading, "description": action_text, "duration": dur,
+        "sim_time_scale": sim_scale, "sim_prewarm": sim_prewarm, "cam_clearance": cam_clearance,
+        "sim_ramps": sim_ramps,
         "time_of_day": tod,
         "camera": {"move": move, "framing": framing, "subject": subject, "shake": shake},
         "lighting": {"mood": mood, "lightning": lightning, "practical_lights": practical},

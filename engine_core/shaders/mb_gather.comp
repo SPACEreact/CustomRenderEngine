@@ -1,8 +1,9 @@
 #version 450
 #extension GL_GOOGLE_include_directive : require
 #include "common.glsl"
-// Motion blur, pass 2: gather along the neighbourhood-dominant velocity with depth/velocity weighting
-// so fast debris streaks across the frame while static background stays sharp.
+// Motion blur, pass 2: Guertin/McGuire dual-direction gather with true linear view-space depth,
+// exact half-shutter directional coverage, and background-fallback shutter weighting so normal-speed
+// bullet-time fly-throughs past slow-motion debris chunks produce crisp parallax blur with zero ghosting.
 layout(local_size_x = 8, local_size_y = 8) in;
 layout(set = 0, binding = 1) uniform sampler2D hdrIn;
 layout(set = 0, binding = 2) uniform sampler2D gMotion;
@@ -10,47 +11,97 @@ layout(set = 0, binding = 3) uniform sampler2D gDepth;
 layout(set = 0, binding = 4) uniform sampler2D tileMax;
 layout(set = 0, binding = 5, r11f_g11f_b10f) uniform writeonly image2D hdrOut;
 
-float linDepth(float d) { return 1.0 / max(1.0 - d, 1e-6); }
+// Exact Vulkan [0..1] linear view-space depth in meters (matches near=0.1, far=3000.0 in renderer.cpp)
+float linearZ(float d) {
+    if (d >= 0.99999) return 3000.0;
+    const float zNear = 0.1;
+    const float zFar = 3000.0;
+    return (zNear * zFar) / max(zFar - d * (zFar - zNear), 1e-4);
+}
 
 void main() {
     ivec2 px = ivec2(gl_GlobalInvocationID.xy);
-    if (any(greaterThanEqual(px, ivec2(F.screen.xy)))) return;
+    ivec2 sz = ivec2(F.screen.xy);
+    if (any(greaterThanEqual(px, sz))) return;
     vec4 c0 = texelFetch(hdrIn, px, 0);
     if (F.mbParams.z < 0.5) { imageStore(hdrOut, px, c0); return; }
+
     ivec2 tile = px / 16;
     ivec2 tsz = textureSize(tileMax, 0);
     vec2 vmax = vec2(0.0);
     for (int y = -1; y <= 1; ++y)
         for (int x = -1; x <= 1; ++x) {
             vec2 v = texelFetch(tileMax, clamp(tile + ivec2(x, y), ivec2(0), tsz - 1), 0).xy;
+            if (any(isnan(v)) || any(isinf(v))) v = vec2(0.0);
             if (dot(v, v) > dot(vmax, vmax)) vmax = v;
         }
+
     float strength = F.mbParams.x;
-    vec2 vpx = vmax * strength * F.screen.xy;
     float maxLen = 40.0;
-    if (length(vpx) > maxLen) vpx *= maxLen / length(vpx);
-    if (length(vpx) < 0.5) { imageStore(hdrOut, px, c0); return; }
-    vec2 uv = (vec2(px) + 0.5) * F.screen.zw;
+    vec2 vpx = vmax * strength * F.screen.xy;
+    float lenVpx = length(vpx);
+    if (lenVpx > maxLen) { vpx *= maxLen / lenVpx; lenVpx = maxLen; }
+
     vec2 vC = texelFetch(gMotion, px, 0).xy * strength * F.screen.xy;
-    float zC = linDepth(texelFetch(gDepth, px, 0).r);
-    int N = int(F.mbParams.y);
-    float jitter = hash12(vec2(px) + F.camPos.w) - 0.5;
-    vec3 sum = c0.rgb;
-    float wsum = 1.0;
+    if (any(isnan(vC)) || any(isinf(vC))) vC = vec2(0.0);
+    float lenVC = length(vC);
+    if (lenVC > maxLen) { vC *= maxLen / lenVC; lenVC = maxLen; }
+
+    if (lenVpx < 0.5 && lenVC < 0.5) { imageStore(hdrOut, px, c0); return; }
+
+    vec2 uv = (vec2(px) + 0.5) * F.screen.zw;
+    float zC = linearZ(texelFetch(gDepth, px, 0).r);
+    int N = clamp(int(F.mbParams.y + 0.5), 4, 24);
+    // Blue-noise-like IGN streak dithering (eliminates white-noise streak speckle on close-up chunks)
+    float jitter = ign(vec2(px) + 5.588238 * fract(F.camPos.w * 24.0)) - 0.5;
+
+    vec2 dirMax = lenVpx > 1e-4 ? (vpx / lenVpx) : vec2(1.0, 0.0);
+    vec2 dirC = lenVC > 1e-4 ? (vC / lenVC) : dirMax;
+    // Interleave half taps along tile-dominant vpx and half along center pixel's own vC whenever
+    // radial fly-through directions diverge or a slower mid-ground object sits near a fast close-up chunk
+    bool useDual = (lenVC > 0.75) && (lenVpx > 0.75) && (abs(dot(dirC, dirMax)) < 0.96 || lenVC < lenVpx * 0.75);
+    if (useDual && ((N & 1) == 1)) N += 1;
+
+    float rC = 0.5 * lenVC;
+    vec3 sum = vec3(0.0);
+    int halfN = max(N >> 1, 1);
+
     for (int i = 0; i < N; ++i) {
-        float t = mix(-0.5, 0.5, (float(i) + 0.5 + jitter) / float(N));
-        vec2 suv = uv + vpx * t * F.screen.zw;
-        ivec2 sp = clamp(ivec2(suv * F.screen.xy), ivec2(0), ivec2(F.screen.xy) - 1);
+        bool alongC = useDual && ((i & 1) == 1);
+        vec2 gVec = alongC ? vC : vpx;
+        float gLen = alongC ? lenVC : lenVpx;
+        vec2 gDir = alongC ? dirC : dirMax;
+
+        // Symmetric stratification in [-0.5, +0.5] for both single-stream and dual-stream modes
+        float idx = useDual ? float(i >> 1) : float(i);
+        float denom = useDual ? float(halfN) : float(N);
+        float t = mix(-0.5, 0.5, (idx + 0.5 + jitter) / denom);
+
+        vec2 suv = clamp(uv + gVec * t * F.screen.zw, vec2(0.0005), vec2(0.9995));
+        ivec2 sp = clamp(ivec2(suv * F.screen.xy), ivec2(0), sz - 1);
+
         vec2 vS = texelFetch(gMotion, sp, 0).xy * strength * F.screen.xy;
-        float zS = linDepth(texelFetch(gDepth, sp, 0).r);
-        float dist = abs(t) * length(vpx);
-        float fg = clamp(1.0 - (zS - zC) * 4.0, 0.0, 1.0);        // sample in front of centre
-        float bg = clamp(1.0 + (zS - zC) * 4.0, 0.0, 1.0);        // sample behind centre
-        float coverS = clamp(length(vS) - dist + 1.0, 0.0, 1.0);  // sample's own blur reaches us
-        float coverC = clamp(length(vC) - dist + 1.0, 0.0, 1.0);
-        float w = fg * coverS + bg * coverC + coverS * coverC * 2.0;
-        sum += textureLod(hdrIn, suv, 0.0).rgb * w;
-        wsum += w;
+        if (any(isnan(vS)) || any(isinf(vS))) vS = vec2(0.0);
+        float lenVS = min(length(vS), maxLen);
+        float rS = 0.5 * lenVS;
+        float zS = linearZ(texelFetch(gDepth, sp, 0).r);
+
+        float dist = abs(t) * gLen;
+        // Scale-invariant soft depth extent (6% relative depth, min 22 cm) for smooth 3D chunk silhouettes
+        float softZ = max(min(zC, zS) * 0.06, 0.22);
+        float fg = clamp(1.0 - (zS - zC) / softZ, 0.0, 1.0);   // 1 when sample S is in front of or same depth as C
+        float bg = clamp(1.0 - (zC - zS) / softZ, 0.0, 1.0);   // 1 when sample S is behind or same depth as C
+
+        // Directional alignment + exact half-shutter radius coverage (no wrong-axis smearing or double edges)
+        float alignS = lenVS > 0.5 ? smoothstep(0.30, 0.85, abs(dot(vS / max(lenVS, 1e-4), gDir))) : 0.0;
+        float alignC = lenVC > 0.5 ? smoothstep(0.30, 0.85, abs(dot(dirC, gDir))) : 0.0;
+        float cylS = smoothstep(rS + 0.75, max(rS - 0.75, 0.0), dist);
+        float cylC = smoothstep(rC + 0.75, max(rC - 0.75, 0.0), dist);
+
+        // Shutter-interval blending: missed/static taps fall back to c0 so foreground chunks never halo background
+        float w = clamp(max(fg * cylS * alignS, bg * cylC * alignC), 0.0, 1.0);
+        vec3 colS = textureLod(hdrIn, suv, 0.0).rgb;
+        sum += mix(c0.rgb, colS, w);
     }
-    imageStore(hdrOut, px, vec4(sum / wsum, 1.0));
+    imageStore(hdrOut, px, vec4(sum / float(N), 1.0));
 }

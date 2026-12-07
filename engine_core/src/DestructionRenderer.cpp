@@ -248,7 +248,8 @@ uint32_t DestructionRenderer::setupDestructibles(const ShotDesc& shot, const std
 void DestructionRenderer::stepDestruction(const ShotDesc& shot, int frame, float t, float dt, DebrisPhysics& physics,
                                           glm::mat4* inst2, uint32_t debrisOffset,
                                           const std::vector<HullCollider>& staticHulls,
-                                          const std::function<float(float, float)>& water) {
+                                          const std::function<float(float, float)>& water, bool recordStats,
+                                          bool isPrewarm, glm::vec3 camPos, glm::vec3 camFwd) {
     // 1. Evaluate active GPU plastic deformation zones at t and t - dt
     uint32_t activeZones = 0;
     auto* hdr = static_cast<DeformBufferHeader*>(deformBuffer.mapped);
@@ -275,7 +276,7 @@ void DestructionRenderer::stepDestruction(const ShotDesc& shot, int frame, float
     }
 
     if (activeBodies.empty()) {
-        if (activeShotStatsIdx >= 0) {
+        if (recordStats && activeShotStatsIdx >= 0) {
             DestructionFrameMetrics fm{};
             fm.frame = frame;
             fm.time = t;
@@ -294,13 +295,20 @@ void DestructionRenderer::stepDestruction(const ShotDesc& shot, int frame, float
     }
 
     // 3. Step unified Jolt world (destructibles + hulls + debris) and write matrices
-    physics.stepAll(t, dt, staticHulls, parents, water, shot.ocean.enabled);
+    physics.stepAll(t, dt, staticHulls, parents, water, shot.ocean.enabled, isPrewarm, camPos, camFwd);
     physics.writeDestructibles(inst2);
     if (shot.debris.enabled && physics.count() > 0) physics.write(inst2 + (size_t)debrisOffset * 2);
 
-    if (activeShotStatsIdx >= 0) {
+    if (recordStats && activeShotStatsIdx >= 0) {
         allShotStats[(size_t)activeShotStatsIdx].frames.push_back(physics.metrics(frame, t, activeZones));
     }
+}
+
+void DestructionRenderer::syncPrevTransforms(const ShotDesc& shot, DebrisPhysics& physics, glm::mat4* inst2,
+                                             uint32_t debrisOffset) {
+    physics.syncPrevTransforms();
+    physics.writeDestructibles(inst2);
+    if (shot.debris.enabled && physics.count() > 0) physics.write(inst2 + (size_t)debrisOffset * 2);
 }
 
 void DestructionRenderer::drawDestructibles(VkCommandBuffer cb, bool shadowPass,

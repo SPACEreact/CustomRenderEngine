@@ -83,7 +83,14 @@ public:
     // Unified step simulating hulls, destructible structures, fracture impacts, islands, buoyancy, and debris.
     void stepAll(float t, float dt, const std::vector<HullCollider>& hulls,
                  const std::vector<glm::mat4>& destructibleParents, const std::function<float(float, float)>& water,
-                 bool oceanEnabled);
+                 bool oceanEnabled, bool isPrewarm = false, glm::vec3 camPos = glm::vec3(1e6f),
+                 glm::vec3 camFwd = glm::vec3(0.f, 0.f, 1.f));
+
+    // Optional camera fly-through corridor for prewarm debris clearing and near-lens guard.
+    void setCameraCorridor(const std::vector<glm::vec3>& corridorPts, float clearanceRadius);
+
+    // Sync prev = model on all pieces & chunks (called once right after shot prewarm ends).
+    void syncPrevTransforms();
 
     // Writes debris model + prevModel (2 x mat4 per instance).
     void write(glm::mat4* inst2) const;

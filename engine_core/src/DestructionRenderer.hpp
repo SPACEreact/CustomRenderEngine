@@ -65,7 +65,12 @@ public:
     // write chunk & debris transforms, update DeformBuffer zones for t and t-dt, and log frame stats.
     void stepDestruction(const ShotDesc& shot, int frame, float t, float dt, DebrisPhysics& physics, glm::mat4* inst2,
                          uint32_t debrisOffset, const std::vector<HullCollider>& staticHulls,
-                         const std::function<float(float, float)>& water);
+                         const std::function<float(float, float)>& water, bool recordStats = true,
+                         bool isPrewarm = false, glm::vec3 camPos = glm::vec3(1e6f),
+                         glm::vec3 camFwd = glm::vec3(0.f, 0.f, 1.f));
+
+    // Sync prev = model on physics + GPU instance slots right after shot prewarm completes.
+    void syncPrevTransforms(const ShotDesc& shot, DebrisPhysics& physics, glm::mat4* inst2, uint32_t debrisOffset);
 
     // Hook 4: Draw all destructible chunks for the active shot (shadowPass or G-buffer with Renderer's bindMaterial).
     void drawDestructibles(VkCommandBuffer cb, bool shadowPass,

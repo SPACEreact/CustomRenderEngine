@@ -9,7 +9,10 @@ shared vec2 sv[256];
 void main() {
     ivec2 px = ivec2(gl_GlobalInvocationID.xy);
     vec2 v = vec2(0.0);
-    if (all(lessThan(px, ivec2(F.screen.xy)))) v = texelFetch(gMotion, px, 0).xy;
+    if (all(lessThan(px, ivec2(F.screen.xy)))) {
+        v = texelFetch(gMotion, px, 0).xy;
+        if (any(isnan(v)) || any(isinf(v))) v = vec2(0.0);
+    }
     uint li = gl_LocalInvocationIndex;
     sv[li] = v;
     barrier();

@@ -110,10 +110,16 @@ void main() {
     float slopeVar = clamp(0.25 * (dot(dndu, dndu) + dot(dndv, dndv)), 0.0, 0.20);
     float waterRough = clamp(sqrt(0.035 * 0.035 + slopeVar * 1.8) + surfFoam * 0.62, 0.035, 0.88);
 
-    vec2 cur = vCurClip.xy / vCurClip.w;
-    vec2 prev = vPrevClip.xy / vPrevClip.w;
+    vec2 vel = vec2(0.0);
+    if (vCurClip.w > 1e-4 && vPrevClip.w > 0.05) {
+        vec2 cur = vCurClip.xy / vCurClip.w;
+        vec2 prev = vPrevClip.xy / vPrevClip.w;
+        vel = (cur - prev) * 0.5;
+        float vLen = length(vel);
+        if (vLen > 0.25) vel *= 0.25 / vLen;
+    }
     gAlbedo = vec4(F.oceanDeep.rgb, thinness);
     gNormal = vec4(N, waterRough);
     gEmissive = vec4(subFoam, wf.x, clamp(vJacobian, 0.0, 2.0), 0.0);
-    gMotion = vec4((cur - prev) * 0.5, 2.0, surfFoam);   // gMotion.z = 2.0 LOCKED ocean tag
+    gMotion = vec4(vel, 2.0, surfFoam);   // gMotion.z = 2.0 LOCKED ocean tag
 }

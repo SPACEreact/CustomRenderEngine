@@ -173,10 +173,18 @@ struct LightingDesc {
     float rimIntensity = 6.f;
 };
 
+struct SimRampDesc {
+    float startT = 0.f, endT = 0.f, fromScale = 1.f, toScale = 1.f;
+};
+
 struct ShotDesc {
     std::string id;
     int startFrame = 0, frameCount = 0;
     float duration = 0.f;
+    float simTimeScale = 1.f;
+    float simPrewarm = 0.f;
+    float camClearance = 0.f;
+    std::vector<SimRampDesc> simRamps;
     std::vector<CamKey> camKeys;
     float shake = 0.f;
     int camSeed = 1;
@@ -235,4 +243,5 @@ struct CameraState {
     float fov;
 };
 CameraState evalCamera(const ShotDesc& s, float t);
+float evalSimTimeScale(const ShotDesc& s, float tCam);
 float lightningFlash(const LightingDesc& l, float t);

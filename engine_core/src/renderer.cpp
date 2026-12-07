@@ -997,6 +997,91 @@ void Renderer::setupShot(const ShotDesc& shot, std::vector<DrawRuntime>& draws, 
     }
     for (auto& v : shot.volumes)
         if (v.kind == 0 && !v.grid.empty()) { loadVolume(v.grid); break; }
+
+    // Per-shot decoupled simulation clocks (shot-local for deterministic multi-worker rendering)
+    shotSimTime = 0.f;
+    shotOceanTime = (float)shot.startFrame / (float)scene.fps;
+
+    // Register camera fly-through spline corridor so prewarm & slow-mo keep debris clear of the near-plane
+    if (shot.camClearance > 0.f && !shot.camKeys.empty()) {
+        constexpr int kSamples = 64;
+        std::vector<glm::vec3> corridor;
+        corridor.reserve(kSamples + 1);
+        for (int i = 0; i <= kSamples; ++i) {
+            float tc = shot.duration * ((float)i / (float)kSamples);
+            corridor.push_back(evalCamera(shot, tc).pos);
+        }
+        physics.setCameraCorridor(corridor, shot.camClearance);
+    }
+
+    // Deterministic pre-shot physics + ocean + deformation prewarm at 1/60 s before local frame 0
+    if (shot.simPrewarm > 0.f) {
+        if (shot.ocean.enabled) dispatchOcean(shot, shotOceanTime, 1.f / 60.f);
+        auto water = [&](float x, float z) { return shot.ocean.enabled ? sampleOceanHeight(x, z) : 0.f; };
+        int preSteps = std::max(1, (int)std::round(shot.simPrewarm * 60.f));
+        float preDt = shot.simPrewarm / (float)preSteps;
+        for (int k = 0; k < preSteps; ++k) {
+            shotSimTime += preDt;
+            shotOceanTime += preDt;
+            if (shot.ocean.enabled && ((k + 1) % 6 == 0 || k + 1 == preSteps))
+                dispatchOcean(shot, shotOceanTime, preDt);
+            floatOnOcean(shot, draws, shotSimTime);
+            if (destruction.hasActiveShotDestructibles() || !shot.deformations.empty()) {
+                destruction.stepDestruction(shot, -1, shotSimTime, preDt, physics, &inst[0].model, debrisOffset,
+                                            hullColliders(draws, shotSimTime), water, /*recordStats=*/false,
+                                            /*isPrewarm=*/true);
+                if (!destruction.hasActiveShotDestructibles() && shot.debris.enabled) {
+                    physics.stepAll(shotSimTime, preDt, hullColliders(draws, shotSimTime), {}, water,
+                                    shot.ocean.enabled, /*isPrewarm=*/true);
+                    physics.write(&inst[debrisOffset].model);
+                }
+            } else if (shot.debris.enabled) {
+                physics.stepAll(shotSimTime, preDt, hullColliders(draws, shotSimTime), {}, water,
+                                shot.ocean.enabled, /*isPrewarm=*/true);
+                physics.write(&inst[debrisOffset].model);
+            }
+        }
+        for (auto& r : draws)
+            for (size_t i = 0; i < r.base.size(); ++i) {
+                inst[r.firstInstance + i].prevModel = inst[r.firstInstance + i].model;
+                r.prev[i] = inst[r.firstInstance + i].model;
+            }
+        destruction.syncPrevTransforms(shot, physics, &inst[0].model, debrisOffset);
+    }
+}
+
+void Renderer::dispatchOcean(const ShotDesc& shot, float oceanTime, float dtSim) {
+    vk.beginCommandBuffer(oceanCb);
+    VkCommandBuffer cb = oceanCb;
+    const int N = oceanN;
+    int logN = 0;
+    while ((1 << logN) < N) ++logN;
+    struct { float time, patch; int n, pad; } sp{oceanTime, shot.ocean.patchSize, N, 0};
+    oceanSpectrum.bind(cb);
+    vkCmdPushConstants(cb, oceanSpectrum.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, 16, &sp);
+    vkCmdDispatch(cb, groups(N, 16), groups(N, 16), 1);
+    fullBarrier(cb);
+    oceanFFT.bind(cb);
+    for (int dir = 0; dir < 2; ++dir) {
+        int pc[4] = {dir, N, logN, 0};
+        vkCmdPushConstants(cb, oceanFFT.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, 16, pc);
+        vkCmdDispatch(cb, (uint32_t)N, 3, 1);
+        fullBarrier(cb);
+    }
+    struct { float choppy, scale; int n; float foam, patch, dt; } fp{shot.ocean.choppiness, 1.f, N, shot.ocean.foam,
+                                                                      shot.ocean.patchSize, dtSim};
+    oceanFinalize.bind(cb);
+    vkCmdPushConstants(cb, oceanFinalize.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, 24, &fp);
+    vkCmdDispatch(cb, groups(N, 16), groups(N, 16), 1);
+    fullBarrier(cb);
+    VkBufferImageCopy c{};
+    c.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    c.imageExtent = {(uint32_t)N, (uint32_t)N, 1};
+    vkCmdCopyImageToBuffer(cb, oceanDisp.image, VK_IMAGE_LAYOUT_GENERAL, oceanReadback.buffer, 1, &c);
+    VkCore::memoryBarrier(cb, VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_2_HOST_BIT,
+                          VK_ACCESS_2_HOST_READ_BIT);
+    vk.submitWithFence(oceanCb, oceanFence);
+    vk.waitFence(oceanFence);
 }
 
 std::vector<HullCollider> Renderer::hullColliders(const std::vector<DrawRuntime>& draws, float t) const {
@@ -1067,9 +1152,13 @@ void Renderer::renderAll() {
         std::vector<DrawRuntime> draws;
         uint32_t debrisOffset = 0;
         setupShot(shot, draws, debrisOffset);
-        std::printf("[engine] shot %s: frames %d-%d, %zu draws, debris=%d, ocean=%d, volume=%d\n", shot.id.c_str(), s0, s1,
+        std::printf("[engine] shot %s: frames %d-%d, %zu draws, debris=%d, ocean=%d, volume=%d", shot.id.c_str(), s0, s1,
                     draws.size(), shot.debris.enabled ? shot.debris.count : 0, (int)shot.ocean.enabled,
                     (int)shot.volumes.size());
+        if (shot.simPrewarm > 0.f || std::fabs(shot.simTimeScale - 1.f) > 1e-3f || !shot.simRamps.empty())
+            std::printf(", sim_scale=%.2fx, prewarm=%.2fs, ramps=%zu, clear=%.1fm", shot.simTimeScale, shot.simPrewarm,
+                        shot.simRamps.size(), shot.camClearance);
+        std::printf("\n");
         // simulation must run from the start of the shot even if rendering starts later
         for (int f = s0; f <= std::min(s1, last); ++f) {
             bool output = f >= opt.firstFrame;
@@ -1098,60 +1187,57 @@ void Renderer::renderAll() {
 
 void Renderer::renderFrame(const ShotDesc& shot, int frame, std::vector<DrawRuntime>& draws, uint32_t debrisOffset,
                            bool outputFrame) {
-    const float dt = 1.f / (float)scene.fps;
+    const float dtCam = 1.f / (float)scene.fps;
     const int local = frame - shot.startFrame;
-    const float t = local * dt;
-    const float tg = frame * dt;
+    const float tCam = local * dtCam;
     const bool first = local == 0;
-
-    // ---------------------------------------------------------------- ocean simulation (compute)
-    if (shot.ocean.enabled) {
-        vk.beginCommandBuffer(oceanCb);
-        VkCommandBuffer cb = oceanCb;
-        const int N = oceanN;
-        int logN = 0;
-        while ((1 << logN) < N) ++logN;
-        struct { float time, patch; int n, pad; } sp{tg, shot.ocean.patchSize, N, 0};
-        oceanSpectrum.bind(cb);
-        vkCmdPushConstants(cb, oceanSpectrum.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, 16, &sp);
-        vkCmdDispatch(cb, groups(N, 16), groups(N, 16), 1);
-        fullBarrier(cb);
-        oceanFFT.bind(cb);
-        for (int dir = 0; dir < 2; ++dir) {
-            int pc[4] = {dir, N, logN, 0};
-            vkCmdPushConstants(cb, oceanFFT.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, 16, pc);
-            vkCmdDispatch(cb, (uint32_t)N, 3, 1);
-            fullBarrier(cb);
-        }
-        struct { float choppy, scale; int n; float foam, patch, dt; } fp{shot.ocean.choppiness, 1.f, N, shot.ocean.foam,
-                                                                          shot.ocean.patchSize, dt};
-        oceanFinalize.bind(cb);
-        vkCmdPushConstants(cb, oceanFinalize.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, 24, &fp);
-        vkCmdDispatch(cb, groups(N, 16), groups(N, 16), 1);
-        fullBarrier(cb);
-        VkBufferImageCopy c{};
-        c.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-        c.imageExtent = {(uint32_t)N, (uint32_t)N, 1};
-        vkCmdCopyImageToBuffer(cb, oceanDisp.image, VK_IMAGE_LAYOUT_GENERAL, oceanReadback.buffer, 1, &c);
-        VkCore::memoryBarrier(cb, VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_2_HOST_BIT,
-                              VK_ACCESS_2_HOST_READ_BIT);
-        vk.submitWithFence(oceanCb, oceanFence);
-        vk.waitFence(oceanFence);
+    const float simScale = evalSimTimeScale(shot, first ? 0.f : (local - 0.5f) * dtCam);
+    const float dtSim = std::max(simScale * dtCam, 1e-4f);
+    if (!first) {
+        shotSimTime += dtSim;
+        shotOceanTime += dtSim;
     }
-    if (first) {
+    const float tSim = shotSimTime;
+    const float tOcean = shotOceanTime;
+
+    // ---------------------------------------------------------------- ocean simulation (compute, decoupled sim time)
+    if (shot.ocean.enabled) dispatchOcean(shot, tOcean, dtSim);
+
+    // ---------------------------------------------------------------- camera (strictly real camera time 1.0x)
+    CameraState cam = evalCamera(shot, tCam);
+    if (shot.ocean.enabled) {  // keep a low camera riding above the swell instead of dipping under it
+        float h = sampleOceanHeight(cam.pos.x, cam.pos.z);
+        float minY = h + 1.6f;
+        if (cam.pos.y < minY) {
+            cam.target.y += (minY - cam.pos.y) * 0.6f;
+            cam.pos.y = minY;
+        }
+    }
+    glm::vec3 fwd = glm::normalize(cam.target - cam.pos);
+
+    if (first && shot.simPrewarm <= 0.f) {
         for (auto& r : draws) r.prev = r.base;
     }
-    floatOnOcean(shot, draws, t);
+    floatOnOcean(shot, draws, tSim);
+    if (first) {
+        auto* inst = (InstanceGPU*)instances.mapped;
+        for (auto& r : draws)
+            for (size_t i = 0; i < r.base.size(); ++i) {
+                inst[r.firstInstance + i].prevModel = inst[r.firstInstance + i].model;
+                r.prev[i] = inst[r.firstInstance + i].model;
+            }
+    }
     auto water = [&](float x, float z) { return shot.ocean.enabled ? sampleOceanHeight(x, z) : 0.f; };
     if (destruction.hasActiveShotDestructibles() || !shot.deformations.empty()) {
-        destruction.stepDestruction(shot, frame, t, dt, physics, &((InstanceGPU*)instances.mapped)[0].model, debrisOffset,
-                                    hullColliders(draws, t), water);
+        destruction.stepDestruction(shot, frame, tSim, dtSim, physics, &((InstanceGPU*)instances.mapped)[0].model, debrisOffset,
+                                    hullColliders(draws, tSim), water, /*recordStats=*/true, /*isPrewarm=*/false,
+                                    cam.pos, fwd);
         if (!destruction.hasActiveShotDestructibles() && shot.debris.enabled) {
-            physics.step(t, dt, hullColliders(draws, t), water);
+            physics.stepAll(tSim, dtSim, hullColliders(draws, tSim), {}, water, shot.ocean.enabled, false, cam.pos, fwd);
             physics.write(&((InstanceGPU*)instances.mapped)[debrisOffset].model);
         }
     } else if (shot.debris.enabled) {   // Jolt step: debris vs hulls, buoyancy on the current ocean surface
-        physics.step(t, dt, hullColliders(draws, t), water);
+        physics.stepAll(tSim, dtSim, hullColliders(draws, tSim), {}, water, shot.ocean.enabled, false, cam.pos, fwd);
         physics.write(&((InstanceGPU*)instances.mapped)[debrisOffset].model);
         if (std::getenv("DEBRIS_DEBUG") && frame % 6 == 0) {
             auto* in = (InstanceGPU*)instances.mapped + debrisOffset;
@@ -1164,7 +1250,7 @@ void Renderer::renderFrame(const ShotDesc& shot, int frame, std::vector<DrawRunt
                 ym += y;
                 (y > 1.5f ? air : water)++;
             }
-            std::printf("[debris] t=%.2f active=%d air=%d water=%d meanY=%.2f\n", t, n, air, water, n ? ym / n : 0.0);
+            std::printf("[debris] t=%.2f active=%d air=%d water=%d meanY=%.2f\n", tSim, n, air, water, n ? ym / n : 0.0);
             for (size_t i = 0; i < physics.count(); i += 700)
                 if (in[i].model[3][3] != 0.f) {
                     const glm::mat4& M = in[i].model;
@@ -1174,15 +1260,6 @@ void Renderer::renderFrame(const ShotDesc& shot, int frame, std::vector<DrawRunt
     }
 
     // ---------------------------------------------------------------- frame constants
-    CameraState cam = evalCamera(shot, t);
-    if (shot.ocean.enabled) {  // keep a low camera riding above the swell instead of dipping under it
-        float h = sampleOceanHeight(cam.pos.x, cam.pos.z);
-        float minY = h + 1.6f;
-        if (cam.pos.y < minY) {
-            cam.target.y += (minY - cam.pos.y) * 0.6f;
-            cam.pos.y = minY;
-        }
-    }
     glm::mat4 view = glm::lookAt(cam.pos, cam.target, glm::vec3(0, 1, 0));
     glm::mat4 proj = glm::perspective(glm::radians(cam.fov), (float)W / (float)H, 0.1f, 3000.f);
     proj[1][1] *= -1.f;
@@ -1196,7 +1273,6 @@ void Renderer::renderFrame(const ShotDesc& shot, int frame, std::vector<DrawRunt
     // ---- cascaded shadow maps: 4 cascades (all 4 tiles of 2x2 atlas), practical splits + exact texelWorld
     const float nearP = 0.1f, tanH = std::tan(glm::radians(cam.fov) * 0.5f), aspect = (float)W / (float)H;
     const uint32_t tilesPerRow = 2, tile = (uint32_t)scene.shadowMapSize / tilesPerRow;
-    glm::vec3 fwd = glm::normalize(cam.target - cam.pos);
     glm::vec3 right = glm::normalize(glm::cross(fwd, glm::vec3(0, 1, 0))), camUp = glm::cross(right, fwd);
     float splits[CSM_CASCADES + 1];
     splits[0] = nearP;
@@ -1234,7 +1310,7 @@ void Renderer::renderFrame(const ShotDesc& shot, int frame, std::vector<DrawRunt
     u.prevViewProj = prevViewProj;
     u.invViewProj = glm::inverse(vpm);
     u.lightViewProj = lvp;
-    float flash = lightningFlash(L, t) * L.lightningIntensity * 0.15f;
+    float flash = lightningFlash(L, tSim) * L.lightningIntensity * 0.15f;
     float effExposure = L.exposure * std::exp2(K.exposureEv);
     float effBloomStr = K.bloomStrength >= 0.f ? K.bloomStrength : (L.bloomStrength * K.bloomStrengthMul);
     float effBloomThr = K.bloomThreshold >= 0.f ? K.bloomThreshold : L.bloomThreshold;
@@ -1244,7 +1320,7 @@ void Renderer::renderFrame(const ShotDesc& shot, int frame, std::vector<DrawRunt
     // Night / dark-sky shots use the procedural atmospheric night sky + baked IBL instead of a daytime scene HDRI
     bool shotUsesHdri = ibl.enabled && (L.rim || skyHorizonLuma > 0.15f);
     float iblMul = shotUsesHdri ? (L.hdriIntensity * K.iblIntensityMul) : K.iblIntensityMul;
-    u.camPos = glm::vec4(cam.pos, tg);
+    u.camPos = glm::vec4(cam.pos, tOcean);
     u.sunDir = glm::vec4(L.sunDir, L.sunIntensity * K.sunIntensityMul);
     u.sunColor = glm::vec4(L.sunColor, flash);
     u.hdriParams = glm::vec4(L.hdriRotation, iblMul, shotUsesHdri ? 1.f : 2.f, (float)ibl.prefilterMips);
@@ -1280,7 +1356,7 @@ void Renderer::renderFrame(const ShotDesc& shot, int frame, std::vector<DrawRunt
     {
         std::vector<const VolumeDesc*> vols;
         for (auto& v : shot.volumes)
-            if (t >= v.startTime && (v.kind != 0 || loadedVolume == v.grid) && !(v.kind == 1 && smoke.enabled()))
+            if (tSim >= v.startTime && (v.kind != 0 || loadedVolume == v.grid) && !(v.kind == 1 && smoke.enabled()))
                 vols.push_back(&v);
         std::sort(vols.begin(), vols.end(), [&](const VolumeDesc* a, const VolumeDesc* b) {
             return glm::length((a->bmin + a->bmax) * 0.5f - cam.pos) > glm::length((b->bmin + b->bmax) * 0.5f - cam.pos);
@@ -1291,23 +1367,23 @@ void Renderer::renderFrame(const ShotDesc& shot, int frame, std::vector<DrawRunt
             u.volA[i] = glm::vec4(V.bmin, V.density);
             u.volB[i] = glm::vec4(V.bmax, (float)V.kind);
             u.volC[i] = glm::vec4(V.albedo, V.emissionStrength);
-            u.volD[i] = glm::vec4(V.emission, t - V.startTime);
+            u.volD[i] = glm::vec4(V.emission, tSim - V.startTime);
             u.volE[i] = glm::vec4(V.seed, V.riseSpeed, 0, 0);
         }
         u.counts.z = (int)vols.size();
     }
-    u.mbParams = glm::vec4(shot.mbStrength, (float)shot.mbSamples, shot.motionBlur && !first ? 1.f : 0.f, dt);
+    u.mbParams = glm::vec4(shot.mbStrength, (float)shot.mbSamples, shot.motionBlur && !first ? 1.f : 0.f, dtCam);
     int nl = 0;
     for (size_t i = 0; i < L.lights.size() && nl < MAX_LIGHTS; ++i) {
         const PointLight& p = L.lights[i];
-        if (t < p.startTime) continue;
-        float k = 1.f + p.flicker * (std::sin(tg * 17.3f + i * 3.1f) * 0.5f + std::sin(tg * 31.7f + i) * 0.35f +
-                                     std::sin(tg * 7.1f + i * 1.7f) * 0.4f);
+        if (tSim < p.startTime) continue;
+        float k = 1.f + p.flicker * (std::sin(tOcean * 17.3f + i * 3.1f) * 0.5f + std::sin(tOcean * 31.7f + i) * 0.35f +
+                                     std::sin(tOcean * 7.1f + i * 1.7f) * 0.4f);
         if (p.decay > 0.f) {
-            k = std::exp(-(t - p.startTime) * p.decay) * (1.f + p.flicker * std::sin(tg * 43.f + i));
+            k = std::exp(-(tSim - p.startTime) * p.decay) * (1.f + p.flicker * std::sin(tOcean * 43.f + i));
             if (k < 0.01f) continue;
-        } else if (p.startTime > 0.f) k *= 1.f + 3.f * std::exp(-(t - p.startTime) * 4.f);
-        if (p.beacon) k *= 0.85f + 0.15f * std::sin(tg * 2.0f);
+        } else if (p.startTime > 0.f) k *= 1.f + 3.f * std::exp(-(tSim - p.startTime) * 4.f);
+        if (p.beacon) k *= 0.85f + 0.15f * std::sin(tOcean * 2.0f);
         u.lightPos[nl] = glm::vec4(p.pos, p.radius);
         u.lightColor[nl] = glm::vec4(p.color * p.intensity * std::max(k, 0.f), p.beacon ? 1.f : 0.f);
         ++nl;
@@ -1317,7 +1393,7 @@ void Renderer::renderFrame(const ShotDesc& shot, int frame, std::vector<DrawRunt
         auto* inst = (InstanceGPU*)instances.mapped;
         int nw = 0;
         for (auto& r : draws) {
-            if (t < r.desc->visibleFrom || t >= r.desc->visibleUntil) continue;
+            if (tSim < r.desc->visibleFrom || tSim >= r.desc->visibleUntil) continue;
             float spd = glm::length(r.desc->velocity);
             bool movingShip = r.desc->floatOnOcean && spd >= 0.1f;
             if (!movingShip && !r.desc->wake) continue;
@@ -1351,7 +1427,7 @@ void Renderer::renderFrame(const ShotDesc& shot, int frame, std::vector<DrawRunt
     // Match IBL cubemaps to each shot (procedural sky IBL for night/non-HDRI shots; external HDRI for daylight/storm-break)
     if (!shotUsesHdri && (first || !ibl.procBaked)) ibl.bakeProcedural(vk, ubo.buffer, opt.shaderDir);
     else if (shotUsesHdri && ibl.procBaked) ibl.bakeHdri(vk, opt.shaderDir);
-    smoke.update(shot, t, cam.pos);
+    smoke.update(shot, tSim, cam.pos);
 
     // ---------------------------------------------------------------- record frame
     FrameWriter::Slot* outSlot = outputFrame ? &frameWriter.acquireSlot() : nullptr;
@@ -1362,7 +1438,7 @@ void Renderer::renderFrame(const ShotDesc& shot, int frame, std::vector<DrawRunt
         struct {
             float dt, t, start, gravity, patch, oceanOn;
             uint32_t count, offset;
-        } pc{dt, t, shot.debris.startTime, shot.debris.gravity, shot.ocean.patchSize, shot.ocean.enabled ? 1.f : 0.f,
+        } pc{dtSim, tSim, shot.debris.startTime, shot.debris.gravity, shot.ocean.patchSize, shot.ocean.enabled ? 1.f : 0.f,
              (uint32_t)shot.debris.count, debrisOffset};
         debris.bind(cb);
         vkCmdPushConstants(cb, debris.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, 32, &pc);
@@ -1443,7 +1519,7 @@ void Renderer::renderFrame(const ShotDesc& shot, int frame, std::vector<DrawRunt
         sets[1] = materialSets.empty() ? oceanSet : materialSets.begin()->second;
         vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, gfxLayout, 0, 3, sets, 0, nullptr);
         for (auto& r : draws) {
-            if (t < r.desc->visibleFrom || t >= r.desc->visibleUntil) continue;
+            if (tSim < r.desc->visibleFrom || tSim >= r.desc->visibleUntil) continue;
             drawMesh(meshes.at(r.desc->mesh), r.desc->material, r.firstInstance, (uint32_t)r.base.size());
         }
         destruction.drawDestructibles(cb, shadowPass, bindMaterial);

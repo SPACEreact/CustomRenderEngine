@@ -124,6 +124,7 @@ private:
     void writeReports();
 
     glm::mat4 prevViewProj{1.f};
+    float shotSimTime = 0.f, shotOceanTime = 0.f;
 
     void createTargets();
     void createPipelines();
@@ -137,6 +138,7 @@ private:
                                       VkPipelineLayout layout = VK_NULL_HANDLE);
     void setupShot(const ShotDesc& shot, std::vector<DrawRuntime>& draws, uint32_t& debrisOffset);
     void initOcean(const OceanDesc& o);
+    void dispatchOcean(const ShotDesc& shot, float oceanTime, float dtSim);
     void initDebris(const DebrisDesc& d, uint32_t offset);
     void loadVolume(const std::string& name);
     void renderFrame(const ShotDesc& shot, int frame, std::vector<DrawRuntime>& draws, uint32_t debrisOffset, bool outputFrame);

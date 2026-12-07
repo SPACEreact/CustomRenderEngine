@@ -146,15 +146,7 @@ def _prepare_job(a, cfg: dict, script_override: str | None, exe: Path, env: dict
         return {"stage_done": True, "timings": timings}
 
     t = time.time()
-    prev_env = os.environ.copy()
-    os.environ.update(env)
-    try:
-        built = SceneBuilder(ROOT, log, engine=exe, shader_dir=shader_dir()).build(scene, out_dir)
-    finally:
-        for k in list(os.environ.keys()):
-            if k not in prev_env:
-                del os.environ[k]
-        os.environ.update(prev_env)
+    built = SceneBuilder(ROOT, log, engine=exe, shader_dir=shader_dir()).build(scene, out_dir)
     manifest, events = built["manifest"], built["events"]
     (out_dir / "render_scene.json").write_text(json.dumps(manifest, indent=1), encoding="utf-8")
     (out_dir / "events.json").write_text(json.dumps(events, indent=1), encoding="utf-8")
@@ -162,9 +154,8 @@ def _prepare_job(a, cfg: dict, script_override: str | None, exe: Path, env: dict
 
     beds = scene["audio"]["beds"]
     storm = max((s["vfx"]["storm_intensity"] for s in scene["shots"]), default=0.0)
-    audio_cues = {"duration": manifest["duration"], "mood": scene["audio"]["mood"],
-                  "storm_intensity": storm, "beds": beds, "thunder": events["thunder"],
-                  "impacts": events["impacts"]}
+    audio_cues = {**events, "duration": manifest["duration"], "mood": scene["audio"]["mood"],
+                  "storm_intensity": storm, "beds": beds}
     synth_path = out_dir / "soundtrack.wav"
     return {
         "stage_done": False,
@@ -209,8 +200,12 @@ def _execute_render_and_post(a, cfg: dict, job: dict, exe: Path, env: dict[str, 
         t = time.time()
         use_out_name = bool(a.out_name) and not batch_mode
         frames_dir = out_dir if use_out_name else out_dir / "frames"
-        if frames_dir.exists() and not a.frames and not use_out_name:
-            shutil.rmtree(frames_dir)
+        if frames_dir.exists() and not a.frames:
+            if not use_out_name:
+                shutil.rmtree(frames_dir)
+            else:
+                for stale in frames_dir.glob("frame_*.png"):
+                    stale.unlink()
         frames_dir.mkdir(parents=True, exist_ok=True)
         scale = 0.5 if a.preview else a.scale
         vram_limit = a.vram_limit if a.vram_limit is not None else float(rcfg.get("vram_limit", 3.0))
@@ -266,6 +261,16 @@ def _execute_render_and_post(a, cfg: dict, job: dict, exe: Path, env: dict[str, 
                 raise SystemExit(f"peak VRAM {vr['peak_mb']:.1f} MB exceeds --vram-limit {vram_limit} GB")
             if vr["peak_mb"] > HARD_VRAM_CEILING_MB or vr.get("driver_heap_usage_peak_mb", 0.0) > HARD_VRAM_CEILING_MB:
                 raise SystemExit(f"VRAM exceeded hard 3.2 GB ceiling (peak={vr['peak_mb']:.1f} MB)")
+        # Verify exact contiguous frame completeness for [first_f, last_f] (zero gaps/empty PNGs)
+        expected_n = last_f - first_f + 1
+        missing = [f for f in range(first_f, last_f + 1)
+                   if not (frames_dir / f"frame_{f:05d}.png").exists()
+                   or (frames_dir / f"frame_{f:05d}.png").stat().st_size == 0]
+        if missing:
+            raise SystemExit(f"frame sequence incomplete: {len(missing)} missing/empty frame(s) "
+                             f"(first few: {missing[:5]}) in {frames_dir}")
+        log(f"[render] verified {expected_n}/{expected_n} frames ({first_f:05d}..{last_f:05d}, 0 gaps)")
+
         if audio_fut is not None:
             synth = audio_fut.result()
             log(f"[assets] soundtrack (overlapped) -> {synth.relative_to(ROOT)} "
@@ -277,7 +282,7 @@ def _execute_render_and_post(a, cfg: dict, job: dict, exe: Path, env: dict[str, 
         t = time.time()
         w = max(64, round(manifest["width"] * scale)) & ~1
         h = max(64, round(manifest["height"] * scale)) & ~1
-        n_frames = len(list(frames_dir.glob("frame_*.png")))
+        n_frames = expected_n
         duration = n_frames / manifest["fps"]
         post = {
             **scene["post"],
@@ -336,6 +341,8 @@ def main():
     cfg = load_project_defaults(ROOT, Path(a.config) if a.config else None)
     tc = find_toolchain()
     env = runtime_env(tc)
+    # Apply discovered toolchain/Vulkan paths once at startup (thread-safe for --batch)
+    os.environ.update(env)
 
     # Ensure engine_core is built before asset baking, --list-devices, or rendering
     t_build = time.time()

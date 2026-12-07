@@ -214,6 +214,28 @@ SceneDesc loadScene(const std::string& path) {
         sh.startFrame = js.value("start_frame", 0);
         sh.frameCount = js.value("frame_count", 1);
         sh.duration = js.value("duration", 1.f);
+        sh.simTimeScale = std::max(0.f, optFloat(js, "sim_time_scale", 1.f));
+        sh.simPrewarm = std::max(0.f, optFloat(js, "sim_prewarm", 0.f));
+        sh.camClearance = std::max(0.f, optFloat(js, "cam_clearance", 0.f));
+        auto parseRamp = [&](const json& jr) {
+            if (!jr.is_object()) return;
+            SimRampDesc rd;
+            rd.startT = optFloat(jr, "start_t", 0.f);
+            rd.endT = optFloat(jr, "end_t", rd.startT);
+            rd.fromScale = std::max(0.f, optFloat(jr, "from_scale", sh.simTimeScale));
+            rd.toScale = std::max(0.f, optFloat(jr, "to_scale", sh.simTimeScale));
+            sh.simRamps.push_back(rd);
+        };
+        if (js.contains("sim_ramp")) {
+            if (js["sim_ramp"].is_array()) {
+                for (const auto& jr : js["sim_ramp"]) parseRamp(jr);
+            } else {
+                parseRamp(js["sim_ramp"]);
+            }
+        }
+        for (const auto& jr : js.value("sim_ramps", json::array())) parseRamp(jr);
+        std::sort(sh.simRamps.begin(), sh.simRamps.end(),
+                  [](const SimRampDesc& a, const SimRampDesc& b) { return a.startT < b.startT; });
         auto& cam = js["camera"];
         for (auto& k : cam["keys"]) sh.camKeys.push_back({k.value("t", 0.f), v3(k["pos"]), v3(k["target"]), k.value("fov", 50.f)});
         sh.shake = cam.value("shake", 0.f);
@@ -549,6 +571,23 @@ CameraState evalCamera(const ShotDesc& s, float t) {
         c.target += j * s.shake * 0.012f * dist;
     }
     return c;
+}
+
+float evalSimTimeScale(const ShotDesc& s, float tCam) {
+    if (s.simRamps.empty()) return std::max(0.f, s.simTimeScale);
+    float scale = s.simRamps.front().fromScale;
+    for (const SimRampDesc& r : s.simRamps) {
+        if (tCam <= r.startT) break;
+        if (tCam >= r.endT || r.endT <= r.startT + 1e-5f) {
+            scale = r.toScale;
+        } else {
+            float u = glm::clamp((tCam - r.startT) / (r.endT - r.startT), 0.f, 1.f);
+            float sm = u * u * (3.f - 2.f * u);
+            scale = glm::mix(r.fromScale, r.toScale, sm);
+            break;
+        }
+    }
+    return std::max(0.f, scale);
 }
 
 float lightningFlash(const LightingDesc& l, float t) {

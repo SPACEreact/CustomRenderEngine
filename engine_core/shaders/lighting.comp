@@ -34,20 +34,58 @@ vec3 iblDir(vec3 d) {
 vec3 hdriRadiance(vec3 d, float lod) {
     return decodeRGBM(textureLod(hdriSky, equirectUV(iblDir(d), 0.0), lod), F.rimColor.w) * F.hdriParams.y;
 }
-// RGBM is not linear: decode the 4 nearest texels first, then filter (no seams at 4x4 multiplier blocks)
-vec3 hdriRadianceSharp(vec3 d) {
-    ivec2 sz = textureSize(hdriSky, 0);
-    vec2 p = equirectUV(iblDir(d), 0.0) * vec2(sz) - 0.5;
+// RGBM is not linear: decode in linear float space before filtering (no seams at 4x4 multiplier blocks)
+vec3 hdriSampleMip(vec2 uv, int mip) {
+    ivec2 sz = max(textureSize(hdriSky, mip), ivec2(1));
+    vec2 p = uv * vec2(sz) - 0.5;
     ivec2 i0 = ivec2(floor(p));
     vec2 f = p - vec2(i0);
+    vec2 sf = f * f * (3.0 - 2.0 * f);
     vec3 c[4];
     for (int k = 0; k < 4; ++k) {
         ivec2 q = i0 + ivec2(k & 1, k >> 1);
         q.x = (q.x % sz.x + sz.x) % sz.x;
         q.y = clamp(q.y, 0, sz.y - 1);
-        c[k] = decodeRGBM(texelFetch(hdriSky, q, 0), F.rimColor.w);
+        c[k] = decodeRGBM(texelFetch(hdriSky, q, mip), F.rimColor.w);
     }
-    return mix(mix(c[0], c[1], f.x), mix(c[2], c[3], f.x), f.y) * F.hdriParams.y;
+    return mix(mix(c[0], c[1], sf.x), mix(c[2], c[3], sf.x), sf.y);
+}
+vec3 hdriRadianceSharp(vec3 d) {
+    vec2 uv = equirectUV(iblDir(d), 0.0);
+    ivec2 sz = textureSize(hdriSky, 0);
+    vec2 p = uv * vec2(sz) - 0.5;
+    ivec2 i0 = ivec2(floor(p));
+    vec2 f = p - vec2(i0);
+    vec2 f2 = f * f;
+    vec2 f3 = f2 * f;
+    // Uniform cubic B-spline weights (all >= 0, sum = 1: zero ringing around high-HDR sun discs)
+    vec2 w0 = (1.0 - 3.0 * f + 3.0 * f2 - f3) / 6.0;
+    vec2 w1 = (4.0 - 6.0 * f2 + 3.0 * f3) / 6.0;
+    vec2 w2 = (1.0 + 3.0 * f + 3.0 * f2 - 3.0 * f3) / 6.0;
+    vec2 w3 = f3 / 6.0;
+    float wx[4] = float[](w0.x, w1.x, w2.x, w3.x);
+    float wy[4] = float[](w0.y, w1.y, w2.y, w3.y);
+
+    vec3 c0 = vec3(0.0);
+    for (int j = 0; j < 4; ++j) {
+        int qy = clamp(i0.y + j - 1, 0, sz.y - 1);
+        vec3 row = vec3(0.0);
+        for (int i = 0; i < 4; ++i) {
+            int qx = ((i0.x + i - 1) % sz.x + sz.x) % sz.x;
+            row += decodeRGBM(texelFetch(hdriSky, ivec2(qx, qy), 0), F.rimColor.w) * wx[i];
+        }
+        c0 += row * wy[j];
+    }
+    // Smooth magnified near-horizon cloud gaps using float-prefiltered mip 1/2 while keeping sun core crisp
+    float horBand = 1.0 - smoothstep(0.08, 0.36, abs(d.y));
+    float peakC0 = max(c0.r, max(c0.g, c0.b));
+    float sunProtect = 1.0 - smoothstep(6.0, 20.0, peakC0);
+    if (horBand * sunProtect > 0.01) {
+        vec3 c1 = hdriSampleMip(uv, 1);
+        vec3 c2 = hdriSampleMip(uv, 2);
+        c0 = mix(c0, mix(c1, c2, 0.40), horBand * sunProtect * 0.68);
+    }
+    return c0 * F.hdriParams.y;
 }
 vec3 environment(vec3 d, bool direct) {
     if (!hasHdriFile()) return skyColor(d, direct);

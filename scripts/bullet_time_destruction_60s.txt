@@ -1,0 +1,78 @@
+TITLE: Bullet Time Destruction
+LOOK: bullet_time_cinema
+STYLE: cinematic, film grain, letterbox
+AUDIO: epic score, wind, ocean waves
+RESOLUTION: 1280x720
+FPS: 24
+ASSET: galleon = destructible, style=ship, pieces=32
+ASSET: bridge = destructible, style=bridge, pieces=36
+
+SHOT 1 - EXT. STORMY SEA - DAY
+DURATION: 8s
+TIME SCALE: 1.0 -> 0.08 @ 2.4-3.2s
+CLEARANCE: 1.6m
+CAMERA: dolly in on the galleon, medium
+LIGHTING: stormy day
+DENT: galleon bow at 0.8s radius=4.8 depth=0.9
+DESTROY: galleon split midships at 2.0s radius=12.5 impulse=28 splinters=750
+DESTROY: galleon dismast mast at 2.25s radius=9.0 impulse=22 splinters=450
+A single war galleon ploughs through a violent stormy sea. Broadside shells dent the bow in a shower of sparks before a massive explosion splits the midships hull wide open in a fireball and snaps the mainmast as time snaps into slow motion and the camera surges toward the breach.
+
+SHOT 2 - EXT. SHATTERED HULL BREACH - DAY
+DURATION: 11s
+PREWARM: 0.78s
+TIME SCALE: 0.07
+CLEARANCE: 1.8m
+CAMERA: through the hull breach of the galleon, medium
+LIGHTING: stormy day
+DENT: galleon midships at 0.02s radius=5.5 depth=0.95
+DESTROY: galleon split midships at 0.05s radius=13.0 impulse=26 splinters=850
+DESTROY: galleon dismast mast at 0.12s radius=9.0 impulse=22 splinters=450
+DESTROY: galleon breach bow at 0.18s radius=7.5 impulse=20 splinters=350
+Camera glides at normal speed straight through the shattered galleon midships breach over the stormy ocean, surrounded by slow-motion oak planks, hull timbers, flying splinters, glowing embers, and backlit blast smoke.
+
+SHOT 3 - EXT. SNAPPING MAINMAST - DAY
+DURATION: 11s
+PREWARM: 1.05s
+TIME SCALE: 0.07
+CLEARANCE: 1.8m
+CAMERA: mast orbit around the galleon, medium
+LIGHTING: stormy day
+DESTROY: galleon dismast mast at 0.05s radius=10.5 impulse=24 splinters=1100
+DESTROY: galleon split midships at 0.12s radius=11.5 impulse=22 splinters=900
+A sweeping normal-speed camera arc weaves high through the snapping mainmast timbers, broken yards, and backlit torn sails suspended in bullet-time slow motion above dark reflective ocean waves.
+
+SHOT 4 - EXT. ARCHED STONE BRIDGE - GOLDEN HOUR
+DURATION: 12s
+PREWARM: 0.72s
+TIME SCALE: 0.08
+CLEARANCE: 2.4m
+CAMERA: through the collapsing bridge, wide
+LIGHTING: golden hour
+DENT: bridge center_span at 0.02s radius=6.5 depth=0.95
+DESTROY: bridge collapse center_span at 0.05s radius=9.5 impulse=22 splinters=480
+DESTROY: bridge shatter center_span at 0.14s radius=7.5 impulse=26 splinters=320
+Over golden-hour ocean waters, a grand stone arch bridge shatters as its center span collapses into tumbling masonry slabs while anchored stone piers hold firm. The camera flies at normal speed straight through the collapsing bridge deck amidst suspended stone blocks and sun-drenched dust.
+
+SHOT 5 - EXT. LOW WATER SPLASH CORRIDOR - DAY
+DURATION: 10s
+PREWARM: 1.35s
+TIME SCALE: 0.09
+CLEARANCE: 1.8m
+CAMERA: low water splash corridor glide past the galleon, wide
+LIGHTING: stormy day
+DESTROY: galleon split midships at 0.05s radius=12.5 impulse=25 splinters=1300
+DESTROY: galleon dismast mast at 0.12s radius=9.0 impulse=22 splinters=600
+DESTROY: bridge collapse center_span at 0.08s radius=9.0 impulse=22 splinters=700
+Skimming just above the dark stormy waves, the camera glides at normal speed down the splash corridor between the shattered burning galleon and the collapsing harbor stone bridge, weaving through slow-motion falling timbers, masonry slabs, spray, and fiery reflections on the water.
+
+SHOT 6 - EXT. STORMY SEA AFTERMATH - DAY
+DURATION: 8s
+PREWARM: 1.45s
+TIME SCALE: 0.09 -> 1.0 @ 1.8-4.8s
+CLEARANCE: 1.6m
+CAMERA: dolly out from the galleon, wide
+LIGHTING: stormy day
+DESTROY: galleon split midships at 0.05s radius=12.5 impulse=24 splinters=1000
+DESTROY: galleon dismast mast at 0.12s radius=9.5 impulse=20 splinters=600
+As the camera pulls back smoothly over the stormy sea, time accelerates from slow motion back to full speed. Suspended hull chunks and splintered masts crash into the waves, the broken galleon lists, and billowing smoke climbs into volumetric golden god rays.

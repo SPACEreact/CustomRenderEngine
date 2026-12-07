@@ -116,10 +116,16 @@ void main() {
         rough = sqrt(clamp(rough * rough + kernelRough2, 0.002025, 1.0));
     }
 
-    vec2 cur = vCurClip.xy / vCurClip.w;
-    vec2 prev = vPrevClip.xy / vPrevClip.w;
+    vec2 vel = vec2(0.0);
+    if (vCurClip.w > 1e-4 && vPrevClip.w > 0.05) {
+        vec2 cur = vCurClip.xy / vCurClip.w;
+        vec2 prev = vPrevClip.xy / vPrevClip.w;
+        vel = (cur - prev) * 0.5;
+        float vLen = length(vel);
+        if (vLen > 0.25) vel *= 0.25 / vLen;
+    }
     gAlbedo = vec4(max(albedo, vec3(0.0)), clamp(ao, 0.0, 1.0));
     gNormal = vec4(N, rough);
     gEmissive = vec4(max(emissive, vec3(0.0)), metal);
-    gMotion = vec4((cur - prev) * 0.5, clamp(pc.pbrParams.w, 0.0, 1.0), clamp(wet, 0.0, 1.0));
+    gMotion = vec4(vel, clamp(pc.pbrParams.w, 0.0, 1.0), clamp(wet, 0.0, 1.0));
 }

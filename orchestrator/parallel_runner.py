@@ -19,6 +19,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
@@ -298,8 +299,8 @@ def estimate_scene_vram_mb(manifest: dict, scale: float = 1.0, readback_slots: i
     w = max(64, round(manifest.get("width", 960) * scale)) & ~1
     h = max(64, round(manifest.get("height", 540) * scale)) & ~1
     px_scale = (w * h) / (1920.0 * 1080.0)
-    # G-buffer + HDR + bloom + CSM + ocean + readback staging ring
-    rt_mb = 95.0 * px_scale + 16.0 + (w * h * 4 * max(1, readback_slots)) / 1048576.0
+    # G-buffer + HDR + GTAO + VolFog + SSR + bloom + CSM + ocean + readback staging ring
+    rt_mb = 125.0 * px_scale + 20.0 + (w * h * 4 * max(1, readback_slots)) / 1048576.0
     tex_paths = {
         v[k]
         for v in (manifest.get("materials") or {}).values()
@@ -311,9 +312,10 @@ def estimate_scene_vram_mb(manifest: dict, scale: float = 1.0, readback_slots: i
     hdri_mb = 6.0 if manifest.get("hdri") else 0.0
     mesh_mb = sum(10.0 if str(p).lower().endswith((".glb", ".gltf")) else 1.0
                   for p in (manifest.get("meshes") or {}).values())
+    frac_mb = len(manifest.get("fractured_assets") or []) * 10.0
     imp_mb = len(manifest.get("impostors") or []) * 18.0
     hero_mb = len(manifest.get("hero_meshes") or []) * 30.0
-    est = max(180.0, rt_mb + mat_mb + flip_mb + hdri_mb + mesh_mb + imp_mb + hero_mb)
+    est = max(180.0, rt_mb + mat_mb + flip_mb + hdri_mb + mesh_mb + frac_mb + imp_mb + hero_mb)
     if prev_report and prev_report.exists():
         try:
             vr = json.loads(prev_report.read_text(encoding="utf-8"))
@@ -351,8 +353,39 @@ def compute_safe_workers(requested: str | int, est_worker_mb: float, vram_limit_
     return chosen
 
 
+def _partition_contiguous_shots(shot_ranges: list[tuple[int, int]], k: int) -> list[tuple[int, int]]:
+    """Optimal contiguous partition of shots into k non-empty spans minimizing max frames per worker."""
+    n = len(shot_ranges)
+    k = max(1, min(k, n))
+    lengths = [b - a + 1 for a, b in shot_ranges]
+    prefix = [0]
+    for ln in lengths:
+        prefix.append(prefix[-1] + ln)
+
+    INF = 10**18
+    dp = [[INF] * (n + 1) for _ in range(k + 1)]
+    split = [[0] * (n + 1) for _ in range(k + 1)]
+    dp[0][0] = 0
+    for p in range(1, k + 1):
+        for i in range(p, n + 1):
+            for j in range(p - 1, i):
+                cost = max(dp[p - 1][j], prefix[i] - prefix[j])
+                if cost < dp[p][i]:
+                    dp[p][i] = cost
+                    split[p][i] = j
+
+    groups: list[tuple[int, int]] = []
+    idx = n
+    for p in range(k, 0, -1):
+        prev = split[p][idx]
+        groups.append((shot_ranges[prev][0], shot_ranges[idx - 1][1]))
+        idx = prev
+    groups.reverse()
+    return groups
+
+
 def split_frame_chunks(manifest: dict, first_frame: int, last_frame: int, n_workers: int) -> list[tuple[int, int]]:
-    """Split [first_frame, last_frame] into up to n_workers disjoint ranges, preferring shot boundaries."""
+    """Split [first_frame, last_frame] into up to n_workers disjoint ranges, preserving exact shot boundaries."""
     total = last_frame - first_frame + 1
     if n_workers <= 1 or total < 4:
         return [(first_frame, last_frame)]
@@ -364,33 +397,16 @@ def split_frame_chunks(manifest: dict, first_frame: int, last_frame: int, n_work
         s1 = min(last_frame, int(sh["start_frame"]) + int(sh["frame_count"]) - 1)
         if s0 <= s1:
             shot_ranges.append((s0, s1))
+    shot_ranges.sort()
 
-    if len(shot_ranges) >= n_workers:
-        # Pack shots into n_workers balanced buckets (preserving contiguous ranges when possible)
-        # Simple greedy contiguous partition across shots minimizes shot re-init overhead.
-        buckets: list[list[tuple[int, int]]] = [[] for _ in range(n_workers)]
-        loads = [0] * n_workers
-        for sr in sorted(shot_ranges, key=lambda x: -(x[1] - x[0] + 1)):
-            bi = min(range(n_workers), key=lambda i: loads[i])
-            buckets[bi].append(sr)
-            loads[bi] += sr[1] - sr[0] + 1
-        # If every bucket is a single contiguous span, use it; else fall back to uniform split.
-        out: list[tuple[int, int]] = []
-        contiguous_ok = True
-        for b in buckets:
-            if not b:
-                continue
-            b.sort()
-            for j in range(len(b) - 1):
-                if b[j][1] + 1 != b[j + 1][0]:
-                    contiguous_ok = False
-                    break
-            out.append((b[0][0], b[-1][1]))
-        if contiguous_ok and len(out) >= 2:
-            out.sort()
-            return out
+    # Use exact contiguous shot-boundary partitioning whenever there are at least 2 active shots
+    # and they contiguously cover [first_frame, last_frame].
+    if len(shot_ranges) >= 2 and shot_ranges[0][0] == first_frame and shot_ranges[-1][1] == last_frame:
+        contiguous_shots = all(shot_ranges[i][1] + 1 == shot_ranges[i + 1][0] for i in range(len(shot_ranges) - 1))
+        if contiguous_shots:
+            return _partition_contiguous_shots(shot_ranges, min(n_workers, len(shot_ranges)))
 
-    # Balanced frame-range split (engine_core deterministically simulates from shot start to firstFrame)
+    # Single-shot fallback: balanced frame-range split (engine_core deterministically pre-rolls from shot start)
     k = min(n_workers, total // 2)
     chunks: list[tuple[int, int]] = []
     base, rem = divmod(total, k)
@@ -450,6 +466,49 @@ def _merge_cull_stats(worker_dirs: list[Path], out_dir: Path) -> None:
     (out_dir / "cull_stats.json").write_text(json.dumps(merged, indent=2), encoding="utf-8")
 
 
+def _merge_destruction_stats(worker_dirs: list[Path], out_dir: Path) -> None:
+    docs = []
+    for wd in worker_dirs:
+        p = wd / "destruction_stats.json"
+        if p.exists():
+            docs.append(json.loads(p.read_text(encoding="utf-8")))
+    if not docs:
+        return
+    by_shot: dict[str, dict] = {}
+    order: list[str] = []
+    for d in docs:
+        for sh in d.get("shots") or []:
+            sid = str(sh.get("shot_id") or sh.get("id") or "")
+            if sid not in by_shot:
+                by_shot[sid] = copy.deepcopy(sh)
+                by_shot[sid]["frames"] = list(sh.get("frames") or [])
+                order.append(sid)
+            else:
+                seen = {int(f.get("frame", -1)) for f in by_shot[sid]["frames"]}
+                for f in sh.get("frames") or []:
+                    if int(f.get("frame", -1)) not in seen:
+                        by_shot[sid]["frames"].append(f)
+                        seen.add(int(f.get("frame", -1)))
+    merged_shots = []
+    for sid in order:
+        sh = by_shot[sid]
+        sh["frames"].sort(key=lambda f: int(f.get("frame", 0)))
+        merged_shots.append(sh)
+    merged = {"version": docs[0].get("version", 1), "shots": merged_shots}
+    (out_dir / "destruction_stats.json").write_text(json.dumps(merged, indent=2), encoding="utf-8")
+
+
+def _adjust_worker_threads(cmd: list[str], n_workers: int) -> list[str]:
+    """Avoid CPU thread oversubscription when multiple engine_core processes run in parallel."""
+    out = list(cmd)
+    for idx in range(len(out) - 1):
+        if out[idx] == "--writer-threads" and out[idx + 1] == "0":
+            per = max(2, min(4, (os.cpu_count() or 6) // (2 * n_workers)))
+            out[idx + 1] = str(per)
+            break
+    return out
+
+
 def run_parallel_render(
     exe: Path,
     manifest: dict,
@@ -480,32 +539,57 @@ def run_parallel_render(
         rp = out_dir / "vram_report.json"
         return json.loads(rp.read_text(encoding="utf-8")) if rp.exists() else None
 
+    # Sanity invariant: chunks must be disjoint and cover [first_frame, last_frame] with zero gaps
+    assert chunks[0][0] == first_frame and chunks[-1][1] == last_frame
+    assert all(chunks[i][1] + 1 == chunks[i + 1][0] for i in range(len(chunks) - 1))
+
     # Multi-worker parallel render: enforce per-worker cap so sum + WDDM overhead stays < 3.0 GB
     combined_cap_mb = min(vram_limit_gb * 1024.0, COMBINED_TARGET_CAP_MB)
     per_worker_gb = max(0.5, (combined_cap_mb - WDDM_DRIVER_OVERHEAD_MB * len(chunks)) / (len(chunks) * 1024.0))
+    worker_base = _adjust_worker_threads(base_cmd, len(chunks))
     log(f"[parallel] launching {len(chunks)} GPU workers: "
         + ", ".join(f"w{i}=[{a}:{b}]" for i, (a, b) in enumerate(chunks))
         + f" (per-worker limit {per_worker_gb:.2f} GB, combined cap {combined_cap_mb / 1024.0:.2f} GB)")
 
     worker_dirs: list[Path] = []
     procs: list[tuple[int, subprocess.Popen]] = []
+    log_lock = threading.Lock()
+    readers: list[threading.Thread] = []
+
+    def _drain(idx: int, pipe):
+        try:
+            for line in iter(pipe.readline, ""):
+                txt = line.rstrip("\r\n")
+                if txt:
+                    with log_lock:
+                        log(f"[w{idx}] {txt}")
+        finally:
+            try:
+                pipe.close()
+            except OSError:
+                pass
+
     try:
         for i, (a, b) in enumerate(chunks):
             wd = out_dir / f"_worker_{i}"
             wd.mkdir(parents=True, exist_ok=True)
             worker_dirs.append(wd)
-            cmd = list(base_cmd) + ["--frames", f"{a}:{b}",
-                                    "--vram-limit", f"{per_worker_gb:.3f}",
-                                    "--report-dir", str(wd)]
-            procs.append((i, subprocess.Popen(cmd, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)))
+            cmd = list(worker_base) + ["--frames", f"{a}:{b}",
+                                       "--vram-limit", f"{per_worker_gb:.3f}",
+                                       "--report-dir", str(wd)]
+            p = subprocess.Popen(cmd, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1)
+            procs.append((i, p))
+            t = threading.Thread(target=_drain, args=(i, p.stdout), daemon=True)
+            t.start()
+            readers.append(t)
 
         failed = None
         for i, p in procs:
-            out_txt, _ = p.communicate()
-            for line in (out_txt or "").splitlines():
-                log(f"[w{i}] {line}")
-            if p.returncode != 0 and failed is None:
-                failed = (i, p.returncode)
+            rc = p.wait()
+            if rc != 0 and failed is None:
+                failed = (i, rc)
+        for t in readers:
+            t.join(timeout=5.0)
         if failed is not None:
             raise SystemExit(f"parallel GPU worker w{failed[0]} failed with exit code {failed[1]}")
     except BaseException:
@@ -520,6 +604,7 @@ def run_parallel_render(
         if rp.exists():
             reports.append(json.loads(rp.read_text(encoding="utf-8")))
     _merge_cull_stats(worker_dirs, out_dir)
+    _merge_destruction_stats(worker_dirs, out_dir)
     merged = None
     if reports:
         merged = _merge_vram_reports(reports, limit_mb=vram_limit_gb * 1024.0, workers=len(chunks))

@@ -222,11 +222,35 @@ struct DebrisPhysics::Impl {
     std::vector<DestructibleBodyRuntime> bodies;
     std::vector<ImpactRuntime> impacts;
     std::mt19937 fracRng{1337u};
+    std::vector<glm::vec3> camCorridor;
+    float camClearance = 0.f;
 
     ~Impl() {
         if (sys) sys->SetContactListener(nullptr);
     }
 };
+
+static glm::vec3 closestOnPolyline(const glm::vec3& pt, const std::vector<glm::vec3>& poly) {
+    if (poly.empty()) return glm::vec3(1e6f);
+    if (poly.size() == 1) return poly[0];
+    glm::vec3 best = poly[0];
+    float bestD2 = 1e30f;
+    for (size_t i = 0; i + 1 < poly.size(); ++i) {
+        glm::vec3 a = poly[i], ab = poly[i + 1] - a;
+        float len2 = glm::dot(ab, ab);
+        float u = len2 > 1e-8f ? std::clamp(glm::dot(pt - a, ab) / len2, 0.f, 1.f) : 0.f;
+        glm::vec3 q = a + ab * u;
+        glm::vec3 d = pt - q;
+        float d2 = glm::dot(d, d);
+        if (d2 < bestD2) { bestD2 = d2; best = q; }
+    }
+    return best;
+}
+
+static float smooth01(float x) {
+    float u = std::clamp(x, 0.f, 1.f);
+    return u * u * (3.f - 2.f * u);
+}
 
 DebrisPhysics::DebrisPhysics() : m(std::make_unique<Impl>()) { joltInit(); }
 DebrisPhysics::~DebrisPhysics() = default;
@@ -249,6 +273,8 @@ void DebrisPhysics::resetWithDestruction(const DebrisDesc& d, glm::vec3 debrisMi
     m->shapes.clear();
     m->bodies.clear();
     m->impacts.clear();
+    m->camCorridor.clear();
+    m->camClearance = 0.f;
     m->hasGround = false;
     m->nActive = 0;
     m->meshMin = debrisMin;
@@ -331,6 +357,7 @@ void DebrisPhysics::resetWithDestruction(const DebrisDesc& d, glm::vec3 debrisMi
             bs.mAngularDamping = 0.05f;
             bs.mFriction = 0.6f;
             bs.mRestitution = 0.25f;
+            bs.mAllowSleeping = false;
             bs.mOverrideMassProperties = EOverrideMassProperties::CalculateInertia;
             bs.mMassPropertiesOverride.mMass = 450.f * 8.f * h.x * h.y * h.z * p.scale * p.scale * p.scale + 0.05f;
             p.id = bi.CreateBody(bs)->GetID();
@@ -407,14 +434,28 @@ void DebrisPhysics::resetWithDestruction(const DebrisDesc& d, glm::vec3 debrisMi
     if (totalChunks > 0 || m->hasGround) m->sys->OptimizeBroadPhase();
 }
 
+void DebrisPhysics::setCameraCorridor(const std::vector<glm::vec3>& corridorPts, float clearanceRadius) {
+    m->camCorridor = corridorPts;
+    m->camClearance = std::max(0.f, clearanceRadius);
+}
+
+void DebrisPhysics::syncPrevTransforms() {
+    for (Piece& p : m->pieces) p.prev = p.model;
+    for (DestructibleBodyRuntime& br : m->bodies) {
+        br.prevParent = br.curParent;
+        for (ChunkRuntime& cr : br.chunks) cr.prev = cr.model;
+    }
+}
+
 void DebrisPhysics::step(float t, float dt, const std::vector<HullCollider>& hulls,
                          const std::function<float(float, float)>& water) {
-    stepAll(t, dt, hulls, {}, water, true);
+    stepAll(t, dt, hulls, {}, water, true, false);
 }
 
 void DebrisPhysics::stepAll(float t, float dt, const std::vector<HullCollider>& hulls,
                             const std::vector<glm::mat4>& destructibleParents,
-                            const std::function<float(float, float)>& water, bool oceanEnabled) {
+                            const std::function<float(float, float)>& water, bool oceanEnabled,
+                            bool isPrewarm, glm::vec3 camPos, glm::vec3 camFwd) {
     if (!m->sys) return;
     dt = std::max(dt, 1e-4f);
     BodyInterface& bi = m->sys->GetBodyInterface();
@@ -470,6 +511,7 @@ void DebrisPhysics::stepAll(float t, float dt, const std::vector<HullCollider>& 
         bs.mAngularDamping = 0.06f;
         bs.mFriction = 0.65f;
         bs.mRestitution = 0.22f;
+        bs.mAllowSleeping = false;
         bs.mOverrideMassProperties = EOverrideMassProperties::CalculateInertia;
         bs.mMassPropertiesOverride.mMass = cr.mass;
         Body* b = bi.CreateBody(bs);
@@ -708,6 +750,7 @@ void DebrisPhysics::stepAll(float t, float dt, const std::vector<HullCollider>& 
                         bs.mAngularDamping = 0.08f;
                         bs.mFriction = 0.65f;
                         bs.mRestitution = 0.18f;
+                        bs.mAllowSleeping = false;
                         bs.mOverrideMassProperties = EOverrideMassProperties::CalculateInertia;
                         bs.mMassPropertiesOverride.mMass = std::clamp(sumMass, 20.f, 80000.f);
                         Body* ib = bi.CreateBody(bs);
@@ -820,10 +863,71 @@ void DebrisPhysics::stepAll(float t, float dt, const std::vector<HullCollider>& 
         }
     }
 
-    // 7. Step Jolt simulation (2 collision substeps)
-    if (m->nActive > 0) m->sys->Update(dt, 2, m->temp.get(), m->jobs.get());
+    // 6b. Prewarm camera-corridor carving: steer airborne chunks & splinters radially out of the fly-through tunnel
+    //     BEFORE slow-mo opens, so debris hovers thrillingly around the lens without popping or clipping.
+    if (isPrewarm && m->camClearance > 0.f && !m->camCorridor.empty()) {
+        auto steerClear = [&](BodyID id, float bodyRadius, float idxSeed) {
+            RVec3 rp = bi.GetPosition(id);
+            glm::vec3 wp((float)rp.GetX(), (float)rp.GetY(), (float)rp.GetZ());
+            glm::vec3 q = closestOnPolyline(wp, m->camCorridor);
+            glm::vec3 diff = wp - q;
+            float dist = glm::length(diff);
+            float req = m->camClearance + bodyRadius * 0.55f;
+            if (dist >= req) return;
+            glm::vec3 dir = dist > 1e-3f ? (diff / dist)
+                                         : glm::normalize(glm::vec3(std::cos(idxSeed), 0.35f, std::sin(idxSeed)));
+            float push = (req - dist) * 0.35f;
+            glm::vec3 np = wp + dir * push;
+            bi.SetPositionAndRotation(id, RVec3(np.x, np.y, np.z), bi.GetRotation(id), EActivation::Activate);
+            glm::vec3 v = toG(bi.GetLinearVelocity(id));
+            float vn = glm::dot(v, dir);
+            if (vn < 3.5f) bi.SetLinearVelocity(id, toJ(v + dir * (3.5f - vn) * 0.65f));
+        };
+        for (size_t i = 0; i < m->pieces.size(); ++i)
+            if (m->pieces[i].added) steerClear(m->pieces[i].id, 0.35f * m->pieces[i].scale, (float)i * 1.618f);
+        for (const DestructibleBodyRuntime& br : m->bodies) {
+            for (size_t i = 0; i < br.chunks.size(); ++i)
+                if (br.chunks[i].detached && br.chunks[i].inWorld && br.chunks[i].islandIdx < 0)
+                    steerClear(br.chunks[i].bodyId, br.chunks[i].radius, (float)i * 2.399f);
+            for (size_t i = 0; i < br.islands.size(); ++i)
+                if (br.islands[i].active)
+                    steerClear(br.islands[i].bodyId, br.islands[i].radius, (float)i * 3.141f);
+        }
+    }
 
-    // 8. Extract render transforms for splinters
+    // 7. Step Jolt simulation (single substep for ultra-slow-mo dt so chunks glide smoothly with zero jitter)
+    int colSteps = dt > 0.015f ? 2 : 1;
+    if (m->nActive > 0) m->sys->Update(dt, colSteps, m->temp.get(), m->jobs.get());
+
+    // 7b. Live near-lens safety guard for large dynamic chunks/islands (prevents backface clipping into near-plane)
+    if (!isPrewarm && m->camClearance > 0.f && glm::length(camPos) < 1e5f) {
+        glm::vec3 fwd = glm::dot(camFwd, camFwd) > 1e-6f ? glm::normalize(camFwd) : glm::vec3(0, 0, 1);
+        auto guardBody = [&](BodyID id, float bodyRadius, float idxSeed) {
+            RVec3 rp = bi.GetPosition(id);
+            glm::vec3 wp((float)rp.GetX(), (float)rp.GetY(), (float)rp.GetZ());
+            float minR = std::max(1.1f, bodyRadius * 0.52f + 0.55f);
+            glm::vec3 rel = wp - camPos;
+            float dist = glm::length(rel);
+            if (dist >= minR) return;
+            glm::vec3 lat = rel - fwd * glm::dot(rel, fwd);
+            glm::vec3 dir = glm::length(lat) > 1e-3f ? glm::normalize(lat)
+                                                     : glm::normalize(glm::cross(fwd, glm::vec3(0, 1, 0)) * (std::sin(idxSeed) >= 0.f ? 1.f : -1.f));
+            glm::vec3 np = camPos + fwd * glm::dot(rel, fwd) + dir * minR;
+            bi.SetPositionAndRotation(id, RVec3(np.x, np.y, np.z), bi.GetRotation(id), EActivation::Activate);
+        };
+        for (const DestructibleBodyRuntime& br : m->bodies) {
+            for (size_t i = 0; i < br.chunks.size(); ++i)
+                if (br.chunks[i].detached && br.chunks[i].inWorld && br.chunks[i].islandIdx < 0)
+                    guardBody(br.chunks[i].bodyId, br.chunks[i].radius, (float)i * 2.399f);
+            for (size_t i = 0; i < br.islands.size(); ++i)
+                if (br.islands[i].active)
+                    guardBody(br.islands[i].bodyId, br.islands[i].radius, (float)i * 3.141f);
+        }
+    }
+
+    // 8. Extract render transforms for splinters (with smooth near-lens scale taper when camClearance > 0)
+    const bool taperSplinters = !isPrewarm && m->camClearance > 0.f && glm::length(camPos) < 1e5f;
+    const float spHi = std::max(0.95f, m->camClearance * 0.78f), spLo = 0.45f;
     for (Piece& p : m->pieces) {
         p.prev = p.model;
         if (!p.added) {
@@ -833,9 +937,17 @@ void DebrisPhysics::stepAll(float t, float dt, const std::vector<HullCollider>& 
         RVec3 pos;
         Quat q;
         bi.GetPositionAndRotation(p.id, pos, q);
-        glm::mat4 M = glm::translate(glm::mat4(1.f), glm::vec3((float)pos.GetX(), (float)pos.GetY(), (float)pos.GetZ())) *
-                      glm::mat4_cast(glm::quat(q.GetW(), q.GetX(), q.GetY(), q.GetZ())) *
-                      glm::scale(glm::mat4(1.f), glm::vec3(p.scale));
+        glm::vec3 wp((float)pos.GetX(), (float)pos.GetY(), (float)pos.GetZ());
+        float visSc = p.scale;
+        if (taperSplinters) {
+            float d = glm::length(wp - camPos);
+            if (d < spHi) visSc *= smooth01((d - spLo) / std::max(spHi - spLo, 0.05f));
+        }
+        glm::mat4 M = visSc > 1e-4f
+                          ? (glm::translate(glm::mat4(1.f), wp) *
+                             glm::mat4_cast(glm::quat(q.GetW(), q.GetX(), q.GetY(), q.GetZ())) *
+                             glm::scale(glm::mat4(1.f), glm::vec3(visSc)))
+                          : glm::mat4(0.f);
         if (p.prev[3][3] == 0.f) p.prev = M;
         p.model = M;
     }

@@ -245,7 +245,7 @@ class SceneBuilder:
             self.log(f"  {mid:12s} mesh={mesh}  material={mat['preset']}" + ("  [destructible]" if is_dest else ""))
 
         frame, t_global = 0, 0.0
-        events = {"thunder": [], "impacts": [], "overlays": []}
+        events = {"thunder": [], "impacts": [], "overlays": [], "slowmo_windows": [], "slowmo_transitions": []}
         for idx, shot in enumerate(scene["shots"]):
             n = max(1, round(shot["duration"] * fps))
             built = self._shot(shot, idx, manifest, frame, n, fps, t_global, events)
@@ -256,6 +256,56 @@ class SceneBuilder:
         manifest["duration"] = t_global
         self.assets.save()
         return {"manifest": manifest, "events": events}
+
+    # ------------------------------------------------------------- sim timing
+    @staticmethod
+    def _eval_sim_scale(s: dict, t_cam: float) -> float:
+        ramps = s.get("sim_ramps") or []
+        if not ramps:
+            return max(0.0, float(s.get("sim_time_scale", 1.0)))
+        scale = float(ramps[0]["from_scale"])
+        for r in ramps:
+            st, et = float(r["start_t"]), float(r["end_t"])
+            if t_cam <= st:
+                break
+            if t_cam >= et or et <= st + 1e-5:
+                scale = float(r["to_scale"])
+            else:
+                u = max(0.0, min(1.0, (t_cam - st) / (et - st)))
+                sm = u * u * (3.0 - 2.0 * u)
+                scale = float(r["from_scale"]) * (1.0 - sm) + float(r["to_scale"]) * sm
+                break
+        return max(0.0, scale)
+
+    @classmethod
+    def _sim_time_at(cls, s: dict, t_cam: float) -> float:
+        pre = max(0.0, float(s.get("sim_prewarm", 0.0)))
+        if t_cam <= 0.0:
+            return pre
+        if not (s.get("sim_ramps") or []):
+            return pre + t_cam * max(0.0, float(s.get("sim_time_scale", 1.0)))
+        steps = 120
+        dt = t_cam / steps
+        acc = pre
+        for i in range(steps):
+            acc += cls._eval_sim_scale(s, (i + 0.5) * dt) * dt
+        return acc
+
+    @classmethod
+    def _cam_time_for_sim(cls, s: dict, t_sim: float, dur: float) -> float:
+        pre = max(0.0, float(s.get("sim_prewarm", 0.0)))
+        if t_sim <= pre:
+            return 0.05
+        steps = 200
+        dt = dur / steps
+        acc = pre
+        for i in range(steps):
+            nxt = acc + cls._eval_sim_scale(s, (i + 0.5) * dt) * dt
+            if nxt >= t_sim:
+                frac = (t_sim - acc) / max(nxt - acc, 1e-6)
+                return min(dur - 0.05, (i + frac) * dt)
+            acc = nxt
+        return dur * 0.5
 
     # ------------------------------------------------------------------- shots
     def _shot(self, s, idx, manifest, start, n, fps, t0, events):
@@ -270,6 +320,7 @@ class SceneBuilder:
         sail = np.zeros(3)   # fleet velocity (m/s); the camera and the battle effects travel with the fleet
         hero_pos = np.zeros(3)
         centers = 0
+        has_galleon_and_bridge = ({e["asset"] for e in s["elements"]} >= {"galleon", "bridge"})
         island = ocean and any(e["asset"] in (LAND - {"bridge"}) for e in s["elements"])
         land_y = 1.4 if island else 0.0
 
@@ -316,8 +367,12 @@ class SceneBuilder:
                         fleet.append((pos, inst[-1]))
                     placed[aid] = (np.array([0.0, 0, 30.0]), height)
                 else:
-                    pos = np.array([0.0, 0.0, 0.0]) if centers == 0 else np.array([30.0 * centers, 0, 25.0])
-                    inst.append(trs(pos, 0.25, 1.0))
+                    if has_galleon_and_bridge:
+                        pos = np.array([12.5, 0.0, -4.0])
+                        inst.append(trs(pos, 0.22, 1.0))
+                    else:
+                        pos = np.array([0.0, 0.0, 0.0]) if centers == 0 else np.array([30.0 * centers, 0, 25.0])
+                        inst.append(trs(pos, 0.25, 1.0))
                     fleet.append((pos, inst[-1]))
                     if centers == 0:
                         hero_pos = pos.copy()
@@ -358,13 +413,17 @@ class SceneBuilder:
                 r = 0.0 if centers == 0 else 16.0 + 4 * centers
                 pos = np.array([math.sin(ang) * r, 0.0, math.cos(ang) * r])
                 if gen == "bridge":
-                    pos[1] = -0.35 if ocean else -float(lo[1])
+                    if has_galleon_and_bridge:
+                        pos = np.array([-23.0, -0.35 if ocean else -float(lo[1]), 9.0])
+                    else:
+                        pos[1] = -0.35 if ocean else -float(lo[1])
                 elif gen in LAND:
                     pos[1] = land_y if r == 0 else 0.0
                 elif ocean:
                     pos[1] = -0.5 if gen == "ship" else 0.0
                     bob = gen != "ship"
-                yaw = 0.0 if gen in ("lighthouse", "bridge", "wall") else rng.uniform(0, 6.28)
+                yaw = (0.42 if (gen == "bridge" and has_galleon_and_bridge) else
+                       0.0 if gen in ("lighthouse", "bridge", "wall") else rng.uniform(0, 6.28))
                 inst.append(trs(pos, yaw, 1.0))
                 if centers == 0:
                     hero_pos = pos.copy()
@@ -416,12 +475,32 @@ class SceneBuilder:
         # --------------------------------------------------------------- camera
         subj = s["camera"]["subject"]
         spos, sh = placed[subj] if subj in placed else (hero_pos, 10.0)
-        camera = self._camera(s["camera"], np.array(spos, float), max(float(sh), 3.0), dur, rng, ocean, subject=subj)
-        for k in camera["keys"]:   # keep the framing: the camera rides along with the sailing fleet
-            k["pos"] = [round(float(a + b * k["t"]), 3) for a, b in zip(k["pos"], sail)]
-            k["target"] = [round(float(a + b * k["t"]), 3) for a, b in zip(k["target"], sail)]
+        sim_scale = float(s.get("sim_time_scale", 1.0))
+        sim_prewarm = float(s.get("sim_prewarm", 0.0))
+        cam_clearance = float(s.get("cam_clearance", 0.0))
+        sim_ramps = list(s.get("sim_ramps") or [])
+        is_bullet_time = sim_scale < 0.5 or bool(sim_ramps) or sim_prewarm > 0.0
+        camera = self._camera(s["camera"], np.array(spos, float), max(float(sh), 3.0), dur, rng, ocean,
+                              subject=subj, bullet_time=is_bullet_time, has_corridor=has_galleon_and_bridge)
+        for k in camera["keys"]:   # keep the framing: the camera rides along with the sailing fleet in sim time
+            st_k = self._sim_time_at(s, k["t"])
+            k["pos"] = [round(float(a + b * st_k), 3) for a, b in zip(k["pos"], sail)]
+            k["target"] = [round(float(a + b * st_k), 3) for a, b in zip(k["target"], sail)]
         self._sail = sail
         self._cam_keys = camera["keys"]
+        # Record bullet-time audio windows and time-warp transition cues (in global real camera time)
+        if sim_ramps:
+            for r in sim_ramps:
+                if r["from_scale"] > 0.45 >= r["to_scale"]:
+                    events["slowmo_transitions"].append({"t": round(t0 + float(r["start_t"]), 3), "kind": "enter"})
+                    events["slowmo_windows"].append({"start": round(t0 + float(r["start_t"]), 3),
+                                                     "end": round(t0 + dur, 3), "scale": float(r["to_scale"])})
+                elif r["from_scale"] <= 0.45 < r["to_scale"]:
+                    events["slowmo_windows"].append({"start": round(t0, 3),
+                                                     "end": round(t0 + float(r["end_t"]), 3), "scale": float(r["from_scale"])})
+                    events["slowmo_transitions"].append({"t": round(t0 + float(r["start_t"]), 3), "kind": "exit"})
+        elif sim_scale <= 0.45:
+            events["slowmo_windows"].append({"start": round(t0, 3), "end": round(t0 + dur, 3), "scale": sim_scale})
         for e in scatters:
             self._scatter_impostors(e, manifest, hero_pos, camera["keys"], idx)
 
@@ -513,7 +592,10 @@ class SceneBuilder:
         if s["overlay_text"]:
             events["overlays"].append({"text": s["overlay_text"], "start": round(t0 + 0.4, 3),
                                        "end": round(t0 + min(dur - 0.2, 3.4), 3)})
-        return {"id": s["id"], "start_frame": start, "frame_count": n, "duration": dur, "camera": camera,
+        return {"id": s["id"], "start_frame": start, "frame_count": n, "duration": dur,
+                "sim_time_scale": round(sim_scale, 4), "sim_prewarm": round(sim_prewarm, 4),
+                "cam_clearance": round(cam_clearance, 3), "sim_ramps": sim_ramps,
+                "camera": camera,
                 "lighting": lighting, "draws": draws, "destructibles": destructibles,
                 "fracture_impacts": fracture_impacts, "deformations": deformations,
                 "ocean": ocean_cfg, "debris": debris, "volumes": volumes,
@@ -587,7 +669,8 @@ class SceneBuilder:
         self.log(f"  {aid}: {m} impostor instances, clearing {clear:.0f} m, field radius {r_max:.0f} m")
 
     # ------------------------------------------------------------------ camera
-    def _camera(self, c, spos, height, dur, rng, ocean, subject: str = ""):
+    def _camera(self, c, spos, height, dur, rng, ocean, subject: str = "",
+                bullet_time: bool = False, has_corridor: bool = False):
         dist_f, fov = FRAMING[c["framing"]]
         D = height * dist_f
         focus = spos + [0, height * 0.45, 0]
@@ -601,16 +684,88 @@ class SceneBuilder:
 
         def at(azimuth, dist, h):
             return focus + np.array([math.sin(azimuth) * dist, 0, math.cos(azimuth) * dist]) + [0, h, 0]
+
+        def rot_y(pt, yaw_rad):
+            cy, sy = math.cos(yaw_rad), math.sin(yaw_rad)
+            return np.array([pt[0] * cy + pt[2] * sy, pt[1], -pt[0] * sy + pt[2] * cy], float)
+
         move = c["move"]
-        keys = []
-        if move == "orbit":
+        if move == "through_debris":
+            move = "through_breach" if subject == "galleon" else ("through_bridge" if subject == "bridge" else "through_breach")
+
+        keys = []  # tuples of (u, pos, target) or (u, pos, target, fov_override)
+        if move == "through_breach":
+            ship_yaw = 0.25 if subject == "galleon" else 0.0
+            pts = [
+                (0.00, ( 24.5, 7.2,  11.5), (  1.5, 4.8,   0.0), 48.0),
+                (0.17, ( 15.0, 6.6,   6.2), ( -1.5, 4.7,  -1.8), 50.0),
+                (0.35, (  6.4, 6.5,   2.4), ( -7.5, 4.9,  -5.0), 54.0),
+                (0.53, ( -1.0, 6.8,  -1.0), (-14.5, 5.1,  -9.0), 56.0),
+                (0.71, ( -9.8, 7.2,  -5.5), (-20.0, 5.4, -12.5), 54.0),
+                (0.87, (-18.5, 7.8, -11.0), ( -2.5, 5.4,  -0.5), 50.0),
+                (1.00, (-24.5, 8.6, -15.0), (  0.0, 5.6,   0.0), 48.0),
+            ]
+            for u, lp, lt, fv in pts:
+                keys.append((u, spos + rot_y(lp, ship_yaw), spos + rot_y(lt, ship_yaw), fv))
+        elif move == "mast_orbit":
+            for k in range(7):
+                u = k / 6.0
+                a = math.pi * 0.22 + u * math.pi * 0.94
+                rad = 22.0 - 8.5 * math.sin(u * math.pi) + 2.2 * math.cos(u * math.pi * 2.0)
+                yy = 14.0 + 3.6 * math.sin(u * math.pi * 1.5 - 0.35) - 2.8 * u
+                p = spos + np.array([math.sin(a) * rad, yy, math.cos(a) * rad])
+                tgt = spos + np.array([-math.sin(a) * 2.5, 11.2 - 3.4 * u, -math.cos(a) * 2.5])
+                keys.append((u, p, tgt, 48.0 + 4.5 * math.sin(u * math.pi)))
+        elif move == "through_bridge":
+            pts = [
+                (0.00, (-18.5, 9.6,  21.5), (  0.0, 6.4,   0.0), 50.0),
+                (0.18, ( -9.2, 8.4,  13.2), (  0.5, 6.0,  -1.5), 52.0),
+                (0.36, ( -2.4, 7.2,   5.6), (  2.0, 5.6,  -6.5), 55.0),
+                (0.54, (  0.6, 6.2,   0.0), (  6.5, 5.4, -14.0), 56.0),
+                (0.72, (  4.8, 5.8,  -6.8), ( 12.0, 5.6, -18.5), 54.0),
+                (0.88, ( 12.8, 6.8, -14.8), (  0.0, 6.2,   0.0), 50.0),
+                (1.00, ( 20.5, 8.2, -19.8), (  0.0, 6.0,   0.0), 48.0),
+            ]
+            for u, lp, lt, fv in pts:
+                keys.append((u, spos + np.array(lp, float), spos + np.array(lt, float), fv))
+        elif move == "low_debris_glide":
+            base = np.zeros(3) if has_corridor else spos
+            pts = [
+                (0.00, ( -5.5, 3.6,  33.0), (  2.0, 4.8,   4.0), 52.0),
+                (0.17, ( -3.0, 2.9,  22.5), (  4.0, 4.4,  -2.0), 54.0),
+                (0.34, ( -0.5, 2.6,  12.0), (  5.5, 4.2, -10.0), 56.0),
+                (0.51, (  2.5, 3.1,   1.5), (  3.0, 4.6, -18.0), 56.0),
+                (0.68, (  1.2, 2.8,  -9.0), ( -1.5, 4.8, -26.0), 54.0),
+                (0.85, ( -2.5, 3.5, -19.5), (  2.0, 5.5,  -4.0), 52.0),
+                (1.00, ( -6.0, 4.4, -29.0), (  6.0, 6.2,  -4.0), 50.0),
+            ]
+            for u, lp, lt, fv in pts:
+                keys.append((u, base + np.array(lp, float), base + np.array(lt, float), fv))
+        elif move == "orbit":
             for k in range(6):
                 u = k / 5
                 keys.append((u, at(az + u * 1.3, D, height * 0.15), focus))
         elif move == "dolly_in":
-            keys = [(0, at(az, D * 1.35, height * 0.1), focus), (1, at(az, D * 0.85, height * 0.05), focus)]
+            if bullet_time and subject == "galleon":
+                keys = [
+                    (0.00, at(az - 0.12, D * 1.18, height * 0.10), focus + [0, 0.8, 0], 46.0),
+                    (0.35, at(az - 0.04, D * 0.96, height * 0.04), focus + [0, 0.2, 0], 48.0),
+                    (0.70, at(az + 0.06, D * 0.62, -height * 0.06), focus + [0, -0.4, 0], 52.0),
+                    (1.00, at(az + 0.14, D * 0.44, -height * 0.10), focus + [0, -0.6, 0], 54.0),
+                ]
+            else:
+                keys = [(0, at(az, D * 1.35, height * 0.1), focus), (1, at(az, D * 0.85, height * 0.05), focus)]
         elif move == "dolly_out":
-            keys = [(0, at(az, D * 0.8, height * 0.05), focus), (1, at(az, D * 1.4, height * 0.15), focus)]
+            if bullet_time and subject == "galleon":
+                base_d = height * 1.38
+                keys = [
+                    (0.00, at(az + 0.10, base_d * 0.52, -height * 0.08), focus + [0, -0.4, 0], 50.0),
+                    (0.35, at(az + 0.02, base_d * 0.74, height * 0.00), focus + [0, 0.0, 0], 48.0),
+                    (0.70, at(az - 0.10, base_d * 0.98, height * 0.08), focus + [0, 0.4, 0], 46.0),
+                    (1.00, at(az - 0.22, base_d * 1.22, height * 0.16), focus + [0, 0.8, 0], 45.0),
+                ]
+            else:
+                keys = [(0, at(az, D * 0.8, height * 0.05), focus), (1, at(az, D * 1.4, height * 0.15), focus)]
         elif move == "crane_up":
             keys = [(0, at(az, D * 0.9, -height * 0.3), focus + [0, -height * 0.15, 0]),
                     (1, at(az + 0.2, D * 1.15, height * 1.1), focus)]
@@ -650,11 +805,13 @@ class SceneBuilder:
         else:
             keys = [(0, at(az, D, height * 0.05), focus), (1, at(az, D, height * 0.05), focus)]
         out = []
-        for u, p, tgt in keys:
+        for item in keys:
+            u, p, tgt = item[0], item[1], item[2]
+            kfov = float(item[3]) if len(item) > 3 else fov
             p = np.array(p, float)
             p[1] = max(p[1], min_y)
             out.append({"t": round(u * dur, 4), "pos": [round(float(x), 3) for x in p],
-                        "target": [round(float(x), 3) for x in np.array(tgt, float)], "fov": fov})
+                        "target": [round(float(x), 3) for x in np.array(tgt, float)], "fov": round(kfov, 2)})
         return {"keys": out, "shake": max(c["shake"], 0.7 if move == "through_fleet" else 0.0),
                 "seed": int(rng.integers(1, 1 << 30))}
 
@@ -773,19 +930,22 @@ class SceneBuilder:
                 })
             lights.append({"pos": wo, "color": [1.0, 0.54, 0.20], "intensity": 900.0 if kind == "dent" else 1650.0,
                            "radius": 95.0, "flicker": 0.3, "start_time": round(te, 3), "beacon": False, "decay": 3.4})
-            events["impacts"].append(round(t0 + te, 3))
+            t_audio = self._cam_time_for_sim(s, te, dur)
+            events["impacts"].append(round(t0 + t_audio, 3))
 
         if emitters:
-            any_stone = any(self.fractured_info.get(ev["target"], {}).get("style") in ("bridge", "stone", "masonry")
+            all_stone = all(self.fractured_info.get(ev["target"], {}).get("style") in ("bridge", "stone", "masonry")
                             for ev in s.get("destruction_events") or [])
-            did = "debris_stone" if (any_stone and "debris_stone" in manifest["meshes"]) else self._debris_id(manifest)
+            did = "debris_stone" if (all_stone and "debris_stone" in manifest["meshes"]) else self._debris_id(manifest)
             debris.clear()
+            is_bt = float(s.get("sim_time_scale", 1.0)) < 0.5 or bool(s.get("sim_ramps"))
+            deb_scale = (0.14 if is_bt else 0.34) if did == "debris_stone" else (0.78 if is_bt else 1.0)
             debris.update({
                 "enabled": True, "mesh": did, "material": f"{did}_mat", "mode": "explode",
                 "count": sum(e["count"] for e in emitters), "origin": emitters[0]["origin"],
                 "start_time": emitters[0]["start_time"], "speed": 18.0, "spread": 35.0,
                 "gravity": -9.81, "seed": int(rng.integers(1, 1 << 20)),
-                "scale": 0.38 if did == "debris_stone" else 1.0,
+                "scale": deb_scale,
                 "emitters": emitters,
             })
 
