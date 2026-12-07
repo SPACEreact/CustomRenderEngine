@@ -30,6 +30,7 @@ struct MaterialDesc {
     float windSway = 0.f;         // [0..2] Tsushima Module 1 canopy wind sway amplitude
     bool faceSdf = false;         // Character Module 2: pure-math 2D SDF face shader
     int faceSlot = 0;             // Character Module 2: faceParams[faceSlot] index (0..3)
+    bool charShading = false;     // Phase 2: unified Tsushima 3-step painterly character shading + golden rim
 };
 
 struct LookDesc {
@@ -306,6 +307,16 @@ struct FoliageParticlesDesc {
     float canopyRadius = 8.f;
 };
 
+struct BgMatteDesc {
+    std::string path;
+    float yawOffset = 0.f;
+    float pitchMin = -0.10f;
+    float pitchMax = 0.62f;
+    float intensity = 1.15f;
+    float fogBlend = 0.42f;
+    float yawSpan = 1.65f;
+};
+
 struct SceneDesc {
     int width = 960, height = 540, fps = 24, totalFrames = 0, shadowMapSize = 2048;
     std::string framesDir;
@@ -328,6 +339,7 @@ struct SceneDesc {
     WindDesc wind;
     GrassDesc grass;
     FoliageParticlesDesc foliageParticles;
+    BgMatteDesc bgMatte;
 };
 
 SceneDesc loadScene(const std::string& path);

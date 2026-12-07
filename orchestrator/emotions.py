@@ -75,11 +75,18 @@ EMOTION_PRESETS: dict[str, FaceEmotionState] = {
         brow_shadow=0.58, tear_level=0.06, blush_intensity=0.24, micro_tremor=0.55,
     ),
     "sorrow": FaceEmotionState(
-        eye_open=0.60, squint_lower=0.28, pupil_scale=1.08,
-        gaze_x=0.00, gaze_y=-0.12,
-        brow_height=0.72, brow_tilt=0.88, brow_furrow=0.48,
-        mouth_curve=-0.58, mouth_open=0.06, mouth_width=0.42,
-        brow_shadow=0.36, tear_level=0.90, blush_intensity=0.18, micro_tremor=0.28,
+        eye_open=0.64, squint_lower=0.30, pupil_scale=1.10,
+        gaze_x=0.00, gaze_y=-0.10,
+        brow_height=0.74, brow_tilt=0.92, brow_furrow=0.52,
+        mouth_curve=-0.64, mouth_open=0.07, mouth_width=0.44,
+        brow_shadow=0.34, tear_level=0.90, blush_intensity=0.22, micro_tremor=0.26,
+    ),
+    "resolve": FaceEmotionState(
+        eye_open=0.66, squint_lower=0.58, pupil_scale=0.78,
+        gaze_x=0.00, gaze_y=0.02,
+        brow_height=0.22, brow_tilt=-0.92, brow_furrow=0.94,
+        mouth_curve=-0.68, mouth_open=0.24, mouth_width=0.68,
+        brow_shadow=0.52, tear_level=0.04, blush_intensity=0.18, micro_tremor=0.35,
     ),
     "awe": FaceEmotionState(
         eye_open=1.10, squint_lower=0.00, pupil_scale=1.24,
@@ -130,7 +137,8 @@ def _cubic_ease(u: float, mode: str = "cubic_in_out") -> float:
 def get_preset(name: str) -> FaceEmotionState:
     key = str(name or "calm").strip().lower().replace(" ", "_").replace("-", "_")
     aliases = {
-        "determination": "rage", "angry": "rage", "fury": "rage", "wrath": "rage",
+        "determination": "resolve", "determined": "resolve", "focused": "resolve",
+        "angry": "rage", "fury": "rage", "wrath": "rage",
         "fear": "dread", "terror": "dread", "horror": "dread", "unease": "dread",
         "sad": "sorrow", "grief": "sorrow", "melancholy": "sorrow",
         "wonder": "awe", "amazed": "awe", "shock": "dread",

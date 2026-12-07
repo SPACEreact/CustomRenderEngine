@@ -116,11 +116,30 @@ void main() {
     float inkMask = 0.0;
     float skinSSS = max(pc.pbrParams.w, 0.32);
 
+    // Precompute safe orthonormal face tangent basis (T = +U right across face, B = +V up across face)
+    // so directional nose shadow and cheek sculpting track the actual 3D golden-hour key light!
+    vec3 geomN = normalize(vNormal);
+    if (!gl_FrontFacing) geomN = -geomN;
+    vec3 tRaw = vTangent.xyz - geomN * dot(geomN, vTangent.xyz);
+    float tLen2 = dot(tRaw, tRaw);
+    vec3 T = tLen2 > 1e-6 ? (tRaw * inversesqrt(tLen2))
+                          : normalize(cross(abs(geomN.y) < 0.99 ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0), geomN));
+    vec3 B = -cross(geomN, T) * (vTangent.w < 0.0 ? -1.0 : 1.0);
+    // T = +dP/du (across face), B = +dP/dv (up along face, since GltfLoader/OBJ compute w against -bit)
+    vec3 Lk = normalize(length(F.keyDir.xyz) > 0.5 ? F.keyDir.xyz : F.sunDir.xyz);
+    float keyRight = clamp(dot(Lk, T), -1.0, 1.0);
+    float keyUp    = clamp(dot(Lk, B), -1.0, 1.0);
+
     // Subtle painterly facial planes (feathered to 1.0 at patch perimeter so char_face_sdf blends seamlessly into char_skin)
     float xSym = abs(uv.x - 0.5);
     float borderFade = smoothstep(0.49, 0.36, xSym) * smoothstep(0.02, 0.14, uv.y) * smoothstep(0.98, 0.84, uv.y);
-    float noseBridgeGlow = exp(-pow((uv.x - 0.5) / 0.060, 2.0) - pow((uv.y - 0.47) / 0.11, 2.0));
-    albedo *= (1.0 + vec3(0.05, 0.03, 0.01) * noseBridgeGlow * borderFade);
+    float noseBridgeGlow = exp(-pow((uv.x - 0.5) / 0.048, 2.0) - pow((uv.y - 0.47) / 0.095, 2.0));
+    albedo *= (1.0 + vec3(0.07, 0.045, 0.02) * noseBridgeGlow * borderFade);
+
+    // Subtle sculptural cheekbone & chin contour soft shadow (painterly anime portrait dimensionality)
+    float cheekContour = exp(-pow((xSym - 0.31) / 0.095, 2.0) - pow((uv.y - 0.36) / 0.12, 2.0)) * borderFade;
+    float chinCup = exp(-pow((uv.x - 0.5) / 0.11, 2.0) - pow((uv.y - 0.185) / 0.045, 2.0)) * borderFade;
+    albedo *= mix(vec3(1.0), vec3(0.84, 0.82, 0.88), clamp(cheekContour * 0.45 + chinCup * 0.35, 0.0, 0.55));
 
     // Warm rosy cheek blush (under eyes/cheekbones)
     if (blushIntensity > 0.005) {
@@ -253,16 +272,29 @@ void main() {
     // ------------------------------------------------------------------ 3. Glistening Tears (tear_level > 0.2)
     if (tearLevel > 0.15) {
         float tAmt = smoothstep(0.15, 1.0, tearLevel);
-        float dMeniscus = abs(ep.y - (yBot + 0.0045));
-        float meniscus = aaStroke(dMeniscus, 0.0055 * arch, pxUV) * step(abs(ep.x), EYE_HW * 0.88) * blinkBlend;
-        vec2 dropP = ep - vec2(EYE_HW * 0.58, yBot - 0.005 - tAmt * 0.018);
-        float drop = aaFill(length(vec2(dropP.x * 1.35, dropP.y)) - (0.009 + 0.008 * tAmt), pxUV);
-        float shimmer = 0.78 + 0.22 * sin(animTime * 9.0 + uv.x * 40.0);
-        float tearMask = clamp(meniscus * 0.85 + drop, 0.0, 1.0) * tAmt;
+        // Translucent watery meniscus pooling cleanly along the lower lid rim
+        float dMeniscus = abs(ep.y - (yBot + 0.0040));
+        float meniscus = aaStroke(dMeniscus, 0.0052 * arch, pxUV) * step(abs(ep.x), EYE_HW * 0.88) * blinkBlend;
+        // Swollen glistening tear bead gathering at outer-lower lid corner
+        vec2 dropP = ep - vec2(EYE_HW * 0.52, yBot - 0.005 - tAmt * 0.011);
+        float drop = aaFill(length(vec2(dropP.x * 1.35, dropP.y)) - (0.0085 + 0.0055 * tAmt), pxUV);
+        // Delicate shimmering anime tear trail rolling down the cheek with a teardrop bead at the tip
+        float trailAmt = smoothstep(0.45, 0.95, tearLevel);
+        vec2 trailEnd = vec2(EYE_HW * 0.36, yBot - 0.105 * trailAmt - 0.010);
+        float tt = 0.0;
+        float dTrail = sdQuadBezier(ep,
+                                    vec2(EYE_HW * 0.48, yBot - 0.005),
+                                    vec2(EYE_HW * 0.43, yBot - 0.052),
+                                    trailEnd, tt);
+        float trail = aaStroke(dTrail, mix(0.0022, 0.0042, pow(tt, 1.35)), pxUV) * trailAmt * smoothstep(0.0, 0.20, tt);
+        vec2 tipP = ep - trailEnd;
+        float tipBead = aaFill(length(vec2(tipP.x * 1.35, tipP.y)) - 0.0072, pxUV) * trailAmt;
+        float shimmer = 0.82 + 0.18 * sin(animTime * 9.0 + uv.x * 40.0 + uv.y * 25.0);
+        float tearMask = clamp(meniscus * 0.85 + drop * 0.92 + trail * 0.56 + tipBead * 0.95, 0.0, 1.0) * tAmt;
         if (tearMask > 0.005) {
-            albedo = mix(albedo, vec3(0.75, 0.84, 0.92), tearMask * 0.55);
-            emissive += vec3(0.48, 0.56, 0.70) * tearMask * shimmer;
-            rough = mix(rough, 0.05, tearMask);
+            albedo = mix(albedo, vec3(0.84, 0.92, 1.00), tearMask * 0.46);
+            emissive += vec3(0.48, 0.58, 0.74) * tearMask * shimmer;
+            rough = mix(rough, 0.04, tearMask);
         }
     }
 
@@ -302,15 +334,43 @@ void main() {
         inkMask = max(inkMask, furrowInk * 0.85);
     }
 
-    // ------------------------------------------------------------------ 5. Minimal Woodblock / Anime Nose Accent
+    // ------------------------------------------------------------------ 5. Stylized Anime/Painterly Nose + Directional Shadow
     {
+        // Directional triangular/teardrop nose shadow cast opposite F.keyDir in face local space
+        float shDir = (abs(keyRight) > 0.06) ? -sign(keyRight) : 1.0;
+        float shLen = mix(0.018, 0.044, clamp(abs(keyRight), 0.0, 1.0));
+        float shDrop = clamp(-keyUp * 0.010, -0.006, 0.012);
+        vec2 nTop  = vec2(0.500, 0.492);
+        vec2 nTip  = vec2(0.500, 0.398);
+        vec2 nCast = vec2(0.500 + shDir * shLen, 0.402 - shDrop);
+        // Signed triangle / tapered wedge shadow along the side of the nose bridge
+        vec2 np = uv - nTip;
+        float tBridge = clamp((uv.y - nTip.y) / (nTop.y - nTip.y), 0.0, 1.0);
+        float wedgeW = mix(shLen, shLen * 0.22, pow(tBridge, 0.75)) * smoothstep(1.0, 0.82, tBridge);
+        float sideX = (uv.x - 0.500) * shDir;
+        float noseShadow = smoothstep(-0.004, 0.006, sideX) *
+                           (1.0 - smoothstep(wedgeW * 0.55, wedgeW + 0.012, sideX)) *
+                           smoothstep(-0.014, 0.006, np.y) *
+                           (1.0 - smoothstep(0.078, 0.102, np.y));
+        // Soft underside nose-tip shadow crescent
+        float tipUnder = exp(-pow((uv.x - (0.500 + shDir * 0.006)) / 0.022, 2.0) - pow((uv.y - 0.388) / 0.010, 2.0));
+        float nShMask = clamp(noseShadow * 0.72 + tipUnder * 0.55, 0.0, 0.85);
+        albedo = mix(albedo, albedo * vec3(0.68, 0.62, 0.68), nShMask * 0.58);
+        ao *= (1.0 - 0.16 * nShMask);
+
+        // Clean minimal calligraphic vertical nose-bridge & tip accent (at u = 0.5, v = 0.42)
         float nt1 = 0.0, nt2 = 0.0;
-        float dNoseTip = sdQuadBezier(uv, vec2(0.492, 0.454), vec2(0.509, 0.418), vec2(0.495, 0.394), nt1);
-        float noseInk = aaStroke(dNoseTip, mix(0.0010, 0.0032, sin(nt1 * PI)), pxUV) * 0.65;
-        float dNostril = sdSegment(uv, vec2(0.480, 0.390), vec2(0.490, 0.388), nt2);
-        noseInk = max(noseInk, aaStroke(dNostril, 0.0022, pxUV) * 0.50);
-        albedo = mix(albedo, mix(skinBase * 0.42, INK, 0.72), noseInk);
-        inkMask = max(inkMask, noseInk * 0.65);
+        float dBridge = sdQuadBezier(uv,
+                                     vec2(0.500 - shDir * 0.003, 0.468),
+                                     vec2(0.500 + shDir * 0.006, 0.424),
+                                     vec2(0.500 - shDir * 0.002, 0.396), nt1);
+        float noseInk = aaStroke(dBridge, mix(0.0008, 0.0034, sin(nt1 * PI)), pxUV) * 0.78;
+        float dNostril = sdSegment(uv,
+                                   vec2(0.500 - shDir * 0.018, 0.394),
+                                   vec2(0.500 - shDir * 0.009, 0.392), nt2);
+        noseInk = max(noseInk, aaStroke(dNostril, 0.0020, pxUV) * 0.52);
+        albedo = mix(albedo, mix(skinBase * 0.38, INK, 0.80), noseInk);
+        inkMask = max(inkMask, noseInk * 0.75);
     }
 
     // ------------------------------------------------------------------ 6. Expressive Mouth (v = 0.28)
@@ -385,13 +445,6 @@ void main() {
     }
 
     // ------------------------------------------------------------------ 8. World Normal + Kuwahara Ink Edge Protection
-    vec3 geomN = normalize(vNormal);
-    if (!gl_FrontFacing) geomN = -geomN;
-    vec3 tRaw = vTangent.xyz - geomN * dot(geomN, vTangent.xyz);
-    float tLen2 = dot(tRaw, tRaw);
-    vec3 T = tLen2 > 1e-6 ? (tRaw * inversesqrt(tLen2))
-                          : normalize(cross(abs(geomN.y) < 0.99 ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0), geomN));
-    vec3 B = cross(geomN, T) * (vTangent.w < 0.0 ? -1.0 : 1.0);
     vec3 N = geomN;
 
     // Subtle ink-groove normal bevel along SDF ink strokes (derivatives computed unconditionally across 2x2 quad):
@@ -418,5 +471,6 @@ void main() {
     gAlbedo   = vec4(max(albedo, vec3(0.0)), clamp(ao, 0.0, 1.0));
     gNormal   = vec4(N, clamp(rough, 0.045, 1.0));
     gEmissive = vec4(max(emissive, vec3(0.0)), 0.0);
-    gMotion   = vec4(vel, clamp(skinSSS, 0.0, 1.0), 0.0);
+    // gMotion.w = -1.0 flags unified Tsushima character painterly shading + golden Fresnel rim in lighting.comp
+    gMotion   = vec4(vel, clamp(skinSSS, 0.0, 1.0), -1.0);
 }

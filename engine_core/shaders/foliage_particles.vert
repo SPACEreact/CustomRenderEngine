@@ -94,8 +94,8 @@ void main() {
         vec3 side = cross(dir, viewDir);
         float sLen = length(side);
         side = sLen > 1e-4 ? (side / sLen) : camUp;
-        float halfLen = clamp(spd * 0.11, 0.45, 1.45);
-        float halfW = size * 2.8 * (1.0 + smoothstep(15.0, 52.0, dCam) * 0.45);
+        float halfLen = clamp(spd * 0.09, 0.35, 1.05);
+        float halfW = size * 2.6 * (1.0 + smoothstep(15.0, 52.0, dCam) * 0.45);
         worldPos = center + dir * (c.x * halfLen) + side * (c.y * halfW);
         normal = viewDir;
     }

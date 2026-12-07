@@ -172,6 +172,7 @@ SceneDesc loadScene(const std::string& path) {
         m.windSway = std::max(0.f, optFloat(v, "wind_sway", 0.f));
         m.faceSdf = v.value("face_sdf", false);
         m.faceSlot = std::clamp(optInt(v, "face_slot", 0), 0, 3);
+        m.charShading = v.value("char_shading", false);
         s.materials[k] = m;
     }
     if (j.contains("look") && j["look"].is_object()) s.look = parseLook(j["look"]);
@@ -236,6 +237,16 @@ SceneDesc loadScene(const std::string& path) {
         if (fp.contains("canopy_origin"))
             s.foliageParticles.canopyOrigin = v3(fp["canopy_origin"], s.foliageParticles.canopyOrigin);
         s.foliageParticles.canopyRadius = std::max(0.5f, optFloat(fp, "canopy_radius", s.foliageParticles.canopyRadius));
+    }
+    if (j.contains("bg_matte") && j["bg_matte"].is_object()) {
+        const auto& bm = j["bg_matte"];
+        s.bgMatte.path = optStr(bm, "path");
+        s.bgMatte.yawOffset = optFloat(bm, "yaw_offset", s.bgMatte.yawOffset);
+        s.bgMatte.pitchMin = optFloat(bm, "pitch_min", s.bgMatte.pitchMin);
+        s.bgMatte.pitchMax = optFloat(bm, "pitch_max", s.bgMatte.pitchMax);
+        s.bgMatte.intensity = std::max(0.f, optFloat(bm, "intensity", s.bgMatte.intensity));
+        s.bgMatte.fogBlend = std::clamp(optFloat(bm, "fog_blend", s.bgMatte.fogBlend), 0.f, 1.f);
+        s.bgMatte.yawSpan = std::clamp(optFloat(bm, "yaw_span", s.bgMatte.yawSpan), 0.6f, 6.2831853f);
     }
     if (j.contains("fractured_assets") && j["fractured_assets"].is_object()) {
         for (auto& [k, v] : j["fractured_assets"].items()) {

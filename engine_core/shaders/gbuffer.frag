@@ -137,5 +137,7 @@ void main() {
     gAlbedo = vec4(max(albedo, vec3(0.0)), clamp(ao, 0.0, 1.0));
     gNormal = vec4(N, rough);
     gEmissive = vec4(max(emissive, vec3(0.0)), metal);
-    gMotion = vec4(vel, clamp(pc.pbrParams.w, 0.0, 1.0), clamp(wet, 0.0, 1.0));
+    bool isChar = pc.emissive.w < -0.5;
+    float motionW = isChar ? -(1.0 + clamp(wet, 0.0, 1.0)) : clamp(wet, 0.0, 1.0);
+    gMotion = vec4(vel, clamp(pc.pbrParams.w, 0.0, 1.0), motionW);
 }

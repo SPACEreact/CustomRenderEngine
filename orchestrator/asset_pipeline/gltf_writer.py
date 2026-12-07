@@ -326,95 +326,189 @@ def _pine_needle_texture_image(seed: int = 23, size: int = 512) -> Image.Image:
     return _dilate_rgba(img, passes=8)
 
 
+def _catmull_rom(pts: list[np.ndarray], samples_per_seg: int = 8) -> np.ndarray:
+    """Evaluate smooth C1 centripetal Catmull-Rom cubic spline through control points."""
+    P = [np.asarray(p, dtype=np.float64) for p in pts]
+    if len(P) < 2:
+        return np.array(P, dtype=np.float64)
+    # Phantom endpoints for smooth start/end tangents
+    ext = [2.0 * P[0] - P[1]] + P + [2.0 * P[-1] - P[-2]]
+    out = []
+    for i in range(len(P) - 1):
+        p0, p1, p2, p3 = ext[i], ext[i + 1], ext[i + 2], ext[i + 3]
+        n = samples_per_seg
+        for k in range(n):
+            t = k / float(n)
+            t2, t3 = t * t, t * t * t
+            pt = 0.5 * ((2.0 * p1)
+                        + (-p0 + p2) * t
+                        + (2.0 * p0 - 5.0 * p1 + 4.0 * p2 - p3) * t2
+                        + (-p0 + 3.0 * p1 - 3.0 * p2 + p3) * t3)
+            out.append(pt)
+    out.append(P[-1])
+    return np.array(out, dtype=np.float64)
+
+
+def _spline_tube(ctrl_pts: list[np.ndarray], r0: float, r1: float, radial_segs: int = 12,
+                 samples_per_seg: int = 8, flute_amp: float = 0.08, twist_rad: float = 1.2,
+                 flare_base: float = 0.0) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Build a continuous smooth Catmull-Rom spline tube with parallel-transport frames and organic gnarled bark flutes.
+
+    Eliminates 100% of straight-cylinder joint kinks!
+    """
+    curve = _catmull_rom(ctrl_pts, samples_per_seg=samples_per_seg)
+    n_rings = len(curve)
+    arc = np.zeros(n_rings, dtype=np.float64)
+    for k in range(1, n_rings):
+        arc[k] = arc[k - 1] + float(np.linalg.norm(curve[k] - curve[k - 1]))
+    total_len = max(arc[-1], 1e-4)
+
+    # Parallel-transported orthonormal frames along spline (zero twisting snaps!)
+    tans = np.zeros_like(curve)
+    for k in range(n_rings):
+        t = (curve[1] - curve[0]) if k == 0 else ((curve[-1] - curve[-2]) if k == n_rings - 1 else (curve[k + 1] - curve[k - 1]))
+        tans[k] = t / max(float(np.linalg.norm(t)), 1e-6)
+    ref = np.array([0.0, 0.0, 1.0]) if abs(tans[0, 2]) < 0.9 else np.array([1.0, 0.0, 0.0])
+    ex = np.cross(ref, tans[0])
+    ex /= max(float(np.linalg.norm(ex)), 1e-6)
+
+    thetas = np.linspace(0.0, 2.0 * math.pi, radial_segs, endpoint=False)
+    P, U = [], []
+    for k in range(n_rings):
+        tan = tans[k]
+        if k > 0:
+            ex = ex - tan * float(np.dot(ex, tan))
+            ex /= max(float(np.linalg.norm(ex)), 1e-6)
+        ez = np.cross(tan, ex)
+        u = arc[k] / total_len
+        # Smooth organic exponential taper + optional ancient root flare at trunk base
+        rad = r0 * ((1.0 - u) ** 0.85) + r1 * (u ** 0.85)
+        if flare_base > 0.0 and u < 0.25:
+            rad *= 1.0 + flare_base * ((1.0 - u / 0.25) ** 2.2)
+        tw = twist_rad * u
+        for ti, th in enumerate(thetas):
+            # Subtle organic gnarled bark ridges twisting smoothly along trunk/boughs
+            flute = 1.0 + flute_amp * (0.65 * math.sin(th * 5.0 + tw * 3.0) + 0.35 * math.cos(th * 8.0 - tw * 2.0)) * (1.0 - 0.55 * u)
+            r_cur = rad * flute
+            pt = curve[k] + (ex * math.cos(th) + ez * math.sin(th)) * r_cur
+            P.append(pt)
+            U.append([ti / radial_segs, arc[k] * 0.45])
+    I = []
+    for k in range(n_rings - 1):
+        r0i, r1i = k * radial_segs, (k + 1) * radial_segs
+        for ti in range(radial_segs):
+            tn = (ti + 1) % radial_segs
+            I.append([r0i + ti, r0i + tn, r1i + tn])
+            I.append([r0i + ti, r1i + tn, r1i + ti])
+    # Cap tip cleanly
+    tip_i = len(P)
+    P.append(curve[-1] + tans[-1] * max(r1 * 0.6, 0.02))
+    U.append([0.5, total_len * 0.45])
+    r_last = (n_rings - 1) * radial_segs
+    for ti in range(radial_segs):
+        I.append([r_last + ti, r_last + ((ti + 1) % radial_segs), tip_i])
+    pos = np.array(P, dtype=np.float64)
+    uv = np.array(U, dtype=np.float64)
+    idx = np.array(I, dtype=np.int32)
+    return pos, compute_normals(pos, idx), uv, idx
+
+
 def _curved_limb(pts: list[np.ndarray], r0: float, r1: float, segments: int = 10):
-    """Build a gnarled curved branch chain through control points."""
-    parts = []
-    n = len(pts) - 1
-    for i in range(n):
-        ra = r0 + (r1 - r0) * (i / n)
-        rb = r0 + (r1 - r0) * ((i + 1) / n)
-        parts.append(oriented_cylinder(pts[i], pts[i + 1], radius=ra, segments=segments, top_radius=rb))
-    return parts
+    """Build a smooth spline-curved branch through control points."""
+    return [_spline_tube(pts, r0, r1, radial_segs=segments, samples_per_seg=6, flute_amp=0.05, twist_rad=0.9)]
 
 
 def gen_maple_hero(path: Path, seed: int = 19, height: float = 11.2, palette: str = "crimson") -> Path:
-    """Hero wind-sculpted gnarled Japanese maple (Acer palmatum): twisted trunk, cantilevered spreading boughs,
-    and flat-layered cloud-pad crimson leaf clusters with negative-space windows for volumetric god rays."""
+    """Hero ancient gnarled Japanese maple (Acer palmatum) matching `env_lookdev.png`:
+    smooth Catmull-Rom S-curved trunk, gnarled surface root buttresses, organically arching sweeping
+    boughs with ZERO cylinder kinks, and layered crimson-scarlet leaf cloud pads with golden-ray windows."""
     rng = np.random.default_rng(seed)
     wood = []
 
-    # 1. Twisted wind-sculpted trunk leaning gently downwind (+X) with root buttresses gripping the rocky rise
+    # 1. Iconic ancient S-curved gnarled trunk leaning dramatically (+X) like env_lookdev.png!
     trunk_pts = [
-        np.array([0.0, -0.45, 0.0]),
-        np.array([0.28, height * 0.14, 0.18]),
-        np.array([0.65, height * 0.30, 0.05]),
-        np.array([0.42, height * 0.46, -0.22]),
-        np.array([0.82, height * 0.60, -0.08]),
+        np.array([-0.30, -0.55,  0.00]),
+        np.array([-0.55, height * 0.14,  0.22]),
+        np.array([-0.15, height * 0.30,  0.12]),
+        np.array([ 0.85, height * 0.45, -0.10]),
+        np.array([ 1.55, height * 0.58, -0.05]),
+        np.array([ 1.35, height * 0.70,  0.08]),
     ]
-    wood += _curved_limb(trunk_pts, 0.56, 0.25, segments=12)
-    # 5 gnarled surface root buttresses
-    for k in range(5):
-        a = k * (2 * math.pi / 5.0) + rng.uniform(-0.25, 0.25)
-        r_pts = [
-            np.array([math.cos(a) * 0.28, height * 0.08, math.sin(a) * 0.28]),
-            np.array([math.cos(a) * 1.15, 0.12, math.sin(a) * 1.15]),
-            np.array([math.cos(a) * 2.10, -0.48, math.sin(a) * 2.10]),
-        ]
-        wood += _curved_limb(r_pts, 0.24, 0.07, segments=7)
+    trunk_curve = _catmull_rom(trunk_pts, samples_per_seg=7)
+    wood.append(_spline_tube(trunk_pts, 0.72, 0.24, radial_segs=16, samples_per_seg=7,
+                             flute_amp=0.11, twist_rad=1.8, flare_base=0.45))
 
-    # 2. Iconic asymmetric cantilevered boughs reaching toward the Torii (-X) and sweeping downwind (+X)
+    # 7 gnarled twisting mossy root buttresses gripping the rocky shrine rise
+    for k in range(7):
+        a = k * (2.0 * math.pi / 7.0) + rng.uniform(-0.20, 0.20)
+        ca, sa = math.cos(a), math.sin(a)
+        px, pz = -sa, ca
+        swirl = rng.uniform(-0.45, 0.45)
+        r_pts = [
+            np.array([-0.32 + ca * 0.28, height * 0.10, sa * 0.28]),
+            np.array([-0.25 + ca * 0.95 + px * swirl * 0.4, 0.36, sa * 0.95 + pz * swirl * 0.4]),
+            np.array([-0.20 + ca * 1.85 + px * swirl * 0.8, 0.04, sa * 1.85 + pz * swirl * 0.8]),
+            np.array([-0.15 + ca * 2.75 + px * swirl,     -0.58, sa * 2.75 + pz * swirl]),
+        ]
+        wood.append(_spline_tube(r_pts, 0.28, 0.055, radial_segs=9, samples_per_seg=5, flute_amp=0.09, twist_rad=1.1))
+
+    # 2. Organic sweeping spline cantilevered boughs arching across the Torii & fanning gracefully outward
+    def _trunk_at(u: float) -> np.ndarray:
+        idx = min(len(trunk_curve) - 1, max(0, int(round(u * (len(trunk_curve) - 1)))))
+        return trunk_curve[idx].copy()
+
     bough_specs = [
-        # (start_idx, azimuth_rad, reach_m, rise_m, r0)
-        (2, math.pi * 0.96, 6.2, 2.2, 0.24),   # dramatic low sweeping arm reaching toward Torii gate!
-        (3, math.pi * 0.18, 6.6, 2.8, 0.23),   # main wind-swept downwind bough (+X)
-        (3, -math.pi * 0.42, 5.4, 3.0, 0.21),  # rear-right bough
-        (4, math.pi * 0.62, 5.2, 3.3, 0.20),   # upper-left crown bough
-        (4, -math.pi * 0.08, 5.8, 3.6, 0.19),  # upper-right apex bough
-        (4, -math.pi * 0.80, 4.6, 3.4, 0.18),  # back-left crown bough
+        # (trunk_u, azimuth_rad, reach_m, arch_lift, end_rise, r0)
+        (0.56,  0.05,            7.4, 1.35, 2.35, 0.26),  # iconic long arching right bough reaching over Torii!
+        (0.52,  math.pi * 0.92,  6.8, 1.15, 2.10, 0.25),  # dramatic sweeping left counter-bough
+        (0.68, -math.pi * 0.28,  6.0, 1.25, 2.85, 0.22),  # rear-right billowing bough
+        (0.76,  math.pi * 0.62,  5.6, 1.20, 3.05, 0.21),  # upper-left broad canopy arm
+        (0.86, -math.pi * 0.06,  6.2, 1.10, 3.25, 0.20),  # high sunlit upper-right crown arch
+        (0.92, -math.pi * 0.78,  5.2, 1.00, 3.00, 0.19),  # high rear-left crown arch
+        (0.98,  math.pi * 0.28,  4.4, 0.90, 2.65, 0.17),  # apex sweeping crown tip
     ]
     pad_centers: list[tuple[np.ndarray, float]] = []
-    for idx, az, reach, rise, r0 in bough_specs:
-        p0 = trunk_pts[idx].copy()
+    for tu, az, reach, arch_l, rise, r0 in bough_specs:
+        p0 = _trunk_at(tu)
         d_xz = np.array([math.cos(az), 0.0, math.sin(az)])
         perp = np.array([-d_xz[2], 0.0, d_xz[0]])
-        p1 = p0 + d_xz * (reach * 0.38) + perp * rng.uniform(-0.5, 0.5) + np.array([0.0, rise * 0.42, 0.0])
-        p2 = p0 + d_xz * (reach * 0.74) + perp * rng.uniform(-0.6, 0.6) + np.array([0.0, rise * 0.85, 0.0])
-        p3 = p0 + d_xz * reach + np.array([0.0, rise, 0.0])
-        wood += _curved_limb([p0, p1, p2, p3], r0, 0.045, segments=8)
-        pad_centers.append((p3, 2.35))
-        # Forked secondary limbs forming horizontal Japanese tamamono foliage strata
+        s1, s2 = rng.uniform(-0.65, 0.65), rng.uniform(-0.75, 0.75)
+        p1 = p0 + d_xz * (reach * 0.34) + perp * s1 + np.array([0.0, rise * 0.45 + arch_l * 0.55, 0.0])
+        p2 = p0 + d_xz * (reach * 0.70) + perp * s2 + np.array([0.0, rise * 0.88 + arch_l * 0.30, 0.0])
+        p3 = p0 + d_xz * reach + perp * (s2 * 0.6) + np.array([0.0, rise, 0.0])
+        wood.append(_spline_tube([p0, p1, p2, p3], r0, 0.042, radial_segs=10, samples_per_seg=6,
+                                 flute_amp=0.06, twist_rad=1.0))
+        pad_centers.append((p3, 2.55))
+        # Organic curved secondary forks forming layered horizontal Japanese tamamono foliage clouds
         for fork_s in (-1.0, 1.0):
-            fa = az + fork_s * rng.uniform(0.38, 0.68)
+            fa = az + fork_s * rng.uniform(0.40, 0.72)
             fd = np.array([math.cos(fa), 0.0, math.sin(fa)])
-            fp1 = p1 + fd * rng.uniform(1.8, 2.8) + np.array([0.0, rng.uniform(0.6, 1.4), 0.0])
-            fp2 = p2 + fd * rng.uniform(1.6, 2.6) + np.array([0.0, rng.uniform(0.4, 1.1), 0.0])
-            wood += _curved_limb([p1, fp1], r0 * 0.58, 0.035, segments=6)
-            wood += _curved_limb([p2, fp2], r0 * 0.45, 0.030, segments=6)
-            pad_centers.append((fp1, 1.85))
-            pad_centers.append((fp2, 1.75))
+            fp1_mid = p1 + fd * rng.uniform(1.0, 1.5) + np.array([0.0, rng.uniform(0.45, 0.95), 0.0])
+            fp1_end = p1 + fd * rng.uniform(2.0, 3.0) + np.array([0.0, rng.uniform(0.65, 1.35), 0.0])
+            fp2_mid = p2 + fd * rng.uniform(0.9, 1.4) + np.array([0.0, rng.uniform(0.35, 0.85), 0.0])
+            fp2_end = p2 + fd * rng.uniform(1.8, 2.7) + np.array([0.0, rng.uniform(0.45, 1.15), 0.0])
+            wood.append(_spline_tube([p1, fp1_mid, fp1_end], r0 * 0.55, 0.028, radial_segs=7, samples_per_seg=4, flute_amp=0.04))
+            wood.append(_spline_tube([p2, fp2_mid, fp2_end], r0 * 0.44, 0.024, radial_segs=7, samples_per_seg=4, flute_amp=0.04))
+            pad_centers.append((fp1_end, 1.95))
+            pad_centers.append((fp2_end, 1.85))
 
     wp, wn, wu, wi = merge(*wood)
-    wu = wu * [1.5, 4.0]
 
-    # 3. Layered cloud-pad crimson maple leaf cards (~2,600 cards = 5,200 tris) leaving dramatic sun-beam windows
+    # 3. Layered cloud-pad crimson maple leaf cards with isotropic 3D orientation (zero edge-on slivers!)
     P, N, U, I = [], [], [], []
-    canopy_mid = np.array([0.6, height * 0.72, 0.0])
-    cards_per_pad = 145
+    canopy_mid = np.array([0.8, height * 0.72, 0.0])
+    cards_per_pad = 135
     for pad_c, pad_r in pad_centers:
         for _ in range(cards_per_pad):
-            # Flattened horizontal cloud pad ellipsoid (radius_xz = pad_r, radius_y = pad_r * 0.42)
             v = rng.normal(size=3)
             v /= max(np.linalg.norm(v), 1e-6)
-            rr = (rng.uniform(0.18, 1.0) ** 0.55)
-            c = pad_c + np.array([v[0] * pad_r, v[1] * pad_r * 0.42, v[2] * pad_r]) * rr
+            rr = (rng.uniform(0.16, 1.0) ** 0.55)
+            c = pad_c + np.array([v[0] * pad_r, v[1] * pad_r * 0.40, v[2] * pad_r]) * rr
             out = c - canopy_mid
             out /= max(np.linalg.norm(out), 1e-6)
-            # Soft spherical-upward canopy shading normals (classic stylized painterly foliage lighting!)
             nrm = out * 0.58 + np.array([0.0, 0.42, 0.0])
             nrm /= max(np.linalg.norm(nrm), 1e-6)
-            s = rng.uniform(0.72, 1.28)
-            # Isotropic 3D card orientation decoupled from spherical shading normal so silhouette
-            # cards never collapse edge-on into slivers during low hero close-ups!
+            s = rng.uniform(0.74, 1.32)
             card_n = rng.normal(size=3)
             card_n /= max(np.linalg.norm(card_n), 1e-6)
             ax = rng.normal(size=3)

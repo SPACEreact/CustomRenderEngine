@@ -68,6 +68,9 @@ layout(set = 0, binding = 0, std140) uniform Frame {
     // [slot][2]: (mouth_curve, mouth_open, mouth_width, brow_shadow)
     // [slot][3]: (tear_level, blush_intensity, micro_tremor, anim_time)
     vec4 faceParams[4][4];
+    // ---- Phase 2: 2.5D Far Parallax Matte Backdrop (+32 B)
+    vec4 bgMatteParamsA;    // x = enabled (0/1), y = yawOffset (rad), z = pitchMin (rad), w = pitchMax (rad)
+    vec4 bgMatteParamsB;    // x = intensity, y = fogBlend, z = horizontalSpanRad, w = reserved
 } F;
 
 const float PI = 3.14159265359;

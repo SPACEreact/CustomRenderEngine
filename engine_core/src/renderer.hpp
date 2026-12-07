@@ -93,9 +93,10 @@ private:
     VkCommandBuffer oceanCb = VK_NULL_HANDLE, simCb = VK_NULL_HANDLE;
     VkFence oceanFence = VK_NULL_HANDLE, simFence = VK_NULL_HANDLE;
     VkSampler linearRepeat, linearClamp, nearestClamp, shadowSampler;
-    Image texWhite, texFlatNormal, texDefaultORM, texMicroDetail, volumeTex, volumeDummy, lutTex, terrainMap;
+    Image texWhite, texFlatNormal, texDefaultORM, texMicroDetail, volumeTex, volumeDummy, lutTex, terrainMap, bgMatteTex;
     glm::vec4 terrainParams{0.f, 0.f, 360.f, 0.f}; // xy = center XZ, z = world size, w = 1 if heightmap valid
     bool lutLoaded = false;
+    bool bgMatteLoaded = false;
     Image gAlbedo, gNormal, gEmissive, gMotion, gDepth, shadowMap;
     Image aoRaw, aoTemp, volFogA, volFogB, ssgiRT, ssrRT;
     Image hdrA, hdrB, accumHdr, tileMax, ldr;
@@ -180,6 +181,7 @@ private:
     void bakeMicroDetail();
     void loadColorLut();
     void loadTerrainMap();
+    void loadBgMatte();
     Image& texture(const std::string& path, bool srgb, Image& fallback);
     // vertexMode: 0 = no vertex buffer, 1 = position only, 2 = full Vertex
     VkPipeline createGraphicsPipeline(const std::string& vs, const std::string& fs, bool depthOnly, int vertexMode,

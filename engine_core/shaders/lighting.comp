@@ -19,6 +19,7 @@ layout(set = 0, binding = 10) uniform samplerCube iblSpecular;
 layout(set = 0, binding = 11) uniform sampler2D brdfLut;
 layout(set = 0, binding = 12) uniform sampler2D aoTex;         // blurred half-res GTAO
 layout(set = 0, binding = 13) uniform sampler2D volFogTex;     // blurred half-res volumetric god rays
+layout(set = 0, binding = 14) uniform sampler2D bgMatteTex;    // Phase 2: 2.5D far parallax sunset/mountain matte
 
 #include "ibl_common.glsl"
 
@@ -317,7 +318,32 @@ void main() {
         } else {
             sky = environment(rd, true);
         }
-        sky = applyFog(sky, ro, rd, skyDist);
+        if (F.bgMatteParamsA.x > 0.5 && !(rd.y < 0.0 && ro.y > 0.0 && F.oceanParams.y > 0.5)) {
+            // Phase 2: 2.5D curved far parallax dome backdrop blending cleanly with HDRI & Tsushima height fog
+            vec3 domeDir = normalize(rd + vec3(ro.x, 0.0, ro.z) * (1.0 / 420.0));
+            float yaw = atan(domeDir.x, -domeDir.z) - F.bgMatteParamsA.y;
+            yaw = mod(yaw + PI, 2.0 * PI) - PI;
+            float pitch = asin(clamp(domeDir.y, -1.0, 1.0));
+            float pMin = F.bgMatteParamsA.z;
+            float pMax = max(F.bgMatteParamsA.w, pMin + 0.05);
+            float spanYaw = max(F.bgMatteParamsB.z, 1.2);
+            float mu = clamp(0.5 + yaw / spanYaw, 0.002, 0.998);
+            float mv = clamp(1.0 - (pitch - pMin) / (pMax - pMin), 0.002, 0.998);
+            vec3 matte = textureLod(bgMatteTex, vec2(mu, mv), 0.0).rgb * F.bgMatteParamsB.x;
+            // Subtle warm HDR sunbreak boost aligned with directional key light so halation/god-rays lock in
+            vec3 Lsun = normalize(length(F.keyDir.xyz) > 0.5 ? F.keyDir.xyz : F.sunDir.xyz);
+            float sunAlign = pow(max(dot(rd, Lsun), 0.0), 10.0);
+            matte += vec3(1.35, 0.84, 0.38) * sunAlign * (0.42 * F.bgMatteParamsB.x);
+            float pitchFade = smoothstep(pMin - 0.08, pMin + 0.04, pitch) *
+                              (1.0 - smoothstep(pMax - 0.06, pMax + 0.14, pitch));
+            float yawFade = 1.0 - smoothstep(spanYaw * 0.44, spanYaw * 0.58, abs(yaw));
+            float matteW = clamp(pitchFade * yawFade, 0.0, 1.0);
+            vec3 foggedSky = applyFog(sky, ro, rd, skyDist);
+            vec3 foggedMatte = mix(matte, applyFog(matte, ro, rd, skyDist), clamp(F.bgMatteParamsB.y, 0.0, 1.0));
+            sky = mix(foggedSky, foggedMatte, matteW);
+        } else {
+            sky = applyFog(sky, ro, rd, skyDist);
+        }
         sky += sampleVolFog(uv, skyDist);
         sky += lightHalos(ro, rd, 2500.0);
         imageStore(outHDR, px, vec4(max(sky, vec3(0.0)), 1.0));
@@ -428,8 +454,10 @@ void main() {
     } else {
         // ============================================================ Opaque PBR Surface
         float NoV = max(dot(N, V), 1e-3);
+        bool isChar = (m.w < -0.5);
+        float wetVal = isChar ? max(0.0, -m.w - 1.0) : clamp(m.w, 0.0, 1.0);
         float subsurface = clamp(m.z, 0.0, 1.0) * F.lookMat2.y;
-        float clearcoat = clamp(m.w * F.lookMat.w, 0.0, 1.0);
+        float clearcoat = clamp(wetVal * F.lookMat.w, 0.0, 1.0);
         float shSun = rim ? 1.0 : sh;
 
         // 16-step screen-space contact shadow grounding along jittered directional key light
@@ -444,9 +472,39 @@ void main() {
         float Ess = clamp(ab.x + ab.y, 0.05, 1.0);
         vec3 energyComp = 1.0 + f0 * (1.0 / Ess - 1.0);
 
-        col = brdfFull(N, V, L, albedo, rough, metal, energyComp, clearcoat) * sunRad * shSun;
-        if (rim) {
-            col += brdfFull(N, V, Lr, albedo, rough, metal, energyComp, clearcoat) * rimRad * shKey;
+        bool charPainterly = isChar && (F.tsushimaStyle.x > 0.5);
+        float charLitBand = 1.0;
+        if (charPainterly) {
+            // Unified Tsushima character shading: 3-step soft painterly diffuse bands (lit / mid / cool slate shadow)
+            // + crisp PBR specular (keeps eyes, tears, and silk sheen alive) + warm golden-amber Fresnel rim light!
+            float ndotlK = dot(N, Lk);
+            float ndotlSh = ndotlK * mix(0.22, 1.0, shKey);
+            float bandMid = smoothstep(-0.12, 0.22, ndotlSh);
+            float bandHi  = smoothstep(0.32, 0.70, ndotlSh);
+            charLitBand = 0.18 + 0.42 * bandMid + 0.40 * bandHi;
+            vec3 pbrKey = brdfFull(N, V, Lk, albedo, rough, metal, energyComp, clearcoat) * keyRad * shKey;
+            vec3 stylDiff = (1.0 - metal) * (albedo / PI) * keyRad * (charLitBand * 0.92);
+            // Soft cool slate-indigo terminator tint in shadowed half of character planes
+            vec3 coolShTint = mix(vec3(0.72, 0.80, 1.06), vec3(1.0), bandMid);
+            col = mix(pbrKey, stylDiff * coolShTint, 0.70);
+            // Preserve sharp GGX specular lobe on glossy eyes/tears (rough < 0.22)
+            if (rough < 0.25) {
+                float NoLk = max(ndotlK, 0.0);
+                if (NoLk > 0.0) {
+                    vec3 Hk = normalize(V + Lk);
+                    float aSpec = max(rough * rough, 0.002);
+                    vec3 FrK = F_Schlick(f0, max(dot(V, Hk), 0.0));
+                    col += D_GGX(max(dot(N, Hk), 0.0), aSpec) * V_Smith(NoV, NoLk, aSpec) * FrK * energyComp * keyRad * shKey * NoLk * 0.70;
+                }
+            }
+            if (rim) {
+                col += brdfFull(N, V, L, albedo, rough, metal, energyComp, clearcoat) * sunRad * (0.45 * shSun);
+            }
+        } else {
+            col = brdfFull(N, V, L, albedo, rough, metal, energyComp, clearcoat) * sunRad * shSun;
+            if (rim) {
+                col += brdfFull(N, V, Lr, albedo, rough, metal, energyComp, clearcoat) * rimRad * shKey;
+            }
         }
 
         // Backlit translucent Subsurface Scattering (canvas sails & Tsushima crimson maple / pampas foliage!)
@@ -497,6 +555,20 @@ void main() {
 
         vec3 irr = envIrradiance(N);
         vec3 prefSpec = envSpecular(R, rough);
+        if (charPainterly) {
+            // Cool slate-indigo ambient fill + dark-fabric shadow bounce so weathered indigo haori folds
+            // & painted maple/wave hem motifs stay crisp in backlit scenes, plus warm golden-amber Fresnel rim!
+            float albLuma = dot(albedo, vec3(0.2126, 0.7152, 0.0722));
+            float darkCloth = 1.0 - smoothstep(0.05, 0.25, albLuma);
+            irr *= mix(vec3(0.95, 1.08, 1.48), vec3(1.06), clamp(charLitBand, 0.0, 1.0));
+            col += albedo * vec3(0.22, 0.28, 0.44) * (darkCloth * (0.45 + 0.55 * combinedAO));
+            float rimF = pow(clamp(1.0 - NoV, 0.0, 1.0), 2.85);
+            float rimBack = 0.42 + 0.58 * clamp(dot(-V, Lk) * 0.5 + 0.5, 0.0, 1.0);
+            float rimUp = smoothstep(-0.35, 0.50, N.y + 0.35);
+            float rimClothBoost = mix(0.32, 0.78, darkCloth);
+            vec3 rimGlow = min(keyRad, vec3(6.5)) * vec3(1.22, 0.78, 0.30) * (0.28 + 0.44 * sh);
+            col += rimGlow * (rimF * rimBack * rimUp * rimClothBoost) * mix(vec3(0.65), albedo + vec3(0.55), 0.45);
+        }
         vec3 iblDiff = kD * albedo * irr * diffAO;
         vec3 iblSpec = (prefSpec * FssEss + irr * Fms * Ems) * specAO;
         col += iblDiff + iblSpec;

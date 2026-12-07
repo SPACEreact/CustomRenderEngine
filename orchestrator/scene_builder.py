@@ -86,7 +86,7 @@ def _is_subsurface_mat(name: str, preset: str = "") -> bool:
 
 def _mat_entry(mat: dict, name: str = "", tint=None, emissive=None, roughness_scale=None, metallic_scale=None,
                normal_strength: float = 1.0, subsurface: float | None = None, wind_sway: float = 0.0,
-               face_sdf: bool = False, face_slot: int = 0) -> dict:
+               face_sdf: bool = False, face_slot: int = 0, char_shading: bool = False) -> dict:
     has_orm = bool(mat.get("orm"))
     if roughness_scale is None:
         roughness_scale = 1.0 if has_orm else float(mat.get("roughness", 0.784))
@@ -107,6 +107,8 @@ def _mat_entry(mat: dict, name: str = "", tint=None, emissive=None, roughness_sc
     if face_sdf:
         entry["face_sdf"] = True
         entry["face_slot"] = int(face_slot)
+    if char_shading:
+        entry["char_shading"] = True
     return entry
 
 

@@ -32,7 +32,7 @@ static constexpr VkFormat FMT_HDR_COLOR = VK_FORMAT_B10G11R11_UFLOAT_PACK32;
 
 struct GfxMaterialPC {
     glm::vec4 tint;       // rgb = albedo tint, w = windSway (Tsushima Module 1 canopy wind sway)
-    glm::vec4 emissive;   // rgb = emissive radiance, w = reserved
+    glm::vec4 emissive;   // rgb = emissive radiance, w = >0.5 faceSlot+1 | <-0.5 charShading | 0 standard PBR
     glm::vec4 pbrParams;  // x = roughnessScale, y = metallicScale, z = normalStrength, w = subsurface [0..1]
 };
 static_assert(sizeof(GfxMaterialPC) == 48, "GfxMaterialPC must be 48 bytes");
@@ -78,6 +78,9 @@ struct FrameUBO {
     glm::vec4 tsushimaFog;         // rgb = distantSilhouetteColor, w = distantSilhouetteStrength
     // Character Module 2: SDF Facial Emotion Engine (+256 B, matching common.glsl bit-for-bit)
     glm::vec4 faceParams[4][4];
+    // Phase 2: 2.5D Far Parallax Matte Backdrop (+32 B, matching common.glsl bit-for-bit)
+    glm::vec4 bgMatteParamsA;      // enabled (0/1), yawOffset (rad), pitchMin (rad), pitchMax (rad)
+    glm::vec4 bgMatteParamsB;      // intensity, fogBlend, horizontalSpanRad, 0
 };
 
 struct InstanceGPU {
@@ -225,7 +228,7 @@ Renderer::~Renderer() {
     vk.destroyBuffer(oceanGrid.ibo);
     for (auto& [k, t] : textures) vk.destroyImage(t);
     for (Image* i : {&texWhite, &texFlatNormal, &texDefaultORM, &texMicroDetail, &volumeTex, &volumeDummy, &lutTex,
-                     &terrainMap, &gAlbedo, &gNormal, &gEmissive, &gMotion, &gDepth, &shadowMap,
+                     &terrainMap, &bgMatteTex, &gAlbedo, &gNormal, &gEmissive, &gMotion, &gDepth, &shadowMap,
                      &aoRaw, &aoTemp, &volFogA, &volFogB, &ssgiRT, &ssrRT,
                      &hdrA, &hdrB, &accumHdr, &halA, &halB, &tileMax, &ldr, &oceanDisp, &oceanNormal,
                      &oceanDispB, &oceanNormalB, &rippleTex})
@@ -651,6 +654,45 @@ void Renderer::loadTerrainMap() {
     vk.uploadImage(terrainMap, dummy, sizeof(dummy), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
 }
 
+void Renderer::loadBgMatte() {
+    bgMatteLoaded = false;
+    if (!scene.bgMatte.path.empty()) {
+        fs::path p = fs::path(scene.bgMatte.path).is_absolute() ? fs::path(scene.bgMatte.path)
+                                                                : fs::path(opt.root) / scene.bgMatte.path;
+        if (p.extension() == ".ktx2") {
+            try {
+                bgMatteTex = uploadKtx2(vk, p.string(), "material_textures");
+                bgMatteLoaded = true;
+                std::printf("[engine] bg_matte: %s (%ux%u, ktx2)\n", p.string().c_str(), bgMatteTex.extent.width,
+                            bgMatteTex.extent.height);
+                return;
+            } catch (const std::exception& e) {
+                std::fprintf(stderr, "[engine] warning: failed to load bg_matte %s (%s)\n", p.string().c_str(), e.what());
+            }
+        } else {
+            int w = 0, h = 0, c = 0;
+            stbi_uc* data = stbi_load(p.string().c_str(), &w, &h, &c, 4);
+            if (data && w > 0 && h > 0) {
+                bgMatteTex = vk.createImage({(uint32_t)w, (uint32_t)h, 1}, VK_FORMAT_R8G8B8A8_SRGB,
+                                            VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+                                            VK_IMAGE_TYPE_2D, 1, "material_textures");
+                vk.uploadImage(bgMatteTex, data, (size_t)w * h * 4, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+                stbi_image_free(data);
+                bgMatteLoaded = true;
+                std::printf("[engine] bg_matte: %s (%dx%d, srgb)\n", p.string().c_str(), w, h);
+                return;
+            }
+            if (data) stbi_image_free(data);
+            std::fprintf(stderr, "[engine] warning: cannot load bg_matte %s (using sky fallback)\n", p.string().c_str());
+        }
+    }
+    uint8_t zeroPx[4] = {0, 0, 0, 255};
+    bgMatteTex = vk.createImage({1, 1, 1}, VK_FORMAT_R8G8B8A8_SRGB,
+                                VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+                                VK_IMAGE_TYPE_2D, 1, "material_textures");
+    vk.uploadImage(bgMatteTex, zeroPx, sizeof(zeroPx), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+}
+
 void Renderer::loadAssets() {
     // Track which meshes are animated by an offline .vcache so we retain their CPU base vertices briefly
     std::map<std::string, bool> needsCpuMesh;
@@ -719,6 +761,7 @@ void Renderer::loadAssets() {
     ibl.init(vk, hdri, scene.hdriRange, 0.f, opt.shaderDir);   // per-shot rotation is applied at lookup
     destruction.loadFracturedAssets(vk, scene, opt.root);
     loadTerrainMap();
+    loadBgMatte();
 }
 
 VkPipeline Renderer::createGraphicsPipeline(const std::string& vsName, const std::string& fsName, bool depthOnly,
@@ -897,15 +940,16 @@ void Renderer::createPipelines() {
     volFogBlur.addSet(vk, {{UB, 0, 0, {}, ubo.buffer}, {CIS, volFogA.view, linearClamp}, {SI, volFogB.view}});
     volFogBlur.addSet(vk, {{UB, 0, 0, {}, ubo.buffer}, {CIS, volFogB.view, linearClamp}, {SI, volFogA.view}});
 
-    // Deferred PBR lighting (IBL cleanly in SHADER_READ_ONLY_OPTIMAL + blurred GTAO & volFog)
+    // Deferred PBR lighting (IBL cleanly in SHADER_READ_ONLY_OPTIMAL + blurred GTAO, volFog, & 2.5D bgMatteTex)
     lighting.create(vk, d + "lighting.comp.spv",
-                    {UB, CIS, CIS, CIS, CIS, CIS, CIS, SI, CIS, CIS, CIS, CIS, CIS, CIS});
+                    {UB, CIS, CIS, CIS, CIS, CIS, CIS, SI, CIS, CIS, CIS, CIS, CIS, CIS, CIS});
     lighting.addSet(vk, {{UB, 0, 0, {}, ubo.buffer}, {CIS, gAlbedo.view, nearestClamp}, {CIS, gNormal.view, nearestClamp},
                          {CIS, gEmissive.view, nearestClamp}, {CIS, gMotion.view, nearestClamp},
                          {CIS, gDepth.view, nearestClamp}, {CIS, shadowMap.view, shadowSampler}, {SI, hdrA.view},
                          {CIS, ibl.hdri.view, ibl.hdriSampler, RO}, {CIS, ibl.irradiance.img.view, ibl.cubeSampler, RO},
                          {CIS, ibl.prefiltered.img.view, ibl.cubeSampler, RO}, {CIS, ibl.brdfLut.view, ibl.lutSampler, RO},
-                         {CIS, aoRaw.view, linearClamp}, {CIS, volFogA.view, linearClamp}});
+                         {CIS, aoRaw.view, linearClamp}, {CIS, volFogA.view, linearClamp},
+                         {CIS, bgMatteTex.view, linearClamp, RO}});
     volume.create(vk, d + "volume.comp.spv", {UB, CIS, CIS, SI, CIS, CIS});
     volume.addSet(vk, {{UB, 0, 0, {}, ubo.buffer}, {CIS, volumeDummy.view, linearClamp, RO},
                        {CIS, gDepth.view, nearestClamp}, {SI, hdrA.view},
@@ -2189,6 +2233,10 @@ void Renderer::renderFrame(const ShotDesc& shot, int frame, std::vector<DrawRunt
                 u.faceParams[tr.slot][3] = glm::vec4(fk.tearLevel, fk.blushIntensity, fk.microTremor, tCam);
             }
         }
+        u.bgMatteParamsA = glm::vec4(bgMatteLoaded ? 1.f : 0.f, scene.bgMatte.yawOffset,
+                                     scene.bgMatte.pitchMin, scene.bgMatte.pitchMax);
+        u.bgMatteParamsB = glm::vec4(scene.bgMatte.intensity, scene.bgMatte.fogBlend,
+                                     scene.bgMatte.yawSpan, 0.f);
         {
             std::vector<const VolumeDesc*> vols;
             for (auto& v : shot.volumes) {
@@ -2350,7 +2398,9 @@ void Renderer::renderFrame(const ShotDesc& shot, int frame, std::vector<DrawRunt
                 GfxMaterialPC pc{};
                 if (mi != scene.materials.end()) {
                     pc.tint = glm::vec4(mi->second.tint * tintMul, mi->second.windSway);
-                    pc.emissive = glm::vec4(mi->second.emissive, mi->second.faceSdf ? float(mi->second.faceSlot + 1) : 0.f);
+                    float matTag = mi->second.faceSdf ? float(mi->second.faceSlot + 1)
+                                                      : (mi->second.charShading ? -1.f : 0.f);
+                    pc.emissive = glm::vec4(mi->second.emissive, matTag);
                     pc.pbrParams = glm::vec4(mi->second.roughnessScale, mi->second.metallicScale,
                                              mi->second.normalStrength, mi->second.subsurface);
                 } else {

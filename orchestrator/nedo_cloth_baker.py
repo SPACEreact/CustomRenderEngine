@@ -318,11 +318,14 @@ def _bake_verlet_cloth(rest_pos: np.ndarray, all_tris: np.ndarray, sim_meta: dic
     # Precompute triangle vertex indices for aerodynamic surface wind lift+drag
     tri_a, tri_b, tri_c = all_tris[:, 0], all_tris[:, 1], all_tris[:, 2]
 
-    # Separate weight factor: scarf tails catch slightly higher aerodynamic lift than heavier haori cloak
-    n_cloak = sim_meta["grids"][0][1] * sim_meta["grids"][0][2]
-    wind_weight = np.ones(V, dtype=np.float64)
-    wind_weight[:n_cloak] = 0.92
-    wind_weight[n_cloak:] = 1.48
+    # Per-vertex wind weight (allows calm chest lapel drape alongside strongly billowing rear tails!)
+    if "wind_weights" in sim_meta and sim_meta["wind_weights"] is not None:
+        wind_weight = np.asarray(sim_meta["wind_weights"], dtype=np.float64)
+    else:
+        n_cloak = sim_meta["grids"][0][1] * sim_meta["grids"][0][2]
+        wind_weight = np.ones(V, dtype=np.float64)
+        wind_weight[:n_cloak] = 0.92
+        wind_weight[n_cloak:] = 1.48
 
     def pinned_targets(f_idx: int) -> np.ndarray:
         sM = skin_mat_seq[f_idx].astype(np.float64)
@@ -566,6 +569,203 @@ def bake_cloth(out_dir: Path, colliders_path: Path, wind_cfg: dict | None = None
         "fps": float(hdr["fps"]),
         "triangles": int(info["triangles"]),
         "parts": [p["name"] for p in prims_raw],
+        "bounds": {"min": info["min"], "max": info["max"]},
+        "cache_hit": False,
+    }
+    meta_path.write_text(json.dumps(meta, indent=1), encoding="utf-8")
+    return meta
+
+
+# ------------------------------------ Phase 2 Ronin Scarf (char_design_sheet)
+def _build_ronin_scarf_rest(scarf_length: float = 1.18) -> tuple[list[dict], list[dict], dict]:
+    """Thick multi-fold wrapped crimson-vermilion ronin neck scarf + front-left chest drape +
+    two long weathered tattered trailing wind ribbons (matching `char_design_sheet.png`)."""
+    parts_pos, parts_uv, parts_idx = [], [], []
+    pin_masks, pin_joints = [], []
+    grids: list[tuple[int, int, int, float]] = []
+    v_off = 0
+
+    # 1. Thick layered wrapped cowl collar around neck (32 radial x 9 rows with sculpted cloth folds!)
+    nu_w, nv_w = 32, 9
+    wP = np.zeros((nv_w, nu_w, 3), dtype=np.float64)
+    wU = np.zeros((nv_w, nu_w, 2), dtype=np.float64)
+    for iv in range(nv_w):
+        v = iv / (nv_w - 1)
+        y = 1.418 + 0.082 * v
+        # Sculpted triple-fold scarf wrap profile (plump draped rings matching char_design_sheet!)
+        fold_r = 0.014 * math.sin(v * math.pi * 2.6) + 0.016 * math.sin(v * math.pi)
+        r_base = 0.092 + fold_r
+        for iu in range(nu_w):
+            th = (2.0 * math.pi * iu) / nu_w
+            # Gentle diagonal drape dip toward front-center chest
+            y_dip = -0.016 * max(0.0, math.cos(th)) * (1.0 - v * 0.6) + 0.008 * math.sin(th * 3.0 + v * 4.0)
+            wP[iv, iu] = [math.sin(th) * (r_base * 1.08), y + y_dip, math.cos(th) * (r_base * 0.96) + 0.016]
+            wU[iv, iu] = [(iu / nu_w) * 2.5, v]
+    w_idx = []
+    for iv in range(nv_w - 1):
+        for iu in range(nu_w):
+            iun = (iu + 1) % nu_w
+            a, b = iv * nu_w + iu, iv * nu_w + iun
+            c, d = (iv + 1) * nu_w + iu, (iv + 1) * nu_w + iun
+            w_idx.append([a, b, d])
+            w_idx.append([a, d, c])
+    parts_pos.append(wP.reshape(-1, 3))
+    parts_uv.append(wU.reshape(-1, 2))
+    parts_idx.append(np.array(w_idx, dtype=np.int32))
+    pin_masks.append(np.ones(nv_w * nu_w, dtype=bool))
+    pin_joints.append(np.full(nv_w * nu_w, JOINT_INDEX["neck"], dtype=np.int32))
+    v_off += nv_w * nu_w
+
+    # 2. Front-left draped weathered chest scarf end hanging cleanly over left kimono lapel (matching design sheet!)
+    nu_f, nv_f = 9, 18
+    fP = np.zeros((nv_f, nu_f, 3), dtype=np.float64)
+    fU = np.zeros((nv_f, nu_f, 2), dtype=np.float64)
+    for iv in range(nv_f):
+        v = iv / (nv_f - 1)
+        cx = -0.072 - 0.022 * v
+        cy = 1.435 - 0.36 * v
+        cz = 0.118 + 0.032 * math.sin(v * math.pi * 0.7)
+        w_cur = 0.068 + 0.026 * v
+        for iu in range(nu_f):
+            u = iu / (nu_f - 1) - 0.5
+            # Tattered diagonal weathered hem notches at tip (v > 0.78)
+            tatter = -0.045 * max(0.0, (v - 0.76) / 0.24) * (0.5 + 0.5 * math.sin(u * 14.0))
+            fP[iv, iu] = [cx + u * w_cur, cy + tatter, cz + 0.008 * math.cos(u * 6.0)]
+            fU[iv, iu] = [iu / (nu_f - 1), v]
+    f_idx = []
+    for iv in range(nv_f - 1):
+        for iu in range(nu_f - 1):
+            a = iv * nu_f + iu
+            b, c, d = a + 1, a + nu_f, a + nu_f + 1
+            f_idx.append([a, b, d])
+            f_idx.append([a, d, c])
+    parts_pos.append(fP.reshape(-1, 3))
+    parts_uv.append(fU.reshape(-1, 2))
+    parts_idx.append(np.array(f_idx, dtype=np.int32) + v_off)
+    pm_f = np.zeros(nv_f * nu_f, dtype=bool)
+    pm_f[:3 * nu_f] = True  # pin top rows neatly under collar wrap
+    pin_masks.append(pm_f)
+    pin_joints.append(np.full(nv_f * nu_f, JOINT_INDEX["chest"], dtype=np.int32))
+    grids.append((v_off, nv_f, nu_f, 0.95))
+    v_off += nv_f * nu_f
+
+    # 3. TWO dramatic tattered wind-whipped trailing scarf ends streaming behind & downwind (+X, -Z)
+    tail_specs = [
+        # (attach_xyz, length_m, base_width, nu, nv)
+        (np.array([-0.065, 1.455, -0.082]), scarf_length,        0.155, 9, 30),
+        (np.array([ 0.015, 1.432, -0.090]), scarf_length * 0.80, 0.130, 8, 24),
+    ]
+    for attach, length, bw, nu_t, nv_t in tail_specs:
+        tP = np.zeros((nv_t, nu_t, 3), dtype=np.float64)
+        tU = np.zeros((nv_t, nu_t, 2), dtype=np.float64)
+        for iv in range(nv_t):
+            v = iv / (nv_t - 1)
+            cx = attach[0] + length * v * 0.76
+            cy = attach[1] - length * v * 0.40 + 0.025 * math.sin(v * math.pi * 2.0)
+            cz = attach[2] - 0.16 * (v ** 0.75) + 0.03 * math.sin(v * math.pi)
+            w_cur = bw * (0.62 + 0.56 * v)
+            for iu in range(nu_t):
+                u = iu / (nu_t - 1) - 0.5
+                # Weathered tattered banner tips matching char_design_sheet.png!
+                tatter_x = 0.08 * max(0.0, (v - 0.80) / 0.20) * math.sin(u * 16.0 + 0.8)
+                tP[iv, iu] = [cx + tatter_x, cy + u * w_cur * 0.82, cz + u * w_cur * 0.30]
+                tU[iv, iu] = [iu / (nu_t - 1), v * 1.8]
+        t_idx = []
+        for iv in range(nv_t - 1):
+            for iu in range(nu_t - 1):
+                a = iv * nu_t + iu
+                b, c, d = a + 1, a + nu_t, a + nu_t + 1
+                t_idx.append([a, b, d])
+                t_idx.append([a, d, c])
+        parts_pos.append(tP.reshape(-1, 3))
+        parts_uv.append(tU.reshape(-1, 2))
+        parts_idx.append(np.array(t_idx, dtype=np.int32) + v_off)
+        pm_t = np.zeros(nv_t * nu_t, dtype=bool)
+        pm_t[:2 * nu_t] = True
+        pin_masks.append(pm_t)
+        pin_joints.append(np.full(nv_t * nu_t, JOINT_INDEX["neck"], dtype=np.int32))
+        grids.append((v_off, nv_t, nu_t, 0.92))
+        v_off += nv_t * nu_t
+
+    pos = np.concatenate(parts_pos, axis=0)
+    uv = np.concatenate(parts_uv, axis=0)
+    idx = np.concatenate(parts_idx, axis=0)
+    # Keep front chest lapel drape calm & vertical while rear tattered tails billow dramatically!
+    w_weights = np.full(len(pos), 1.45, dtype=np.float64)
+    w_weights[:nv_w * nu_w] = 0.0
+    w_weights[nv_w * nu_w : nv_w * nu_w + nv_f * nu_f] = 0.24
+    prims_raw = [{"name": "ronin_scarf", "pos": pos, "uv": uv, "idx": idx, "material": 0}]
+    mats = [{"name": "ronin_scarf", "base_color": (0.62, 0.14, 0.10, 1.0), "roughness": 0.74, "metallic": 0.0, "double_sided": True}]
+    sim_meta = {
+        "pin_mask": np.concatenate(pin_masks, axis=0),
+        "pin_joint": np.concatenate(pin_joints, axis=0),
+        "grids": grids,
+        "wind_weights": w_weights,
+    }
+    return prims_raw, mats, sim_meta
+
+
+def bake_ronin_scarf(out_dir: Path, colliders_path: Path, wind_cfg: dict | None = None,
+                     scarf_length: float = 1.18, backend: str = "auto", nedo_dir: str | None = None,
+                     name: str = "film01_cloth", force: bool = False) -> dict:
+    """Bake draped multi-fold crimson ronin neck scarf + front lapel end + tattered trailing wind ribbons."""
+    out_dir = Path(out_dir).resolve()
+    out_dir.mkdir(parents=True, exist_ok=True)
+    colliders_path = Path(colliders_path).resolve()
+    coll = np.load(colliders_path)
+    fps = float(coll["fps"])
+
+    probe = detect_nedo_wsl(nedo_dir)
+    chosen = backend.lower()
+    if chosen == "auto":
+        chosen = "nedo-wsl" if probe["available"] else "verlet"
+    elif chosen == "nedo-wsl" and not probe["available"]:
+        chosen = "verlet"
+
+    coll_hash = hashlib.sha1(colliders_path.read_bytes()).hexdigest()[:12]
+    sig = json.dumps({"v": 1, "kind": "ronin_scarf", "name": name, "len": scarf_length,
+                      "coll": coll_hash, "wind": wind_cfg or {}, "be": chosen}, sort_keys=True)
+    key = hashlib.sha1(sig.encode()).hexdigest()[:12]
+    glb_path = out_dir / f"{name}.glb"
+    vcache_path = out_dir / f"{name}.vcache"
+    meta_path = out_dir / f"{name}_meta.json"
+
+    if not force and glb_path.exists() and vcache_path.exists() and meta_path.exists():
+        try:
+            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+            if meta.get("key") == key and read_vcache_header(vcache_path)["vertex_count"] == glb_total_vertices(glb_path):
+                return {**meta, "cache_hit": True}
+        except Exception:  # noqa: BLE001
+            pass
+
+    prims_raw, mats, sim_meta = _build_ronin_scarf_rest(scarf_length=scarf_length)
+    p0 = prims_raw[0]
+    nrm = compute_normals(p0["pos"], p0["idx"])
+    write_glb(glb_path, [{"pos": p0["pos"], "nrm": nrm, "uv": p0["uv"], "idx": p0["idx"], "material": 0}], mats)
+    total_verts = len(p0["pos"])
+    glb_v = glb_total_vertices(glb_path)
+    if glb_v != total_verts:
+        raise RuntimeError(f"ronin_scarf vertex mismatch: python={total_verts} vs glb={glb_v}")
+
+    # Run vectorized XPBD Verlet cloth solver (keep collar & chest lapel serene, billow rear tails strongly!)
+    frames_pos = _bake_verlet_cloth(p0["pos"], p0["idx"], sim_meta, coll, wind_cfg, fps)
+    write_vcache(vcache_path, frames_pos, fps=fps, flags=0)
+
+    hdr = read_vcache_header(vcache_path)
+    if hdr["vertex_count"] != glb_v:
+        raise RuntimeError(f"ronin_scarf vcache mismatch: {hdr['vertex_count']} != {glb_v}")
+    info = glb_info(glb_path)
+    meta = {
+        "key": key,
+        "backend": chosen,
+        "glb": str(glb_path),
+        "vcache": str(vcache_path),
+        "vertex_count": int(total_verts),
+        "glb_vertex_count": int(glb_v),
+        "frame_count": int(hdr["frame_count"]),
+        "fps": float(hdr["fps"]),
+        "triangles": int(info["triangles"]),
+        "parts": ["ronin_scarf"],
         "bounds": {"min": info["min"], "max": info["max"]},
         "cache_hit": False,
     }
