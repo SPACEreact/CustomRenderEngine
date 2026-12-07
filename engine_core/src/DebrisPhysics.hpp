@@ -12,6 +12,14 @@
 #include <string>
 #include <vector>
 
+struct SplashEvent {
+    glm::vec3 pos{0.f};
+    float speed = 6.f;
+    float radius = 1.5f;
+    float startTime = 0.f;
+    uint32_t seed = 1u;
+};
+
 struct HullCollider {   // one ship this frame: world transform + hull box in mesh space
     glm::mat4 model;
     glm::vec3 bmin, bmax;
@@ -101,6 +109,7 @@ public:
     size_t count() const;
     size_t active() const;
     bool hasDestructibles() const;
+    const std::vector<SplashEvent>& splashEvents() const;
     DestructionFrameMetrics metrics(int frame, float t, uint32_t activeDeformZones) const;
 
 private:

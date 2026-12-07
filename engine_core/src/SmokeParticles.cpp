@@ -160,7 +160,8 @@ void SmokeParticles::init(VkCore& vk, const std::string& root, const std::map<st
                 texBytes / 1048576.0);
 }
 
-uint32_t SmokeParticles::update(const ShotDesc& shot, float t, const glm::vec3& camPos) {
+uint32_t SmokeParticles::update(const ShotDesc& shot, float t, const glm::vec3& camPos,
+                                const std::vector<SplashEvent>& splashes) {
     count = 0;
     if (!ok) return 0;
     std::vector<SpriteGPU> out;
@@ -221,6 +222,66 @@ uint32_t SmokeParticles::update(const ShotDesc& shot, float t, const glm::vec3& 
             s.posSize = glm::vec4(p, sz);
             s.params = glm::vec4(a / life * 63.f, rot + spin * a, 0.f, std::min(1.f, a * 4.f) * 0.92f * lf);
             s.tint = glm::vec4(V.albedo * shade * 0.78f, 0.f);
+            s.emis = glm::vec4(0.f, 0.f, 0.f, flowSmoke);
+            out.push_back(s);
+        }
+    }
+    // Module 4: Ballistic water-impact spray plumes (triggered when Tier-1/Tier-2 debris strikes the ocean surface)
+    for (const SplashEvent& sp : splashes) {
+        if (t < sp.startTime) continue;
+        float age = t - sp.startTime;
+        if (age > 2.4f) continue;
+        Rng rng(sp.seed ^ 0x9e3779b9u);
+        float energy = std::clamp(sp.speed / 10.f, 0.55f, 2.2f);
+        float baseR = std::clamp(sp.radius, 0.9f, 5.0f);
+        // 10 upward ballistic water-jet crown columns under real gravity
+        for (int i = 0; i < 10; ++i) {
+            float delay = rng.range(0.f, 0.06f);
+            float life = rng.range(1.05f, 1.85f);
+            float a = age - delay;
+            if (a < 0.f || a > life) continue;
+            float th = rng.range(0.f, 6.2831853f);
+            float cone = rng.range(0.10f, 0.46f);
+            float vy = sp.speed * rng.range(0.82f, 1.45f) + 3.2f;
+            float vr = baseR * rng.range(1.1f, 2.5f) * energy;
+            float drag = (1.f - std::exp(-1.8f * a)) / 1.8f;
+            glm::vec3 p = sp.pos + glm::vec3(std::cos(th) * vr * cone * drag,
+                                             std::max(-0.35f, vy * a - 4.905f * a * a),
+                                             std::sin(th) * vr * cone * drag) + wind * a * 0.35f;
+            float sz = baseR * rng.range(0.55f, 1.05f) * (0.45f + 0.95f * std::sqrt(a / life));
+            float lf = lensFade(p, sz);
+            if (lf <= 0.01f) continue;
+            float fadeIn = std::min(1.f, a * 14.f);
+            float fadeOut = std::pow(std::clamp(1.f - a / life, 0.f, 1.f), 1.35f);
+            SpriteGPU s;
+            s.posSize = glm::vec4(p, sz);
+            s.params = glm::vec4((a / life) * 63.f, rng.range(0.f, 6.283f) + rng.range(-0.4f, 0.4f) * a,
+                                 0.f, fadeIn * fadeOut * 0.82f * lf);
+            s.tint = glm::vec4(1.42f, 1.52f, 1.60f, 0.f);
+            s.emis = glm::vec4(0.f, 0.f, 0.f, flowSmoke);
+            out.push_back(s);
+        }
+        // 8 radial water-surface spray skirt & lingering sea mist wisps
+        for (int i = 0; i < 8; ++i) {
+            float delay = rng.range(0.02f, 0.14f);
+            float life = rng.range(1.35f, 2.25f);
+            float a = age - delay;
+            if (a < 0.f || a > life) continue;
+            float th = rng.range(0.f, 6.2831853f);
+            float vr = baseR * rng.range(1.6f, 3.2f) * energy;
+            float drag = (1.f - std::exp(-2.1f * a)) / 2.1f;
+            float h = std::max(0.15f, rng.range(1.2f, 3.6f) * energy * a - 2.4f * a * a);
+            glm::vec3 p = sp.pos + glm::vec3(std::cos(th) * vr * drag, h, std::sin(th) * vr * drag) + wind * a * 0.55f;
+            float sz = baseR * rng.range(0.75f, 1.35f) * (0.6f + 0.85f * std::sqrt(a));
+            float lf = lensFade(p, sz);
+            if (lf <= 0.01f) continue;
+            float fadeIn = std::min(1.f, a * 10.f);
+            float fadeOut = std::pow(std::clamp(1.f - a / life, 0.f, 1.f), 1.6f);
+            SpriteGPU s;
+            s.posSize = glm::vec4(p, sz);
+            s.params = glm::vec4((a / life) * 63.f, rng.range(0.f, 6.283f) + rng.range(-0.25f, 0.25f) * a,
+                                 0.f, fadeIn * fadeOut * 0.62f * lf);
+            s.tint = glm::vec4(1.32f, 1.44f, 1.54f, 0.f);
             s.emis = glm::vec4(0.f, 0.f, 0.f, flowSmoke);
             out.push_back(s);
         }

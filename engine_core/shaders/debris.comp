@@ -1,26 +1,65 @@
 #version 450
-// GPU debris simulation: rigid splinters thrown by an explosion (or adrift), with gravity, drag,
-// buoyancy against the FFT ocean surface and quaternion spin. Writes current + previous model
-// matrices straight into the instance buffer consumed by a single instanced draw call.
+// Module 4 Tier-2 GPU micro-debris simulation (5,000-8,192 splinters, gravel shards, dust motes):
+// Gravity, 3D divergence-free curl-wind turbulence, aerodynamic drag, 3D quaternion tumble,
+// ground bounce, ocean buoyancy, near-lens clearance taper, and atomic water-crossing splash events.
 layout(local_size_x = 64) in;
-struct Particle { vec4 pos; vec4 vel; vec4 rot; vec4 ang; };   // pos.w scale, vel.w start time, ang.w seed
+
+struct Particle { vec4 pos; vec4 vel; vec4 rot; vec4 ang; }; // pos.w=scale, vel.w=startTime, ang.w=seed (>=0 unsplashed)
 struct Instance { mat4 model; mat4 prevModel; };
+
 layout(set = 0, binding = 0, std430) buffer Particles { Particle P[]; };
 layout(set = 0, binding = 1, std430) buffer Instances { Instance inst[]; };
 layout(set = 0, binding = 2) uniform sampler2D dispTex;
+layout(set = 0, binding = 3, std430) buffer MicroSplashes {
+    uint count;
+    uint pad0;
+    uint pad1;
+    uint pad2;
+    vec4 posRad[64];
+    vec4 velTime[64];
+} S;
+
 layout(push_constant) uniform PC {
     float dt; float t; float startTime; float gravity;
     float patchSize; float oceanOn; uint count; uint instOffset;
+    vec4 camPosClear; // xyz = camera pos, w = clearance radius (0 = off)
 } pc;
+
+float h13(vec3 p) {
+    p = fract(p * 0.1031);
+    p += dot(p, p.zyx + 31.32);
+    return fract((p.x + p.y) * p.z);
+}
+float vn3(vec3 p) {
+    vec3 i = floor(p), f = fract(p);
+    f = f * f * (3.0 - 2.0 * f);
+    return mix(mix(mix(h13(i), h13(i + vec3(1, 0, 0)), f.x), mix(h13(i + vec3(0, 1, 0)), h13(i + vec3(1, 1, 0)), f.x), f.y),
+               mix(mix(h13(i + vec3(0, 0, 1)), h13(i + vec3(1, 0, 1)), f.x), mix(h13(i + vec3(0, 1, 1)), h13(i + vec3(1, 1, 1)), f.x), f.y), f.z);
+}
+vec3 pot3(vec3 p) {
+    return vec3(vn3(p), vn3(p + vec3(31.7, 17.3, 11.9)), vn3(p + vec3(59.1, 43.7, 23.3)));
+}
+vec3 curlWind(vec3 p) {
+    const float e = 0.15;
+    const vec3 k0 = vec3( 1.0, -1.0, -1.0), k1 = vec3(-1.0, -1.0,  1.0);
+    const vec3 k2 = vec3(-1.0,  1.0, -1.0), k3 = vec3( 1.0,  1.0,  1.0);
+    vec3 f0 = pot3(p + k0 * e), f1 = pot3(p + k1 * e), f2 = pot3(p + k2 * e), f3 = pot3(p + k3 * e);
+    vec3 dFx = (k0 * f0.x + k1 * f1.x + k2 * f2.x + k3 * f3.x) / (4.0 * e);
+    vec3 dFy = (k0 * f0.y + k1 * f1.y + k2 * f2.y + k3 * f3.y) / (4.0 * e);
+    vec3 dFz = (k0 * f0.z + k1 * f1.z + k2 * f2.z + k3 * f3.z) / (4.0 * e);
+    return vec3(dFz.y - dFy.z, dFx.z - dFz.x, dFy.x - dFx.y);
+}
 
 vec4 qmul(vec4 a, vec4 b) { return vec4(a.w * b.xyz + b.w * a.xyz + cross(a.xyz, b.xyz), a.w * b.w - dot(a.xyz, b.xyz)); }
 mat3 qmat(vec4 q) {
     float x = q.x, y = q.y, z = q.z, w = q.w;
-    return mat3(1 - 2 * (y * y + z * z), 2 * (x * y + w * z), 2 * (x * z - w * y),
-                2 * (x * y - w * z), 1 - 2 * (x * x + z * z), 2 * (y * z + w * x),
-                2 * (x * z + w * y), 2 * (y * z - w * x), 1 - 2 * (x * x + y * y));
+    return mat3(1.0 - 2.0 * (y * y + z * z), 2.0 * (x * y + w * z), 2.0 * (x * z - w * y),
+                2.0 * (x * y - w * z), 1.0 - 2.0 * (x * x + z * z), 2.0 * (y * z + w * x),
+                2.0 * (x * z + w * y), 2.0 * (y * z - w * x), 1.0 - 2.0 * (x * x + y * y));
 }
-float waterHeight(vec2 xz) { return pc.oceanOn > 0.5 ? textureLod(dispTex, xz / pc.patchSize, 0.0).y : 0.0; }
+float waterHeight(vec2 xz) {
+    return pc.oceanOn > 0.5 ? textureLod(dispTex, xz / max(pc.patchSize, 1.0), 0.0).y : -0.3;
+}
 
 void main() {
     uint i = gl_GlobalInvocationID.x;
@@ -28,27 +67,58 @@ void main() {
     Particle p = P[i];
     uint ii = pc.instOffset + i;
     mat4 prev = inst[ii].model;
-    float dt = pc.dt;
+    float dt = max(pc.dt, 1e-5);
     bool alive = pc.t >= p.vel.w;
+
     if (alive) {
-        p.vel.xyz += vec3(0.0, pc.gravity, 0.0) * dt;
-        p.vel.xyz *= exp(-0.12 * dt);
+        float prevY = p.pos.y;
+        // Gravity + 3D curl-wind turbulence + size-dependent air drag (smaller chips catch more wind)
+        float invMass = clamp(0.45 / max(p.pos.w, 0.08), 0.6, 3.2);
+        vec3 wind = curlWind(p.pos.xyz * 0.20 + vec3(0.4, 0.15, 0.25) * pc.t) * (3.6 * invMass)
+                  + vec3(1.2, 0.2, 0.5) * invMass;
+        p.vel.xyz += (vec3(0.0, pc.gravity, 0.0) + wind) * dt;
+        float drag = (0.14 + 0.18 * invMass);
+        p.vel.xyz *= exp(-drag * dt);
         p.pos.xyz += p.vel.xyz * dt;
+
         float wh = waterHeight(p.pos.xz);
-        if (p.pos.y < wh) {
-            float sub = wh - p.pos.y;
-            p.vel.y += min(sub, 1.0) * 30.0 * dt;
-            p.vel.xyz *= exp(-2.5 * dt);
-            p.ang.xyz *= exp(-1.5 * dt);
-            if (pc.oceanOn < 0.5 && p.pos.y < 0.0) { p.pos.y = 0.0; p.vel.y = abs(p.vel.y) * 0.3; p.vel.xz *= 0.7; }
+        if (pc.oceanOn > 0.5) {
+            if (prevY >= wh && p.pos.y < wh && p.vel.y < -3.0 && p.ang.w >= 0.0) {
+                float seed = p.ang.w;
+                p.ang.w = -seed - 1.0; // one splash event per particle
+                if (fract(seed * 17.31) < 0.035) {
+                    uint idx = atomicAdd(S.count, 1u);
+                    if (idx < 64u) {
+                        S.posRad[idx] = vec4(p.pos.x, wh, p.pos.z, clamp(p.pos.w * 4.2 + 0.75, 0.9, 3.0));
+                        S.velTime[idx] = vec4(p.vel.xyz, pc.t);
+                    }
+                }
+            }
+            if (p.pos.y < wh) {
+                float sub = wh - p.pos.y;
+                p.vel.y += min(sub, 1.2) * 26.0 * dt;
+                p.vel.xyz *= exp(-2.8 * dt);
+                p.ang.xyz *= exp(-1.8 * dt);
+            }
+        } else if (p.pos.y < -0.25) {
+            p.pos.y = -0.25;
+            p.vel.y = abs(p.vel.y) * 0.28;
+            p.vel.xz *= 0.68;
+            p.ang.xyz *= 0.75;
         }
         vec4 dq = vec4(p.ang.xyz * 0.5 * dt, 0.0);
         p.rot = normalize(p.rot + qmul(dq, p.rot));
         P[i] = p;
     }
+
     float s = alive ? p.pos.w : 0.0;
+    if (s > 0.0 && pc.camPosClear.w > 0.01) {
+        float dCam = length(p.pos.xyz - pc.camPosClear.xyz);
+        float hi = max(0.95, pc.camPosClear.w * 0.78);
+        s *= smoothstep(0.42, hi, dCam);
+    }
     mat3 R = qmat(p.rot) * s;
-    mat4 M = mat4(vec4(R[0], 0.0), vec4(R[1], 0.0), vec4(R[2], 0.0), vec4(p.pos.xyz, 1.0));
-    inst[ii].prevModel = (prev[3][3] == 0.0 || !alive) ? M : prev;
+    mat4 M = s > 1e-4 ? mat4(vec4(R[0], 0.0), vec4(R[1], 0.0), vec4(R[2], 0.0), vec4(p.pos.xyz, 1.0)) : mat4(0.0);
+    inst[ii].prevModel = (prev[3][3] == 0.0 || s <= 1e-4) ? M : prev;
     inst[ii].model = M;
 }

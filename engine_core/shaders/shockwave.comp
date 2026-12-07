@@ -1,0 +1,97 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+// Module 4: 6-frame (0..0.25s) expanding supersonic refractive heat-distortion & pressure condensation shockwave ring.
+// Projects active explosion origins to screen space, distorts hdrIn with chromatic air-density lensing + sunlit Mach rim,
+// and writes to hdrOut (reuses hdrB scratch before copy-back to hdrA -> 0 MB extra RT VRAM).
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(set = 0, binding = 1) uniform sampler2D hdrIn;
+layout(set = 0, binding = 2) uniform sampler2D gDepth;
+layout(set = 0, binding = 3, r11f_g11f_b10f) uniform writeonly image2D hdrOut;
+layout(set = 0, binding = 4, std430) readonly buffer Shockwaves {
+    uvec4 countPad;       // x = active shockwave count (<= 8)
+    vec4 worldPosAge[8];  // xyz = blast world origin, w = age in seconds (0..maxAge)
+    vec4 params[8];       // x = maxAge (0.25s), y = strength, z = waveSpeed (m/s), w = worldScale
+} SW;
+
+float linearZ(float d) {
+    if (d >= 0.99999) return 3000.0;
+    const float zNear = 0.1;
+    const float zFar = 3000.0;
+    return (zNear * zFar) / max(zFar - d * (zFar - zNear), 1e-4);
+}
+
+void main() {
+    ivec2 px = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 sz = ivec2(F.screen.xy);
+    if (px.x >= sz.x || px.y >= sz.y) return;
+
+    vec2 uv = (vec2(px) + 0.5) * F.screen.zw;
+    float aspect = F.screen.x * F.screen.w;
+    float zPx = linearZ(texelFetch(gDepth, px, 0).r);
+
+    vec2 uvOff = vec2(0.0);
+    float dispMag = 0.0;
+    vec3 rimAdd = vec3(0.0);
+
+    uint n = min(SW.countPad.x, 8u);
+    for (uint i = 0u; i < n; ++i) {
+        vec3 wp = SW.worldPosAge[i].xyz;
+        float age = SW.worldPosAge[i].w;
+        float maxAge = max(SW.params[i].x, 0.05);
+        if (age <= 0.0 || age >= maxAge) continue;
+
+        vec4 clip = F.viewProj * vec4(wp, 1.0);
+        if (clip.w <= 0.25) continue;
+        vec2 cUV = clip.xy / clip.w * 0.5 + 0.5;
+
+        float u = clamp(age / maxAge, 0.0, 1.0);
+        float waveSpeed = max(SW.params[i].z, 10.0);
+        float rWorld = 1.6 + waveSpeed * age;
+        // Convert world shell radius into aspect-corrected screen UV radius (rotation-invariant vertical focal scale)
+        float projScale = max(length(vec3(F.viewProj[0][1], F.viewProj[1][1], F.viewProj[2][1])), 0.8);
+        float rUV = clamp((rWorld / clip.w) * 0.52 * projScale, 0.025, 0.85);
+
+        vec2 delta = uv - cUV;
+        vec2 deltaA = vec2(delta.x * aspect, delta.y);
+        float dist = length(deltaA);
+        if (dist < 1e-4) continue;
+        vec2 dir = vec2(deltaA.x / aspect, deltaA.y) / dist;
+
+        // Sharp supersonic compression front + subtle rarefaction trough behind it
+        float thick = mix(0.016, 0.046, u);
+        float dRing = (dist - rUV) / thick;
+        float env = (1.0 - u) * (1.0 - u) * smoothstep(0.0, 0.06, u);
+        float crest = exp(-dRing * dRing) * env;
+        float trough = -0.38 * exp(-pow(dRing + 1.35, 2.0)) * env;
+
+        // Avoid heavily distorting solid foreground silhouettes clearly in front of the expanding sphere
+        float depthFade = smoothstep(clip.w - rWorld * 1.45, clip.w - rWorld * 0.45, zPx);
+        float str = SW.params[i].y * depthFade;
+
+        float wave = (crest + trough) * str;
+        uvOff += dir * (wave * 0.032);
+        dispMag += abs(crest * str);
+
+        // Crisp sunlit Wilson-cloud pressure condensation rim + blast flash catch on the Mach shell
+        vec3 sunTint = mix(vec3(0.90, 0.95, 1.0), vec3(1.0, 0.76, 0.46), (1.0 - u) * 0.55);
+        rimAdd += sunTint * (crest * str * 0.62);
+    }
+
+    vec2 uvG = clamp(uv + uvOff, vec2(0.001), vec2(0.999));
+    vec3 col;
+    if (dispMag > 0.002) {
+        // Subtle radial chromatic air-lensing across the supersonic pressure gradient
+        vec2 uvR = clamp(uv + uvOff * 1.18, vec2(0.001), vec2(0.999));
+        vec2 uvB = clamp(uv + uvOff * 0.82, vec2(0.001), vec2(0.999));
+        col.r = textureLod(hdrIn, uvR, 0.0).r;
+        col.g = textureLod(hdrIn, uvG, 0.0).g;
+        col.b = textureLod(hdrIn, uvB, 0.0).b;
+    } else {
+        col = textureLod(hdrIn, uvG, 0.0).rgb;
+    }
+
+    col = max(col + rimAdd, vec3(0.0));
+    imageStore(hdrOut, px, vec4(col, 1.0));
+}

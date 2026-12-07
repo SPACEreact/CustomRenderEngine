@@ -82,7 +82,8 @@ private:
     uint32_t W, H;
 
     // shared resources
-    Buffer ubo, instances, exposureBuf, particles, hdrReadback, oceanH0, oceanFields, oceanReadback;
+    Buffer ubo, instances, exposureBuf, particles, microParticles, microSplashBuf, sparkBuf, shockwaveBuf,
+           hdrReadback, oceanH0, oceanFields, oceanReadback;
     FrameWriter frameWriter;
     VkCommandBuffer oceanCb = VK_NULL_HANDLE, simCb = VK_NULL_HANDLE;
     VkFence oceanFence = VK_NULL_HANDLE, simFence = VK_NULL_HANDLE;
@@ -103,12 +104,28 @@ private:
     std::string loadedVolume;
 
     VkDescriptorSetLayout frameLayout = VK_NULL_HANDLE, materialLayout = VK_NULL_HANDLE,
-                          instanceLayout = VK_NULL_HANDLE, gfxInstanceLayout = VK_NULL_HANDLE;
-    VkPipelineLayout gfxLayout = VK_NULL_HANDLE;
-    VkPipeline gbufferPipe = VK_NULL_HANDLE, oceanPipe = VK_NULL_HANDLE, shadowPipe = VK_NULL_HANDLE;
+                          instanceLayout = VK_NULL_HANDLE, gfxInstanceLayout = VK_NULL_HANDLE,
+                          sparkSetLayout = VK_NULL_HANDLE;
+    VkPipelineLayout gfxLayout = VK_NULL_HANDLE, sparkPipeLayout = VK_NULL_HANDLE;
+    VkPipeline gbufferPipe = VK_NULL_HANDLE, oceanPipe = VK_NULL_HANDLE, shadowPipe = VK_NULL_HANDLE,
+               sparkPipe = VK_NULL_HANDLE;
+    VkDescriptorSet sparkSet = VK_NULL_HANDLE;
     ComputePass gtao, gtaoBlur, volFog, volFogBlur, lighting, volume, ssgiPass, ssgiBlendPass, ssrWater, ssrBlend,
-                mbTile, mbGather, accumPass, bloomDown, bloomBlur, autoExposure, composite;
-    ComputePass oceanSpectrum, oceanFFT, oceanFinalize, debris;
+                shockwavePass, mbTile, mbGather, accumPass, bloomDown, bloomBlur, autoExposure, composite;
+    ComputePass oceanSpectrum, oceanFFT, oceanFinalize, debris, sparkSim;
+
+    // Module 4: Tier-2 GPU micro-debris, Tier-3 HDR sparks, water-crossing splashes, and 6-frame shockwaves
+    struct BlastDesc {
+        glm::vec3 pos{0.f};
+        float time = 0.f, radius = 6.f, impulse = 20.f;
+        bool isDent = false;
+    };
+    uint32_t microDebrisCap = 0, sparkCap = 0;
+    uint32_t microOffset = 0, microDebrisCount = 0, sparkCount = 0;
+    std::string microMesh, microMat;
+    std::vector<BlastDesc> shotBlasts;
+    std::vector<SplashEvent> gpuSplashes;
+    uint32_t gpuSplashSeq = 1u;
 
     // geometry scaling: octahedral impostors (Task 1) + meshlet LOD heroes (Task 2)
     Ibl ibl;
@@ -145,6 +162,8 @@ private:
     void initOcean(const OceanDesc& o);
     void dispatchOcean(const ShotDesc& shot, float oceanTime, float dtSim);
     void initDebris(const DebrisDesc& d, uint32_t offset);
+    void initMicroAndSparks(const ShotDesc& shot, uint32_t offset);
+    void stepGpuParticles(const ShotDesc& shot, float tSim, float dtSim, const glm::vec3& camPos);
     void loadVolume(const std::string& name);
     void stepSim(const ShotDesc& shot, int frame, std::vector<DrawRuntime>& draws, uint32_t debrisOffset, float tSim,
                  float dtSim, float tOcean, bool firstStep, bool recordStats, bool updateOcean, const glm::vec3& camPos,

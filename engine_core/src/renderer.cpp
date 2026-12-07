@@ -85,6 +85,25 @@ struct ParticleGPU {
     glm::vec4 pos, vel, rot, ang;
 };
 
+struct SparkGPU {
+    glm::vec4 posLife;   // xyz = pos, w = remaining life
+    glm::vec4 velStart;  // xyz = vel, w = startTime
+    glm::vec4 prevTemp;  // xyz = prevPos, w = initTempK
+    glm::vec4 meta;      // x = maxLife, y = width, z = seed, w = aliveFlag
+};
+
+struct MicroSplashBufGPU {
+    uint32_t count = 0, pad0 = 0, pad1 = 0, pad2 = 0;
+    glm::vec4 posRad[64];
+    glm::vec4 velTime[64];
+};
+
+struct ShockwaveBufGPU {
+    glm::uvec4 countPad{0u};
+    glm::vec4 worldPosAge[8];
+    glm::vec4 params[8];
+};
+
 static float halfToFloat(uint16_t h) {
     uint32_t s = (h & 0x8000u) << 16, e = (h >> 10) & 0x1f, m = h & 0x3ff, out;
     if (e == 0) {
@@ -166,13 +185,14 @@ Renderer::~Renderer() {
     vk.freeCommandBuffer(oceanCb);
     vk.freeCommandBuffer(simCb);
     for (ComputePass* p : {&gtao, &gtaoBlur, &volFog, &volFogBlur, &lighting, &volume, &ssgiPass, &ssgiBlendPass,
-                           &ssrWater, &ssrBlend, &mbTile, &mbGather, &accumPass, &bloomDown, &bloomBlur, &autoExposure,
-                           &composite, &oceanSpectrum, &oceanFFT, &oceanFinalize, &debris})
+                           &ssrWater, &ssrBlend, &shockwavePass, &mbTile, &mbGather, &accumPass, &bloomDown, &bloomBlur,
+                           &autoExposure, &composite, &oceanSpectrum, &oceanFFT, &oceanFinalize, &debris, &sparkSim})
         p->destroy(vk);
     clusterCull.destroy(vk);
-    for (VkPipeline p : {gbufferPipe, oceanPipe, shadowPipe, impostorPipe, impostorShadowPipe, meshletPipe})
+    for (VkPipeline p : {gbufferPipe, oceanPipe, shadowPipe, sparkPipe, impostorPipe, impostorShadowPipe, meshletPipe})
         if (p) vkDestroyPipeline(vk.device, p, nullptr);
     vkDestroyPipelineLayout(vk.device, gfxLayout, nullptr);
+    if (sparkPipeLayout) vkDestroyPipelineLayout(vk.device, sparkPipeLayout, nullptr);
     if (impostorLayout) vkDestroyPipelineLayout(vk.device, impostorLayout, nullptr);
     impostors.destroy(vk);
     ibl.destroy(vk);
@@ -187,7 +207,7 @@ Renderer::~Renderer() {
     }
     vk.destroyBuffer(cullStats);
     if (atlasSampler) vkDestroySampler(vk.device, atlasSampler, nullptr);
-    for (auto l : {frameLayout, materialLayout, instanceLayout, gfxInstanceLayout})
+    for (auto l : {frameLayout, materialLayout, instanceLayout, gfxInstanceLayout, sparkSetLayout})
         if (l) vkDestroyDescriptorSetLayout(vk.device, l, nullptr);
     for (auto& [k, m] : meshes) { vk.destroyBuffer(m.vbo); vk.destroyBuffer(m.ibo); }
     vk.destroyBuffer(oceanGrid.vbo);
@@ -199,7 +219,8 @@ Renderer::~Renderer() {
                      &hdrA, &hdrB, &accumHdr, &tileMax, &ldr, &oceanDisp, &oceanNormal, &rippleTex})
         vk.destroyImage(*i);
     for (auto& b : bloomMip) vk.destroyImage(b);
-    for (Buffer* b : {&ubo, &instances, &exposureBuf, &particles, &hdrReadback, &oceanH0, &oceanFields, &oceanReadback})
+    for (Buffer* b : {&ubo, &instances, &exposureBuf, &particles, &microParticles, &microSplashBuf, &sparkBuf,
+                      &shockwaveBuf, &hdrReadback, &oceanH0, &oceanFields, &oceanReadback})
         vk.destroyBuffer(*b);
     for (VkSampler s : {linearRepeat, linearClamp, nearestClamp, shadowSampler}) vkDestroySampler(vk.device, s, nullptr);
 }
@@ -224,7 +245,7 @@ void Renderer::createTargets() {
     volFogB = vk.createImage(half, FMT_HDR, st, VK_IMAGE_TYPE_2D, 1, "render_targets");
     ssgiRT = vk.createImage(half, FMT_HDR, st, VK_IMAGE_TYPE_2D, 1, "render_targets");
     ssrRT = vk.createImage(half, FMT_HDR, st, VK_IMAGE_TYPE_2D, 1, "render_targets");
-    hdrA = vk.createImage(full, FMT_HDR_COLOR, st);
+    hdrA = vk.createImage(full, FMT_HDR_COLOR, st | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT);
     hdrB = vk.createImage(full, FMT_HDR_COLOR, st);
     accumHdr = vk.createImage(full, FMT_HDR, st, VK_IMAGE_TYPE_2D, 1, "render_targets");
     tileMax = vk.createImage({groups(W, 16), groups(H, 16), 1}, VK_FORMAT_R16G16_SFLOAT, st);
@@ -284,20 +305,36 @@ void Renderer::createTargets() {
     vk.upload(exposureBuf, &expInit, sizeof(expInit));
 
     const uint32_t maxChunks = destruction.maxChunkInstances(scene, opt.root);
+    bool anyBlasts = false;
     size_t maxInst = 1, maxParticles = 1;
     for (auto& s : scene.shots) {
+        if (s.debris.enabled || !s.fractureImpacts.empty() || !s.deformations.empty() || !s.volumes.empty())
+            anyBlasts = true;
         size_t n = maxChunks;
         for (auto& d : s.draws) n += d.instances.size();
         if (s.debris.enabled) n += (size_t)s.debris.count;
         maxInst = std::max(maxInst, n);
         if (s.debris.enabled) maxParticles = std::max(maxParticles, (size_t)s.debris.count);
     }
+    microDebrisCap = anyBlasts ? 6144u : 0u;
+    sparkCap = anyBlasts ? 4096u : 0u;
+    maxInst += microDebrisCap;
     heroInstanceBase = (uint32_t)maxInst;
     size_t heroInst = 0;
     for (auto& h : scene.heroMeshes) heroInst += h.instances.size();
     instances = vk.createBuffer((maxInst + heroInst) * sizeof(InstanceGPU), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, true);
     destruction.initDeformBuffer(vk, (uint32_t)(maxInst + heroInst));
     particles = vk.createBuffer(maxParticles * sizeof(ParticleGPU), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, true);
+    microParticles = vk.createBuffer(std::max<size_t>(1, microDebrisCap) * sizeof(ParticleGPU),
+                                     VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, true, "buffers");
+    microSplashBuf = vk.createBuffer(sizeof(MicroSplashBufGPU),
+                                     VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                                     BufferMem::HostReadback, "host_visible");
+    std::memset(microSplashBuf.mapped, 0, sizeof(MicroSplashBufGPU));
+    sparkBuf = vk.createBuffer(std::max<size_t>(1, sparkCap) * sizeof(SparkGPU),
+                               VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, true, "buffers");
+    shockwaveBuf = vk.createBuffer(sizeof(ShockwaveBufGPU), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, true, "buffers");
+    std::memset(shockwaveBuf.mapped, 0, sizeof(ShockwaveBufGPU));
 
     linearRepeat = vk.createSampler(VK_FILTER_LINEAR, VK_SAMPLER_ADDRESS_MODE_REPEAT, false, 16.f);
     linearClamp = vk.createSampler(VK_FILTER_LINEAR, VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE);
@@ -807,9 +844,84 @@ void Renderer::createPipelines() {
     oceanFFT.addSet(vk, {{SB, 0, 0, {}, oceanFields.buffer}});
     oceanFinalize.create(vk, d + "ocean_finalize.comp.spv", {SB, SI, SI}, 24);
     oceanFinalize.addSet(vk, {{SB, 0, 0, {}, oceanFields.buffer}, {SI, oceanDisp.view}, {SI, oceanNormal.view}});
-    debris.create(vk, d + "debris.comp.spv", {SB, SB, CIS}, 32);
-    debris.addSet(vk, {{SB, 0, 0, {}, particles.buffer}, {SB, 0, 0, {}, instances.buffer},
-                       {CIS, oceanDisp.view, linearRepeat, G}});
+    // Module 4: Tier-2 GPU micro-debris compute sim (6,144 splinters/gravel + atomic water-crossing splashes)
+    debris.create(vk, d + "debris.comp.spv", {SB, SB, CIS, SB}, 48);
+    debris.addSet(vk, {{SB, 0, 0, {}, microParticles.buffer}, {SB, 0, 0, {}, instances.buffer},
+                       {CIS, oceanDisp.view, linearRepeat, G}, {SB, 0, 0, {}, microSplashBuf.buffer}});
+    // Module 4: Tier-3 HDR sparks compute sim + depth-tested additive graphics pass into hdrA
+    sparkSim.create(vk, d + "spark_sim.comp.spv", {SB, CIS}, 32);
+    sparkSim.addSet(vk, {{SB, 0, 0, {}, sparkBuf.buffer}, {CIS, oceanDisp.view, linearRepeat, G}});
+    sparkSetLayout = layout({SB}, VK_SHADER_STAGE_VERTEX_BIT);
+    sparkSet = alloc(sparkSetLayout);
+    writeDescriptors(vk, sparkSet, {{SB, 0, 0, {}, sparkBuf.buffer}});
+    {
+        VkDescriptorSetLayout sSets[2] = {frameLayout, sparkSetLayout};
+        VkPipelineLayoutCreateInfo spli{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+        spli.setLayoutCount = 2;
+        spli.pSetLayouts = sSets;
+        VK_CHECK(vkCreatePipelineLayout(vk.device, &spli, nullptr, &sparkPipeLayout));
+        VkShaderModule svs = vk.loadShader(d + "spark.vert.spv"), sfs = vk.loadShader(d + "spark.frag.spv");
+        VkPipelineShaderStageCreateInfo ss[2] = {
+            {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_VERTEX_BIT, svs, "main"},
+            {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_FRAGMENT_BIT, sfs, "main"}};
+        VkPipelineVertexInputStateCreateInfo svi{VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
+        VkPipelineInputAssemblyStateCreateInfo sia{VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO};
+        sia.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+        VkPipelineViewportStateCreateInfo svp{VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO};
+        svp.viewportCount = svp.scissorCount = 1;
+        VkPipelineRasterizationStateCreateInfo srs{VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO};
+        srs.polygonMode = VK_POLYGON_MODE_FILL;
+        srs.cullMode = VK_CULL_MODE_NONE;
+        srs.lineWidth = 1.f;
+        VkPipelineMultisampleStateCreateInfo sms{VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO};
+        sms.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
+        VkPipelineDepthStencilStateCreateInfo sdss{VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO};
+        sdss.depthTestEnable = VK_TRUE;
+        sdss.depthWriteEnable = VK_FALSE;
+        sdss.depthCompareOp = VK_COMPARE_OP_LESS_OR_EQUAL;
+        VkPipelineColorBlendAttachmentState scba{};
+        scba.blendEnable = VK_TRUE;
+        scba.srcColorBlendFactor = VK_BLEND_FACTOR_ONE;
+        scba.dstColorBlendFactor = VK_BLEND_FACTOR_ONE;
+        scba.colorBlendOp = VK_BLEND_OP_ADD;
+        scba.srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
+        scba.dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
+        scba.alphaBlendOp = VK_BLEND_OP_ADD;
+        scba.colorWriteMask = 0xF;
+        VkPipelineColorBlendStateCreateInfo scbs{VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO};
+        scbs.attachmentCount = 1;
+        scbs.pAttachments = &scba;
+        VkDynamicState sdyn[] = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR};
+        VkPipelineDynamicStateCreateInfo sdy{VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO};
+        sdy.dynamicStateCount = 2;
+        sdy.pDynamicStates = sdyn;
+        VkFormat sfmt = hdrA.format;
+        VkPipelineRenderingCreateInfo sri{VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO};
+        sri.colorAttachmentCount = 1;
+        sri.pColorAttachmentFormats = &sfmt;
+        sri.depthAttachmentFormat = gDepth.format;
+        VkGraphicsPipelineCreateInfo spi{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO};
+        spi.pNext = &sri;
+        spi.stageCount = 2;
+        spi.pStages = ss;
+        spi.pVertexInputState = &svi;
+        spi.pInputAssemblyState = &sia;
+        spi.pViewportState = &svp;
+        spi.pRasterizationState = &srs;
+        spi.pMultisampleState = &sms;
+        spi.pDepthStencilState = &sdss;
+        spi.pColorBlendState = &scbs;
+        spi.pDynamicState = &sdy;
+        spi.layout = sparkPipeLayout;
+        VK_CHECK(vkCreateGraphicsPipelines(vk.device, VK_NULL_HANDLE, 1, &spi, nullptr, &sparkPipe));
+        vkDestroyShaderModule(vk.device, svs, nullptr);
+        vkDestroyShaderModule(vk.device, sfs, nullptr);
+    }
+    // Module 4: 6-frame refractive supersonic shockwave pass (hdrA -> hdrB scratch, 0 MB extra RT)
+    shockwavePass.create(vk, d + "shockwave.comp.spv", {UB, CIS, CIS, SI, SB});
+    shockwavePass.addSet(vk, {{UB, 0, 0, {}, ubo.buffer}, {CIS, hdrA.view, linearClamp},
+                              {CIS, gDepth.view, nearestClamp}, {SI, hdrB.view},
+                              {SB, 0, 0, {}, shockwaveBuf.buffer}});
     smoke.init(vk, opt.root, scene.flipbooks, opt.shaderDir,
                {&gDepth, &hdrA, &ibl.irradiance.img, &shadowMap, nearestClamp, linearClamp, ibl.cubeSampler, shadowSampler,
                 ubo.buffer, frameLayout, frameSet, W, H});
@@ -1045,6 +1157,8 @@ void Renderer::setupShot(const ShotDesc& shot, std::vector<DrawRuntime>& draws, 
         initDebris(shot.debris, off);   // zeroes the debris instance range
         if (!destruction.hasActiveShotDestructibles()) physics.reset(shot.debris, debLo, debHi, staticHulls.size());
     }
+    uint32_t mOff = debrisOffset + (shot.debris.enabled ? (uint32_t)shot.debris.count : 0u);
+    initMicroAndSparks(shot, mOff);
     for (auto& v : shot.volumes)
         if (v.kind == 0 && !v.grid.empty()) { loadVolume(v.grid); break; }
 
@@ -1091,13 +1205,192 @@ void Renderer::setupShot(const ShotDesc& shot, std::vector<DrawRuntime>& draws, 
                                 shot.ocean.enabled, /*isPrewarm=*/true);
                 physics.write(&inst[debrisOffset].model);
             }
+            stepGpuParticles(shot, shotSimTime, preDt, glm::vec3(1e6f));
         }
         for (auto& r : draws)
             for (size_t i = 0; i < r.base.size(); ++i) {
                 inst[r.firstInstance + i].prevModel = inst[r.firstInstance + i].model;
                 r.prev[i] = inst[r.firstInstance + i].model;
             }
+        for (uint32_t i = 0; i < microDebrisCount; ++i)
+            inst[microOffset + i].prevModel = inst[microOffset + i].model;
         destruction.syncPrevTransforms(shot, physics, &inst[0].model, debrisOffset);
+    }
+}
+
+void Renderer::initMicroAndSparks(const ShotDesc& shot, uint32_t offset) {
+    microOffset = offset;
+    microDebrisCount = 0;
+    sparkCount = 0;
+    microMesh.clear();
+    microMat.clear();
+    shotBlasts.clear();
+    gpuSplashes.clear();
+    gpuSplashSeq = 1u;
+    if (microSplashBuf.mapped) std::memset(microSplashBuf.mapped, 0, sizeof(MicroSplashBufGPU));
+    if (shockwaveBuf.mapped) std::memset(shockwaveBuf.mapped, 0, sizeof(ShockwaveBufGPU));
+    if (microDebrisCap == 0 && sparkCap == 0) return;
+
+    // 1. Collect all blast origins (fracture impacts + dents + explosion volume bursts) in world space
+    for (const FractureImpactDesc& imp : shot.fractureImpacts) {
+        glm::vec3 wp = imp.localOrigin;
+        for (const DestructibleInstanceDesc& di : shot.destructibles) {
+            if (di.id == imp.targetId) {
+                wp = glm::vec3(di.transform * glm::vec4(imp.localOrigin, 1.f)) + di.velocity * imp.time;
+                break;
+            }
+        }
+        shotBlasts.push_back({wp, imp.time, imp.radius, imp.impulse, false});
+    }
+    for (const VolumeDesc& V : shot.volumes) {
+        if (V.kind != 1) continue;
+        glm::vec3 ext = (V.bmax - V.bmin) * 0.5f;
+        glm::vec3 c((V.bmin.x + V.bmax.x) * 0.5f, V.bmin.y + ext.y * 0.35f, (V.bmin.z + V.bmax.z) * 0.5f);
+        bool dup = false;
+        for (const BlastDesc& b : shotBlasts) {
+            if (glm::length(b.pos - c) < 5.0f && std::fabs(b.time - V.startTime) < 0.25f) { dup = true; break; }
+        }
+        if (!dup) shotBlasts.push_back({c, V.startTime, std::min(ext.x, ext.z), 20.f, V.emissionStrength < 40.f});
+    }
+    if (shotBlasts.empty()) return;
+
+    // 2. Choose crisp micro-debris mesh matching shot material (wood splinters vs stone gravel)
+    if (shot.debris.enabled && meshes.count(shot.debris.mesh)) {
+        microMesh = shot.debris.mesh;
+        microMat = shot.debris.material;
+    } else if (meshes.count("debris_splinter")) {
+        microMesh = "debris_splinter";
+        microMat = "debris_splinter_mat";
+    } else if (meshes.count("debris_stone")) {
+        microMesh = "debris_stone";
+        microMat = "debris_stone_mat";
+    } else if (meshes.count("debris_shard")) {
+        microMesh = "debris_shard";
+        microMat = "debris_shard_mat";
+    }
+
+    uint32_t seedBase = (uint32_t)(shot.startFrame * 131 + shot.camSeed * 17 + 4242);
+    std::mt19937 rng(seedBase);
+    std::uniform_real_distribution<float> U(0.f, 1.f);
+
+    // 3. Populate Tier-2 GPU micro-debris (5,400..6,144 chips/splinters/gravel)
+    if (!microMesh.empty() && microDebrisCap > 0 && microOffset + microDebrisCap <= heroInstanceBase) {
+        bool isStone = (microMesh == "debris_stone");
+        uint32_t total = microDebrisCap;
+        uint32_t nBlasts = (uint32_t)shotBlasts.size();
+        auto* pDst = (ParticleGPU*)microParticles.mapped;
+        auto* inst = (InstanceGPU*)instances.mapped;
+        for (uint32_t i = 0; i < total; ++i) {
+            const BlastDesc& b = shotBlasts[i % nBlasts];
+            float th = U(rng) * 6.2831853f;
+            float cosP = U(rng) * 1.35f - 0.35f; // mostly upward/radial hemisphere
+            cosP = std::clamp(cosP, -0.4f, 1.f);
+            float sinP = std::sqrt(std::max(0.f, 1.f - cosP * cosP));
+            glm::vec3 dir(sinP * std::cos(th), cosP, sinP * std::sin(th));
+            // Mix of fine dust chips & medium splinters/gravel shards
+            float sc = isStone ? (0.045f + std::pow(U(rng), 2.4f) * 0.14f)
+                               : (0.11f + std::pow(U(rng), 2.2f) * 0.36f);
+            float spd = (b.isDent ? 0.65f : 1.0f) * (9.f + U(rng) * 26.f) * (0.75f + 0.015f * b.impulse);
+            glm::vec3 origin = b.pos + glm::vec3(U(rng) - 0.5f, U(rng) - 0.25f, U(rng) - 0.5f) * std::min(b.radius * 0.65f, 3.6f);
+            glm::vec3 ax = glm::normalize(glm::vec3(U(rng) - 0.5f, U(rng) - 0.5f, U(rng) - 0.5f) + 1e-4f);
+            glm::quat q = glm::angleAxis(U(rng) * 6.2831853f, ax);
+            glm::vec3 av = glm::normalize(glm::vec3(U(rng) - 0.5f, U(rng) - 0.5f, U(rng) - 0.5f) + 1e-4f) * (8.f + U(rng) * 22.f);
+            ParticleGPU qP;
+            qP.pos = glm::vec4(origin, sc);
+            qP.vel = glm::vec4(dir * spd, b.time + U(rng) * 0.14f);
+            qP.rot = glm::vec4(q.x, q.y, q.z, q.w);
+            qP.ang = glm::vec4(av, 0.01f + U(rng) * 999.f); // positive seed -> unsplashed
+            pDst[i] = qP;
+            inst[microOffset + i] = {glm::mat4(0.f), glm::mat4(0.f)};
+        }
+        microDebrisCount = total;
+    }
+
+    // 4. Populate Tier-3 incandescent HDR sparks (3,584..4,096 velocity-stretched curl-wind embers)
+    if (sparkCap > 0) {
+        uint32_t total = sparkCap;
+        uint32_t nBlasts = (uint32_t)shotBlasts.size();
+        auto* sDst = (SparkGPU*)sparkBuf.mapped;
+        for (uint32_t i = 0; i < total; ++i) {
+            const BlastDesc& b = shotBlasts[i % nBlasts];
+            float th = U(rng) * 6.2831853f;
+            float cosP = std::clamp(U(rng) * 1.45f - 0.45f, -0.5f, 1.f);
+            float sinP = std::sqrt(std::max(0.f, 1.f - cosP * cosP));
+            glm::vec3 dir(sinP * std::cos(th), cosP, sinP * std::sin(th));
+            float spd = (b.isDent ? 0.72f : 1.0f) * (13.f + U(rng) * 34.f);
+            glm::vec3 origin = b.pos + glm::vec3(U(rng) - 0.5f, U(rng) - 0.2f, U(rng) - 0.5f) * std::min(b.radius * 0.55f, 3.2f);
+            float life = 0.50f + std::pow(U(rng), 1.45f) * 1.85f;
+            float initTemp = 3800.f + U(rng) * 2600.f; // 3800K..6400K Kelvin blackbody
+            float width = 0.028f + U(rng) * 0.044f;
+            SparkGPU sp{};
+            sp.posLife = glm::vec4(origin, life);
+            sp.velStart = glm::vec4(dir * spd, b.time + U(rng) * 0.22f);
+            sp.prevTemp = glm::vec4(origin, initTemp);
+            sp.meta = glm::vec4(life, width, U(rng) * 100.f, 0.f);
+            sDst[i] = sp;
+        }
+        sparkCount = total;
+    }
+}
+
+void Renderer::stepGpuParticles(const ShotDesc& shot, float tSim, float dtSim, const glm::vec3& camPos) {
+    if (microDebrisCount == 0 && sparkCount == 0) return;
+    vk.beginCommandBuffer(simCb);
+    if (microDebrisCount > 0) {
+        struct {
+            float dt, t, start, gravity, patch, oceanOn;
+            uint32_t count, offset;
+            glm::vec4 camPosClear;
+        } pc{dtSim, tSim, 0.f, shot.debris.enabled ? shot.debris.gravity : -9.81f,
+             shot.ocean.enabled ? shot.ocean.patchSize : 140.f, shot.ocean.enabled ? 1.f : 0.f,
+             microDebrisCount, microOffset, glm::vec4(camPos, shot.camClearance)};
+        debris.bind(simCb);
+        vkCmdPushConstants(simCb, debris.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
+        vkCmdDispatch(simCb, groups(microDebrisCount, 64), 1, 1);
+    }
+    if (sparkCount > 0) {
+        struct {
+            float dt, t, gravity, patch, oceanOn, windStrength;
+            uint32_t count, pad;
+        } spc{dtSim, tSim, shot.debris.enabled ? shot.debris.gravity : -9.81f,
+              shot.ocean.enabled ? shot.ocean.patchSize : 140.f, shot.ocean.enabled ? 1.f : 0.f,
+              11.5f, sparkCount, 0u};
+        sparkSim.bind(simCb);
+        vkCmdPushConstants(simCb, sparkSim.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(spc), &spc);
+        vkCmdDispatch(simCb, groups(sparkCount, 64), 1, 1);
+    }
+    VkCore::memoryBarrier(simCb, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_WRITE_BIT,
+                          VK_PIPELINE_STAGE_2_HOST_BIT | VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT,
+                          VK_ACCESS_2_HOST_READ_BIT | VK_ACCESS_2_SHADER_READ_BIT);
+    vk.submitWithFence(simCb, simFence);
+    vk.waitFence(simFence);
+
+    // Drain atomic GPU water-crossing splash events from Tier-2 micro-debris into host splash ring
+    auto* ms = (MicroSplashBufGPU*)microSplashBuf.mapped;
+    if (ms && ms->count > 0) {
+        uint32_t n = std::min(ms->count, 64u);
+        for (uint32_t i = 0; i < n; ++i) {
+            glm::vec3 pos = glm::vec3(ms->posRad[i]);
+            float rad = ms->posRad[i].w;
+            float spd = std::clamp(-ms->velTime[i].y, 4.0f, 20.f);
+            float st = ms->velTime[i].w;
+            bool dup = false;
+            for (const SplashEvent& ex : gpuSplashes) {
+                if (std::fabs(st - ex.startTime) < 0.14f && glm::length(glm::vec2(pos.x - ex.pos.x, pos.z - ex.pos.z)) < 2.2f) {
+                    dup = true;
+                    break;
+                }
+            }
+            if (dup) continue;
+            if (gpuSplashes.size() >= 48) {
+                auto it = std::min_element(gpuSplashes.begin(), gpuSplashes.end(),
+                                           [](const SplashEvent& a, const SplashEvent& b) { return a.startTime < b.startTime; });
+                if (it != gpuSplashes.end() && (tSim - it->startTime) > 1.8f) gpuSplashes.erase(it);
+                else break;
+            }
+            gpuSplashes.push_back({pos, spd, rad, st, (gpuSplashSeq++ * 2246822519u) ^ 0x55aa55aau});
+        }
+        ms->count = 0u;
     }
 }
 
@@ -1280,6 +1573,7 @@ void Renderer::stepSim(const ShotDesc& shot, int frame, std::vector<DrawRuntime>
             std::printf("[debris] t=%.2f active=%d air=%d water=%d meanY=%.2f\n", tSim, n, air, waterCnt, n ? ym / n : 0.0);
         }
     }
+    stepGpuParticles(shot, tSim, dtSim, camPos);
 }
 
 void Renderer::renderFrame(const ShotDesc& shot, int frame, std::vector<DrawRuntime>& draws, uint32_t debrisOffset,
@@ -1609,24 +1903,30 @@ void Renderer::renderFrame(const ShotDesc& shot, int frame, std::vector<DrawRunt
             else if (ibl.procBaked) ibl.bakeHdri(vk, opt.shaderDir);
             shotIblReady = true;
         }
-        smoke.update(shot, tSim, eyePos);
+        std::vector<SplashEvent> allSplashes = physics.splashEvents();
+        allSplashes.insert(allSplashes.end(), gpuSplashes.begin(), gpuSplashes.end());
+        smoke.update(shot, tSim, eyePos, allSplashes);
+
+        // Update active 6-frame (0..0.25 s) supersonic refractive shockwaves
+        uint32_t activeShockwaves = 0u;
+        if (auto* sw = (ShockwaveBufGPU*)shockwaveBuf.mapped) {
+            for (const BlastDesc& b : shotBlasts) {
+                if (activeShockwaves >= 8u) break;
+                float age = tSim - b.time;
+                if (age > 0.002f && age < 0.25f) {
+                    sw->worldPosAge[activeShockwaves] = glm::vec4(b.pos, age);
+                    sw->params[activeShockwaves] = glm::vec4(0.25f, b.isDent ? 0.65f : 1.0f, 44.f, std::max(b.radius, 2.f));
+                    ++activeShockwaves;
+                }
+            }
+            sw->countPad = glm::uvec4(activeShockwaves, 0u, 0u, 0u);
+        }
 
         // ---------------------------------------------------------------- record sub-frame
         FrameWriter::Slot* outSlot = isFinal ? &frameWriter.acquireSlot() : nullptr;
         VkCommandBuffer cb = outSlot ? outSlot->cb : simCb;
         VkFence fence = outSlot ? outSlot->fence : simFence;
         vk.beginCommandBuffer(cb);
-        if (false) {   // former GPU debris integrator (debris.comp), superseded by Jolt Physics
-            struct {
-                float dt, t, start, gravity, patch, oceanOn;
-                uint32_t count, offset;
-            } pc{dtSim, tSim, shot.debris.startTime, shot.debris.gravity, shot.ocean.patchSize, shot.ocean.enabled ? 1.f : 0.f,
-                 (uint32_t)shot.debris.count, debrisOffset};
-            debris.bind(cb);
-            vkCmdPushConstants(cb, debris.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, 32, &pc);
-            vkCmdDispatch(cb, groups((uint32_t)shot.debris.count, 64), 1, 1);
-            fullBarrier(cb);
-        }
 
         // ---------------------------------------------------------------- meshlet culling + LOD (compute)
         const float tanHalf = std::tan(glm::radians(cam.fov) * 0.5f);
@@ -1707,6 +2007,8 @@ void Renderer::renderFrame(const ShotDesc& shot, int frame, std::vector<DrawRunt
             destruction.drawDestructibles(cb, shadowPass, bindMaterial);
             if (shot.debris.enabled && meshes.count(shot.debris.mesh))
                 drawMesh(meshes.at(shot.debris.mesh), shot.debris.material, debrisOffset, (uint32_t)shot.debris.count);
+            if (microDebrisCount > 0 && meshes.count(microMesh))
+                drawMesh(meshes.at(microMesh), microMat, microOffset, microDebrisCount);
             // hero meshes: GPU-culled meshlet LOD through vkCmdDrawIndexedIndirect (plain mesh when small)
             for (auto& h : heroes) {
                 if (!h.meshlet) {
@@ -1863,7 +2165,37 @@ void Renderer::renderFrame(const ShotDesc& shot, int frame, std::vector<DrawRunt
         }
         smoke.record(cb);
         fullBarrier(cb);
-        // Module 3: 1-Bounce Stochastic SSGI (after Lighting + Volume + Smoke so fireballs & sails bounce GI!)
+        // Module 4 Tier-3: Velocity-stretched HDR sparks (depth-tested additive into hdrA, BEFORE SSGI + SSR + Accum!)
+        if (sparkCount > 0 && sparkPipe) {
+            VkRenderingAttachmentInfo ca{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
+            ca.imageView = hdrA.view;
+            ca.imageLayout = VK_IMAGE_LAYOUT_GENERAL;
+            ca.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+            ca.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+            VkRenderingAttachmentInfo da{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
+            da.imageView = gDepth.view;
+            da.imageLayout = VK_IMAGE_LAYOUT_GENERAL;
+            da.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+            da.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+            VkRenderingInfo ri{VK_STRUCTURE_TYPE_RENDERING_INFO};
+            ri.renderArea = {{0, 0}, {W, H}};
+            ri.layerCount = 1;
+            ri.colorAttachmentCount = 1;
+            ri.pColorAttachments = &ca;
+            ri.pDepthAttachment = &da;
+            vkCmdBeginRendering(cb, &ri);
+            VkViewport vp{0, 0, (float)W, (float)H, 0, 1};
+            VkRect2D sc{{0, 0}, {W, H}};
+            vkCmdSetViewport(cb, 0, 1, &vp);
+            vkCmdSetScissor(cb, 0, 1, &sc);
+            vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, sparkPipe);
+            VkDescriptorSet sSets[2] = {frameSet, sparkSet};
+            vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, sparkPipeLayout, 0, 2, sSets, 0, nullptr);
+            vkCmdDraw(cb, 6, sparkCount, 0, 0);
+            vkCmdEndRendering(cb);
+            fullBarrier(cb);
+        }
+        // Module 3: 1-Bounce Stochastic SSGI (after Lighting + Volume + Smoke + Sparks so fire & embers bounce GI!)
         if (K.ssgiStrength > 0.001f) {
             ssgiPass.bind(cb);
             vkCmdDispatch(cb, groups(ssgiRT.extent.width, 8), groups(ssgiRT.extent.height, 8), 1);
@@ -1872,13 +2204,25 @@ void Renderer::renderFrame(const ShotDesc& shot, int frame, std::vector<DrawRunt
             vkCmdDispatch(cb, groups(W, 8), groups(H, 8), 1);
             fullBarrier(cb);
         }
-        // Screen-Space Water & Wet Clearcoat Reflections (after Lighting + Volume + Smoke + SSGI!)
+        // Screen-Space Water & Wet Clearcoat Reflections (after Lighting + Volume + Smoke + Sparks + SSGI!)
         if (K.ssrStrength > 0.01f) {
             ssrWater.bind(cb);
             vkCmdDispatch(cb, groups(ssrRT.extent.width, 8), groups(ssrRT.extent.height, 8), 1);
             fullBarrier(cb);
             ssrBlend.bind(cb);
             vkCmdDispatch(cb, groups(W, 8), groups(H, 8), 1);
+            fullBarrier(cb);
+        }
+        // Module 4: 6-Frame Supersonic Refractive Shockwave Ring (hdrA -> hdrB scratch -> hdrA, 0 MB extra RT)
+        if (activeShockwaves > 0u) {
+            shockwavePass.bind(cb);
+            vkCmdDispatch(cb, groups(W, 8), groups(H, 8), 1);
+            fullBarrier(cb);
+            VkImageCopy ic{};
+            ic.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+            ic.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+            ic.extent = {W, H, 1};
+            vkCmdCopyImage(cb, hdrB.image, VK_IMAGE_LAYOUT_GENERAL, hdrA.image, VK_IMAGE_LAYOUT_GENERAL, 1, &ic);
             fullBarrier(cb);
         }
 

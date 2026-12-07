@@ -130,6 +130,7 @@ struct Piece {
     float scale, start;
     BodyID id;
     bool added = false;
+    float lastY = 1e6f;
     glm::mat4 model{0.f}, prev{0.f};
 };
 
@@ -149,6 +150,7 @@ struct ChunkRuntime {
     RefConst<Shape> shape;
     BodyID bodyId;
     bool inWorld = false;
+    float lastY = 1e6f;
     glm::mat4 model{1.f}, prev{1.f};
     glm::vec3 initialAnchorWorldPos{0.f};
 };
@@ -170,6 +172,7 @@ struct IslandRuntime {
     float spawnTime = 0.f;
     float buoyancy = 1.f;
     bool floodedShip = false;
+    float lastY = 1e6f;
 };
 
 struct DestructibleBodyRuntime {
@@ -224,6 +227,8 @@ struct DebrisPhysics::Impl {
     std::mt19937 fracRng{1337u};
     std::vector<glm::vec3> camCorridor;
     float camClearance = 0.f;
+    std::vector<SplashEvent> splashes;
+    uint32_t splashSeq = 1u;
 
     ~Impl() {
         if (sys) sys->SetContactListener(nullptr);
@@ -257,6 +262,7 @@ DebrisPhysics::~DebrisPhysics() = default;
 size_t DebrisPhysics::count() const { return m->pieces.size(); }
 size_t DebrisPhysics::active() const { return m->nActive; }
 bool DebrisPhysics::hasDestructibles() const { return !m->bodies.empty(); }
+const std::vector<SplashEvent>& DebrisPhysics::splashEvents() const { return m->splashes; }
 
 void DebrisPhysics::reset(const DebrisDesc& d, glm::vec3 meshMin, glm::vec3 meshMax, size_t hullCount) {
     resetWithDestruction(d, meshMin, meshMax, hullCount, false, 0.f, {}, {});
@@ -275,6 +281,8 @@ void DebrisPhysics::resetWithDestruction(const DebrisDesc& d, glm::vec3 debrisMi
     m->impacts.clear();
     m->camCorridor.clear();
     m->camClearance = 0.f;
+    m->splashes.clear();
+    m->splashSeq = 1u;
     m->hasGround = false;
     m->nActive = 0;
     m->meshMin = debrisMin;
@@ -701,17 +709,17 @@ void DebrisPhysics::stepAll(float t, float dt, const std::vector<HullCollider>& 
                     glm::vec3 kickL(0.f);
                     if (kind == "collapse") {
                         kickL = glm::vec3(rad.x * 0.25f, -0.55f, rad.z * 0.35f) * (imp.impulse * 0.28f * atten);
-                        outSpin = 1.6f * atten;
+                        outSpin = 2.4f * atten;
                     } else if (kind == "dismast") {
                         kickL = (dir * 0.65f + glm::vec3(0.25f, 0.22f, 0.15f)) * (imp.impulse * 0.42f * atten);
-                        outSpin = 2.4f * atten;
+                        outSpin = 3.6f * atten;
                     } else if (kind == "split") {
                         float side = glm::dot(rel, splitNormal) >= 0.f ? 1.f : -1.f;
                         kickL = (rad * 0.55f + splitNormal * (side * 0.45f) + glm::vec3(0.f, 0.42f, 0.f)) * (imp.impulse * 0.55f * atten);
-                        outSpin = 3.2f * atten;
+                        outSpin = 4.8f * atten;
                     } else {
                         kickL = (rad * 0.72f + dir * 0.35f + glm::vec3(0.f, 0.35f, 0.f)) * (imp.impulse * 0.65f * atten);
-                        outSpin = 4.0f * atten;
+                        outSpin = 5.6f * atten;
                     }
                     return Rparent * kickL;
                 };
@@ -831,9 +839,40 @@ void DebrisPhysics::stepAll(float t, float dt, const std::vector<HullCollider>& 
         }
     }
 
-    // 6. Archimedes buoyancy + water drag on dynamic splinters, chunks, and islands
+    // 6. Archimedes buoyancy + water drag + ballistic water-crossing splash detector
     const Vec3 g(0, m->gravity, 0);
     if (oceanEnabled) {
+        auto emitSplash = [&](glm::vec3 pos, float impactSpeed, float radius) {
+            if (m->splashes.size() >= 96) {
+                // Evict oldest expired splash if full
+                auto it = std::min_element(m->splashes.begin(), m->splashes.end(),
+                                           [](const SplashEvent& a, const SplashEvent& b) { return a.startTime < b.startTime; });
+                if (it != m->splashes.end() && (t - it->startTime) > 1.8f) m->splashes.erase(it);
+                else return;
+            }
+            for (const SplashEvent& ex : m->splashes) {
+                if (std::fabs(t - ex.startTime) < 0.14f && glm::length(glm::vec2(pos.x - ex.pos.x, pos.z - ex.pos.z)) < 2.2f)
+                    return;
+            }
+            SplashEvent ev;
+            ev.pos = pos;
+            ev.speed = std::clamp(impactSpeed, 3.5f, 24.f);
+            ev.radius = std::clamp(radius, 0.9f, 5.2f);
+            ev.startTime = t;
+            ev.seed = m->splashSeq++ * 2654435761u;
+            m->splashes.push_back(ev);
+        };
+        auto checkSplash = [&](BodyID id, float& lastY, float rad, float minScaleWeight) {
+            RVec3 pos = bi.GetCenterOfMassPosition(id);
+            float curY = (float)pos.GetY();
+            float x = (float)pos.GetX(), z = (float)pos.GetZ();
+            float wh = water(x, z);
+            if (lastY < 1e5f && lastY >= wh + 0.05f && curY < wh + 0.05f) {
+                float vy = (float)bi.GetLinearVelocity(id).GetY();
+                if (vy < -2.5f) emitSplash(glm::vec3(x, wh, z), -vy * minScaleWeight, rad * 1.45f);
+            }
+            lastY = curY;
+        };
         auto applyWater = [&](BodyID id, float radius, float buoyancy, float linDrag, float angDrag) {
             RVec3 pos = bi.GetCenterOfMassPosition(id);
             float x = (float)pos.GetX(), z = (float)pos.GetZ();
@@ -845,13 +884,19 @@ void DebrisPhysics::stepAll(float t, float dt, const std::vector<HullCollider>& 
             bi.ApplyBuoyancyImpulse(id, RVec3(x, h, z), toJ(n), buoyancy, linDrag, angDrag, Vec3::sZero(), g, dt);
         };
         for (Piece& p : m->pieces)
-            if (p.added) applyWater(p.id, 2.5f * p.scale, 1.9f, 1.4f, 0.8f);
-        for (const DestructibleBodyRuntime& br : m->bodies) {
-            for (const ChunkRuntime& cr : br.chunks)
-                if (cr.detached && cr.inWorld && cr.islandIdx < 0)
+            if (p.added) {
+                if (p.scale >= 0.72f) checkSplash(p.id, p.lastY, p.scale * 1.3f, 0.85f);
+                applyWater(p.id, 2.5f * p.scale, 1.9f, 1.4f, 0.8f);
+            }
+        for (DestructibleBodyRuntime& br : m->bodies) {
+            for (ChunkRuntime& cr : br.chunks)
+                if (cr.detached && cr.inWorld && cr.islandIdx < 0) {
+                    checkSplash(cr.bodyId, cr.lastY, cr.radius * 1.35f, 1.15f);
                     applyWater(cr.bodyId, cr.radius * 1.4f, br.spec.desc.buoyancy, 1.35f, 0.9f);
-            for (const IslandRuntime& isl : br.islands) {
+                }
+            for (IslandRuntime& isl : br.islands) {
                 if (!isl.active) continue;
+                checkSplash(isl.bodyId, isl.lastY, isl.radius * 1.6f, 1.25f);
                 float buoy = isl.buoyancy;
                 if (isl.floodedShip) {
                     // Flooded broken hull section gradually loses buoyancy so it lists and sinks dramatically

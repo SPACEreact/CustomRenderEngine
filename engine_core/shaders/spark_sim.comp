@@ -1,0 +1,81 @@
+#version 450
+// Module 4 Tier-3 incandescent HDR spark compute simulator (3,000-4,096 embers):
+// Gravity, lively 3D divergence-free curl-noise wind turbulence, ground skitter bounce, and ocean quench.
+layout(local_size_x = 64) in;
+
+struct Spark {
+    vec4 posLife;   // xyz = world pos, w = remaining life (s)
+    vec4 velStart;  // xyz = world vel, w = startTime (s)
+    vec4 prevTemp;  // xyz = prev world pos, w = initial Kelvin temp (3600..6400)
+    vec4 meta;      // x = maxLife (s), y = world width (m), z = seed, w = aliveFlag (0/1)
+};
+
+layout(set = 0, binding = 0, std430) buffer Sparks { Spark S[]; };
+layout(set = 0, binding = 1) uniform sampler2D dispTex;
+
+layout(push_constant) uniform PC {
+    float dt; float t; float gravity; float patchSize;
+    float oceanOn; float windStrength; uint count; uint pad;
+} pc;
+
+float h13(vec3 p) {
+    p = fract(p * 0.1031);
+    p += dot(p, p.zyx + 31.32);
+    return fract((p.x + p.y) * p.z);
+}
+float vn3(vec3 p) {
+    vec3 i = floor(p), f = fract(p);
+    f = f * f * (3.0 - 2.0 * f);
+    return mix(mix(mix(h13(i), h13(i + vec3(1, 0, 0)), f.x), mix(h13(i + vec3(0, 1, 0)), h13(i + vec3(1, 1, 0)), f.x), f.y),
+               mix(mix(h13(i + vec3(0, 0, 1)), h13(i + vec3(1, 0, 1)), f.x), mix(h13(i + vec3(0, 1, 1)), h13(i + vec3(1, 1, 1)), f.x), f.y), f.z);
+}
+vec3 pot3(vec3 p) {
+    return vec3(vn3(p), vn3(p + vec3(31.7, 17.3, 11.9)), vn3(p + vec3(59.1, 43.7, 23.3)));
+}
+vec3 curlWind(vec3 p) {
+    const float e = 0.14;
+    const vec3 k0 = vec3( 1.0, -1.0, -1.0), k1 = vec3(-1.0, -1.0,  1.0);
+    const vec3 k2 = vec3(-1.0,  1.0, -1.0), k3 = vec3( 1.0,  1.0,  1.0);
+    vec3 f0 = pot3(p + k0 * e), f1 = pot3(p + k1 * e), f2 = pot3(p + k2 * e), f3 = pot3(p + k3 * e);
+    vec3 dFx = (k0 * f0.x + k1 * f1.x + k2 * f2.x + k3 * f3.x) / (4.0 * e);
+    vec3 dFy = (k0 * f0.y + k1 * f1.y + k2 * f2.y + k3 * f3.y) / (4.0 * e);
+    vec3 dFz = (k0 * f0.z + k1 * f1.z + k2 * f2.z + k3 * f3.z) / (4.0 * e);
+    return vec3(dFz.y - dFy.z, dFx.z - dFz.x, dFy.x - dFx.y);
+}
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= pc.count) return;
+    Spark sp = S[i];
+    float dt = max(pc.dt, 1e-5);
+    if (pc.t < sp.velStart.w || sp.posLife.w <= 0.0) {
+        sp.meta.w = 0.0;
+        S[i] = sp;
+        return;
+    }
+
+    bool firstStep = sp.meta.w < 0.5;
+    sp.prevTemp.xyz = firstStep ? (sp.posLife.xyz - sp.velStart.xyz * max(dt, 0.014)) : sp.posLife.xyz;
+
+    // Lively 3D curl-noise wind turbulence + lighter ember gravity + buoyant hot-air lift + drag
+    vec3 curl = curlWind(sp.posLife.xyz * 0.32 + vec3(0.7, 0.35, 0.5) * pc.t);
+    vec3 acc = vec3(0.0, pc.gravity * 0.62 + 1.8, 0.0) + curl * pc.windStrength + vec3(1.6, 0.4, 0.7);
+    sp.velStart.xyz += acc * dt;
+    sp.velStart.xyz *= exp(-1.05 * dt);
+    sp.posLife.xyz += sp.velStart.xyz * dt;
+    sp.posLife.w -= dt;
+
+    if (pc.oceanOn > 0.5) {
+        float wh = textureLod(dispTex, sp.posLife.xz / max(pc.patchSize, 1.0), 0.0).y;
+        if (sp.posLife.y < wh + 0.04) {
+            sp.posLife.w = 0.0; // incandescent ember quenches in the ocean
+        }
+    } else if (sp.posLife.y < -0.2) {
+        sp.posLife.y = -0.2;
+        sp.velStart.y = abs(sp.velStart.y) * 0.48;
+        sp.velStart.xz *= 0.78;
+    }
+
+    sp.meta.w = sp.posLife.w > 0.0 ? 1.0 : 0.0;
+    S[i] = sp;
+}
