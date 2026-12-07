@@ -37,6 +37,7 @@ DEFAULT_LOOK: dict[str, Any] = {
         "contact_shadow_length": 0.9,
         "gtao_strength": 1.0,
         "gtao_radius": 1.8,
+        "ssgi_strength": 1.0,
         "shadow_map_size": None,
     },
     "atmosphere": {
@@ -104,6 +105,7 @@ _CLAMPS: dict[tuple[str, str], tuple[float, float]] = {
     ("lighting", "contact_shadow_length"): (0.05, 5.0),
     ("lighting", "gtao_strength"): (0.0, 2.5),
     ("lighting", "gtao_radius"): (0.1, 8.0),
+    ("lighting", "ssgi_strength"): (0.0, 2.5),
     ("atmosphere", "fog_density_mul"): (0.0, 8.0),
     ("atmosphere", "mie_g"): (-0.9, 0.95),
     ("atmosphere", "mie_intensity"): (0.0, 4.0),

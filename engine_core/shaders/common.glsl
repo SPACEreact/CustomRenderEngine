@@ -55,6 +55,8 @@ layout(set = 0, binding = 0, std140) uniform Frame {
     // ---- Module 1: offline sub-frame accumulation & temporal convergence
     vec4 subframeParams;    // x = subIdx, y = subCount, z = dofApertureR (m), w = focalDist (m)
     ivec4 sampleInfo;       // x = monotonic sampleIndex (frame*subCount + subIdx), y..w = reserved
+    // ---- Module 3/6: SSGI + Vision3 Halation + Anamorphic Bloom
+    vec4 cinemaParams;      // x = ssgiStrength, y = halationThreshold, z = anamorphicBloom, w = reserved
 } F;
 
 const float PI = 3.14159265359;
@@ -124,12 +126,13 @@ vec3 blackbodyKelvin(float T) {
     return lin * rad;
 }
 
-// Module 2: Fast 2-octave divergence-free 3D curl noise (tetrahedral finite difference, 4 samples)
+// Module 2: Fast divergence-free 3D curl noise (tetrahedral finite difference, 4 samples)
 vec3 potential3(vec3 p) {
-    float n1 = vnoise3(p) + 0.5 * vnoise3(p * 2.07 + vec3(13.1, 7.7, 5.3));
-    float n2 = vnoise3(p + vec3(31.7, 17.3, 11.9)) + 0.5 * vnoise3(p * 2.07 + vec3(41.3, 29.1, 19.7));
-    float n3 = vnoise3(p + vec3(59.1, 43.7, 23.3)) + 0.5 * vnoise3(p * 2.07 + vec3(71.9, 53.3, 37.1));
-    return vec3(n1, n2, n3);
+    return vec3(
+        vnoise3(p),
+        vnoise3(p + vec3(31.7, 17.3, 11.9)),
+        vnoise3(p + vec3(59.1, 43.7, 23.3))
+    );
 }
 vec3 curlNoise3(vec3 p) {
     const float e = 0.12;

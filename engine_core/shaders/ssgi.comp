@@ -1,0 +1,122 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+// Module 3: Half-resolution 1-Bounce Stochastic Screen-Space Global Illumination (SSGI).
+// Runs AFTER Lighting + Volume + Smoke so blazing 6000K fireballs, glowing embers, sunlit sails,
+// and sky-lit decks physically bounce indirect diffuse radiance onto nearby hulls, masonry & debris.
+// Casts 4 cosine-weighted hemisphere rays x 12 adaptive steps/sub-frame (= 32 GI rays/px over 8x).
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = 0, binding = 1) uniform sampler2D hdrIn;
+layout(set = 0, binding = 2) uniform sampler2D gDepth;
+layout(set = 0, binding = 3) uniform sampler2D gNormal;
+layout(set = 0, binding = 4) uniform sampler2D gAlbedo;
+layout(set = 0, binding = 5) uniform sampler2D gMotion;
+layout(set = 0, binding = 6, rgba16f) uniform writeonly image2D outSSGI;
+
+vec3 reconstructWorld(vec2 uv, float d) {
+    vec4 wp = F.invViewProj * vec4(uv * 2.0 - 1.0, d, 1.0);
+    return wp.xyz / wp.w;
+}
+
+void main() {
+    ivec2 px = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 sz = imageSize(outSSGI);
+    if (any(greaterThanEqual(px, sz))) return;
+    if (F.cinemaParams.x <= 0.001) {
+        imageStore(outSSGI, px, vec4(0.0));
+        return;
+    }
+
+    vec2 uv = (vec2(px) + 0.5) / vec2(sz);
+    float depth = textureLod(gDepth, uv, 0.0).r;
+    if (depth >= 1.0) {
+        imageStore(outSSGI, px, vec4(0.0));
+        return;
+    }
+    vec4 mot = textureLod(gMotion, uv, 0.0);
+    if (mot.z > 1.5) { // ocean surface uses water SSS + SSR instead of diffuse SSGI
+        imageStore(outSSGI, px, vec4(0.0));
+        return;
+    }
+
+    vec3 ro = F.camPos.xyz;
+    vec3 wp = reconstructWorld(uv, depth);
+    vec3 N = normalize(textureLod(gNormal, uv, 0.0).xyz);
+    float viewDist = length(wp - ro);
+    if (viewDist > 260.0) {
+        imageStore(outSSGI, px, vec4(0.0));
+        return;
+    }
+
+    // Orthonormal tangent basis aligned with surface normal N
+    vec3 up = abs(N.y) < 0.99 ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0);
+    vec3 T = normalize(cross(up, N));
+    vec3 B = cross(N, T);
+
+    const int RAYS = 4;
+    const int STEPS = 12;
+    const float GOLDEN = 2.39996323;
+    float baseAz = ignT(vec2(px) + vec2(3.1, 7.7)) * 6.2831853;
+    float baseU = ignT(vec2(px) + vec2(19.3, 11.9));
+    float stepJit = ignT(vec2(px) + vec2(29.7, 5.3));
+
+    float maxT = clamp(8.5 + viewDist * 0.22, 8.5, 28.0);
+    float startT = max(0.18, viewDist * 0.005);
+    vec3 radSum = vec3(0.0);
+    float hits = 0.0;
+
+    for (int r = 0; r < RAYS; ++r) {
+        // Stratified cosine-weighted hemisphere sample rotated temporally across sub-frames
+        float u1 = fract(baseU + (float(r) + 0.5) / float(RAYS));
+        float phi = baseAz + float(r) * GOLDEN;
+        float sinT = sqrt(clamp(u1, 0.02, 0.96));
+        float cosT = sqrt(max(1.0 - sinT * sinT, 0.0));
+        vec3 rayDir = normalize(T * (cos(phi) * sinT) + B * (sin(phi) * sinT) + N * cosT);
+
+        float prevT = startT;
+        for (int s = 0; s < STEPS; ++s) {
+            float u = (float(s) + 0.35 + 0.65 * fract(stepJit + float(r) * 0.381966)) / float(STEPS);
+            float t = mix(startT, maxT, u * u);
+            float stepLen = max(t - prevT, 0.12);
+            prevT = t;
+
+            vec3 sp = wp + N * (0.04 + viewDist * 0.0012) + rayDir * t;
+            vec4 clip = F.viewProj * vec4(sp, 1.0);
+            if (clip.w <= 0.05) break;
+            vec2 suv = clip.xy / clip.w * 0.5 + 0.5;
+            if (any(lessThan(suv, vec2(0.003))) || any(greaterThan(suv, vec2(0.997)))) break;
+
+            float sd = textureLod(gDepth, suv, 0.0).r;
+            // Strictly skip sky hits (depth >= 1.0): sky illumination is already handled by split-sum IBL
+            if (sd >= 1.0) continue;
+
+            vec3 sceneP = reconstructWorld(suv, sd);
+            float rayDist = length(sp - ro);
+            float sceneDist = length(sceneP - ro);
+            float diff = rayDist - sceneDist;
+            float thickness = max(stepLen * 1.75, 0.32 + t * 0.055);
+            if (diff > 0.03 && diff < thickness) {
+                vec3 hitCol = max(textureLod(hdrIn, suv, 0.0).rgb, vec3(0.0));
+                if (any(isnan(hitCol)) || any(isinf(hitCol))) hitCol = vec3(0.0);
+                // Soft firefly suppression: c / (1 + luma(c) / 10) keeps fire/blasts vivid without polka-dots
+                float hLum = dot(hitCol, vec3(0.2126, 0.7152, 0.0722));
+                hitCol *= 1.0 / (1.0 + hLum * 0.1);
+
+                vec3 hitN = normalize(textureLod(gNormal, suv, 0.0).xyz);
+                // Allow gentle back-side pickup for fireballs/smoke painted over nearby hull geometry
+                float facing = mix(0.35, 1.0, smoothstep(-0.35, 0.25, dot(hitN, -rayDir)));
+                vec2 edge = min(suv, 1.0 - suv);
+                float edgeFade = smoothstep(0.0, 0.045, min(edge.x, edge.y));
+                float distFade = 1.0 - smoothstep(maxT * 0.55, maxT, t);
+                radSum += hitCol * (facing * edgeFade * distFade);
+                hits += 1.0;
+                break;
+            }
+        }
+    }
+
+    // Cosine-weighted Monte Carlo irradiance: E = (PI / RAYS) * sum(L_i)
+    vec3 irradiance = radSum * (PI / float(RAYS));
+    float distAtten = 1.0 - smoothstep(160.0, 260.0, viewDist);
+    imageStore(outSSGI, px, vec4(irradiance * distAtten, hits / float(RAYS)));
+}

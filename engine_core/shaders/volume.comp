@@ -73,31 +73,31 @@ float density(int i, vec3 p, bool detailed, out float tempK) {
 
     if (kind == 1) {
         float r = R * (0.18 + 0.82 * (1.0 - exp(-age * 2.8))) * (1.0 + age * 0.04);
-        if (hybridCore) r *= 0.82;  // tight turbulent ignition fireball nested inside billowing flipbook smoke
+        if (hybridCore) r *= 0.62;  // focused turbulent ignition core nested inside billowing flipbook smoke
         c.y += age * rise + r * 0.22;
         vec3 q = (p - c) / vec3(r, r * 0.88, r);
         // Fast spherical early-out before 3D curl & FBM evaluation
-        if (dot(q, q) > 2.25) return 0.0;
+        if (dot(q, q) > 1.85) return 0.0;
 
         vec3 advP = p + vec3(seed * 17.0, -age * 1.1, seed * 5.0);
         if (detailed) {
-            vec3 curl = curlNoise3(advP * 0.34);
-            advP += curl * (0.42 * min(r * 0.35, 1.8));
+            vec3 curl = curlNoise3(advP * 0.36);
+            advP += curl * (0.48 * min(r * 0.35, 1.8));
         }
-        float n = detailed ? (vnoise3(advP * 0.46) * 0.58 + vnoise3(advP * 1.05 + vec3(3.7, 9.1, 2.3)) * 0.28 +
-                              vnoise3(advP * 2.35 + vec3(11.3, 4.1, 7.9)) * 0.14)
-                           : vnoise3(advP * 0.46);
-        float shape = 1.0 - length(q) + (n - 0.48) * 1.45;
+        float n = detailed ? (vnoise3(advP * 0.48) * 0.58 + vnoise3(advP * 1.10 + vec3(3.7, 9.1, 2.3)) * 0.28 +
+                              vnoise3(advP * 2.40 + vec3(11.3, 4.1, 7.9)) * 0.14)
+                           : vnoise3(advP * 0.48);
+        float shape = 1.0 - length(q) + (n - 0.48) * 1.40;
         if (shape <= 0.0) return 0.0;
         float d = smoothstep(0.0, 0.32, shape);
-        float fade = hybridCore ? smoothstep(2.2, 1.25, age) : exp(-max(age - 2.5, 0.0) * 0.25);
+        float fade = hybridCore ? smoothstep(1.65, 0.80, age) : exp(-max(age - 2.5, 0.0) * 0.25);
 
         // Physical Kelvin temperature field: white-yellow 6200K core -> 2500K orange -> 1100K crimson -> <800K dark soot
         float radialCore = smoothstep(0.08, 0.85, shape) * (0.65 + 0.55 * n);
         float ageCool = exp(-age * 1.45);
-        float heatFrac = clamp(radialCore * ageCool * 1.35, 0.0, 1.0);
+        float heatFrac = clamp(radialCore * ageCool * 1.40, 0.0, 1.0);
         tempK = 650.0 + 5750.0 * pow(heatFrac, 1.15);
-        return d * dens * fade * (hybridCore ? 0.92 : 1.0);
+        return d * dens * fade * (hybridCore ? 0.65 : 1.0);
     }
 
     // kind == 2: ballistic water spray plume
@@ -146,14 +146,15 @@ void main() {
     for (int i = 0; i < nv; ++i) {
         if (F.volD[i].w <= 0.0) continue;
         vec2 t = boxHit(ro, rd, F.volA[i].xyz, F.volB[i].xyz);
-        t.x = max(t.x, 0.0);
+        // Near-lens clearance (2.0 m) so fly-through cameras inside a blast box never get blinded by 1cm soot
+        t.x = max(t.x, 2.0);
         t.y = min(t.y, sceneT);
         if (t.x >= t.y) continue;
         touched = true;
 
         int kind = int(F.volB[i].w + 0.5);
-        // 28 temporally-jittered steps/sub-frame = 224 effective raymarch samples/px over 8x accumulation
-        const int STEPS = 28;
+        // 20 temporally-jittered steps/sub-frame = 160 effective raymarch samples/px over 8x accumulation
+        const int STEPS = 20;
         float dt = (t.y - t.x) / float(STEPS);
         float sstep = max(length(F.volB[i].xyz - F.volA[i].xyz) * 0.065, 0.65);
         float T = 1.0;
@@ -163,7 +164,7 @@ void main() {
             float rayT = t.x + (float(s) + jitter) * dt;
             vec3 p = ro + rd * rayT;
             float tempK;
-            float d = density(i, p, true, tempK);
+            float d = density(i, p, true, tempK) * smoothstep(2.0, 6.5, rayT);
             if (d <= 0.001) continue;
 
             // Coarse 3-step self-shadow optical depth + 2-octave Beer-Lambert multi-scattering + CSM shadow

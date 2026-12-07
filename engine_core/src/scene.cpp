@@ -56,6 +56,7 @@ static LookDesc parseLook(const json& jl) {
         lk.contactShadowLength = optFloat(o, "contact_shadow_length", lk.contactShadowLength);
         lk.gtaoStrength = optFloat(o, "gtao_strength", lk.gtaoStrength);
         lk.gtaoRadius = optFloat(o, "gtao_radius", lk.gtaoRadius);
+        lk.ssgiStrength = optFloat(o, "ssgi_strength", lk.ssgiStrength);
     }
     if (jl.contains("atmosphere") && jl["atmosphere"].is_object()) {
         const auto& o = jl["atmosphere"];

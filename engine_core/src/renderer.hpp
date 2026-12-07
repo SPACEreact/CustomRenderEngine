@@ -90,7 +90,7 @@ private:
     Image texWhite, texFlatNormal, texDefaultORM, texMicroDetail, volumeTex, volumeDummy, lutTex;
     bool lutLoaded = false;
     Image gAlbedo, gNormal, gEmissive, gMotion, gDepth, shadowMap;
-    Image aoRaw, aoTemp, volFogA, volFogB, ssrRT;
+    Image aoRaw, aoTemp, volFogA, volFogB, ssgiRT, ssrRT;
     Image hdrA, hdrB, accumHdr, tileMax, ldr;
     Image bloomMip[BLOOM_LEVELS];   // dual-Kawase chain: 1/2 .. 1/32 resolution, R11G11B10_FLOAT
     Image oceanDisp, oceanNormal, rippleTex;
@@ -106,7 +106,7 @@ private:
                           instanceLayout = VK_NULL_HANDLE, gfxInstanceLayout = VK_NULL_HANDLE;
     VkPipelineLayout gfxLayout = VK_NULL_HANDLE;
     VkPipeline gbufferPipe = VK_NULL_HANDLE, oceanPipe = VK_NULL_HANDLE, shadowPipe = VK_NULL_HANDLE;
-    ComputePass gtao, gtaoBlur, volFog, volFogBlur, lighting, volume, ssrWater, ssrBlend,
+    ComputePass gtao, gtaoBlur, volFog, volFogBlur, lighting, volume, ssgiPass, ssgiBlendPass, ssrWater, ssrBlend,
                 mbTile, mbGather, accumPass, bloomDown, bloomBlur, autoExposure, composite;
     ComputePass oceanSpectrum, oceanFFT, oceanFinalize, debris;
 

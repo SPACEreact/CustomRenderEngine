@@ -34,7 +34,7 @@ struct LookDesc {
     float exposureEv = 0.f, autoExposure = 0.f;
     float sunIntensityMul = 1.f, rimIntensityMul = 1.f, iblIntensityMul = 1.f;
     float shadowSoftness = 1.25f, contactShadowStrength = 0.85f, contactShadowLength = 0.9f;
-    float gtaoStrength = 1.f, gtaoRadius = 1.8f;
+    float gtaoStrength = 1.f, gtaoRadius = 1.8f, ssgiStrength = 1.f;
     // atmosphere
     float fogDensityMul = 1.f, mieG = 0.72f, mieIntensity = 0.45f;
     float godRaysStrength = 0.5f, godRaysDensity = 1.f, haloStrength = 0.85f;

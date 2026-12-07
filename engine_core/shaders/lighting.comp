@@ -208,7 +208,8 @@ float shadow4(vec3 wp, vec3 N, vec3 Lk) {
     return s;
 }
 
-// Fast 8-step screen-space contact shadows along key light (grounds cannons, rigging, railings, crates)
+// Module 3: 16-step temporally-jittered screen-space contact shadows along jittered key light
+// (grounds cannons, rigging, railings, crates, and close-up shattered hull planks)
 float contactShadow(vec3 wp, vec3 N, vec3 Lk, vec3 ro) {
     float strength = F.lookLight.x;
     if (strength <= 0.01) return 1.0;
@@ -219,12 +220,12 @@ float contactShadow(vec3 wp, vec3 N, vec3 Lk, vec3 ro) {
 
     float rayLen = F.lookLight.y * clamp(0.65 + viewDist * 0.02, 0.65, 2.2);
     float jitter = ignT(vec2(gl_GlobalInvocationID.xy) + vec2(3.7, 11.1));
-    const int STEPS = 8;
-    float thickness = max(0.06, rayLen * 0.14);
+    const int STEPS = 16;
+    float thickness = max(0.035, rayLen * 0.08);
 
     for (int i = 1; i <= STEPS; ++i) {
         float t = ((float(i) - 0.5 + 0.5 * jitter) / float(STEPS)) * rayLen;
-        vec3 sp = wp + N * 0.02 + Lk * t;
+        vec3 sp = wp + N * 0.018 + Lk * t;
         vec4 clip = F.viewProj * vec4(sp, 1.0);
         if (clip.w <= 0.01) break;
         vec2 suv = clip.xy / clip.w * 0.5 + 0.5;
@@ -235,7 +236,7 @@ float contactShadow(vec3 wp, vec3 N, vec3 Lk, vec3 ro) {
         float sceneDist = length(sw.xyz / sw.w - ro);
         float sampleDist = length(sp - ro);
         float diff = sampleDist - sceneDist;
-        if (diff > 0.015 && diff < thickness) {
+        if (diff > 0.012 && diff < thickness) {
             vec2 edge = min(suv, 1.0 - suv);
             float ef = smoothstep(0.0, 0.05, min(edge.x, edge.y));
             float df = 1.0 - smoothstep(70.0, 120.0, viewDist);
@@ -431,8 +432,9 @@ void main() {
         float clearcoat = clamp(m.w * F.lookMat.w, 0.0, 1.0);
         float shSun = rim ? 1.0 : sh;
 
-        // Screen-space contact shadow grounding on key light
-        float csh = contactShadow(wp, N, Lk, ro);
+        // 16-step screen-space contact shadow grounding along jittered directional key light
+        vec3 Lcontact = length(F.keyDir.xyz) > 0.5 ? normalize(F.keyDir.xyz) : Lk;
+        float csh = contactShadow(wp, N, Lcontact, ro);
         float shKey = sh * csh;
         if (!rim) shSun *= csh;
 

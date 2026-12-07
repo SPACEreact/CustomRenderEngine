@@ -73,6 +73,8 @@ struct FrameUBO {
     // Module 1: offline sub-frame accumulation & temporal convergence (matching common.glsl bit-for-bit)
     glm::vec4 subframeParams;      // subIdx, subCount, dofApertureR (m), focalDist (m)
     glm::ivec4 sampleInfo;         // monotonic sampleIndex, 0, 0, 0
+    // Module 3/6: SSGI + Vision3 Halation + Anamorphic Bloom
+    glm::vec4 cinemaParams;        // ssgiStrength, halationThreshold, anamorphicBloom, 0
 };
 
 struct InstanceGPU {
@@ -163,9 +165,9 @@ Renderer::~Renderer() {
     vk.destroyFence(simFence);
     vk.freeCommandBuffer(oceanCb);
     vk.freeCommandBuffer(simCb);
-    for (ComputePass* p : {&gtao, &gtaoBlur, &volFog, &volFogBlur, &lighting, &volume, &ssrWater, &ssrBlend,
-                           &mbTile, &mbGather, &accumPass, &bloomDown, &bloomBlur, &autoExposure, &composite,
-                           &oceanSpectrum, &oceanFFT, &oceanFinalize, &debris})
+    for (ComputePass* p : {&gtao, &gtaoBlur, &volFog, &volFogBlur, &lighting, &volume, &ssgiPass, &ssgiBlendPass,
+                           &ssrWater, &ssrBlend, &mbTile, &mbGather, &accumPass, &bloomDown, &bloomBlur, &autoExposure,
+                           &composite, &oceanSpectrum, &oceanFFT, &oceanFinalize, &debris})
         p->destroy(vk);
     clusterCull.destroy(vk);
     for (VkPipeline p : {gbufferPipe, oceanPipe, shadowPipe, impostorPipe, impostorShadowPipe, meshletPipe})
@@ -193,7 +195,7 @@ Renderer::~Renderer() {
     for (auto& [k, t] : textures) vk.destroyImage(t);
     for (Image* i : {&texWhite, &texFlatNormal, &texDefaultORM, &texMicroDetail, &volumeTex, &volumeDummy, &lutTex,
                      &gAlbedo, &gNormal, &gEmissive, &gMotion, &gDepth, &shadowMap,
-                     &aoRaw, &aoTemp, &volFogA, &volFogB, &ssrRT,
+                     &aoRaw, &aoTemp, &volFogA, &volFogB, &ssgiRT, &ssrRT,
                      &hdrA, &hdrB, &accumHdr, &tileMax, &ldr, &oceanDisp, &oceanNormal, &rippleTex})
         vk.destroyImage(*i);
     for (auto& b : bloomMip) vk.destroyImage(b);
@@ -220,6 +222,7 @@ void Renderer::createTargets() {
     aoTemp = vk.createImage(half, VK_FORMAT_R8_UNORM, st, VK_IMAGE_TYPE_2D, 1, "render_targets");
     volFogA = vk.createImage(half, FMT_HDR, st, VK_IMAGE_TYPE_2D, 1, "render_targets");
     volFogB = vk.createImage(half, FMT_HDR, st, VK_IMAGE_TYPE_2D, 1, "render_targets");
+    ssgiRT = vk.createImage(half, FMT_HDR, st, VK_IMAGE_TYPE_2D, 1, "render_targets");
     ssrRT = vk.createImage(half, FMT_HDR, st, VK_IMAGE_TYPE_2D, 1, "render_targets");
     hdrA = vk.createImage(full, FMT_HDR_COLOR, st);
     hdrB = vk.createImage(full, FMT_HDR_COLOR, st);
@@ -235,7 +238,7 @@ void Renderer::createTargets() {
     // everything lives in GENERAL for the whole run (offline renderer: simplicity over micro-perf)
     VkCommandBuffer cb = vk.beginOneShot();
     std::vector<Image*> all = {&gAlbedo, &gNormal, &gEmissive, &gMotion, &gDepth, &shadowMap,
-                               &aoRaw, &aoTemp, &volFogA, &volFogB, &ssrRT,
+                               &aoRaw, &aoTemp, &volFogA, &volFogB, &ssgiRT, &ssrRT,
                                &hdrA, &hdrB, &accumHdr, &tileMax, &ldr, &oceanDisp, &oceanNormal};
     for (auto& b : bloomMip) all.push_back(&b);
     for (Image* i : all)
@@ -251,6 +254,7 @@ void Renderer::createTargets() {
     vkCmdClearColorImage(cb, aoTemp.image, VK_IMAGE_LAYOUT_GENERAL, &one, 1, &rng);
     vkCmdClearColorImage(cb, volFogA.image, VK_IMAGE_LAYOUT_GENERAL, &zero, 1, &rng);
     vkCmdClearColorImage(cb, volFogB.image, VK_IMAGE_LAYOUT_GENERAL, &zero, 1, &rng);
+    vkCmdClearColorImage(cb, ssgiRT.image, VK_IMAGE_LAYOUT_GENERAL, &zero, 1, &rng);
     vkCmdClearColorImage(cb, ssrRT.image, VK_IMAGE_LAYOUT_GENERAL, &zero, 1, &rng);
     vkCmdClearColorImage(cb, accumHdr.image, VK_IMAGE_LAYOUT_GENERAL, &zero, 1, &rng);
     vk.endOneShot(cb);
@@ -756,7 +760,17 @@ void Renderer::createPipelines() {
                        {CIS, gDepth.view, nearestClamp}, {SI, hdrA.view},
                        {CIS, ibl.irradiance.img.view, ibl.cubeSampler, RO},
                        {CIS, shadowMap.view, shadowSampler}});
-    // Screen-space water & wet clearcoat reflections (after Lighting + Volume + Smoke)
+    // Module 3: Half-res 1-bounce stochastic SSGI + full-res cross-bilateral blend (post-Smoke, pre-SSR/Accum)
+    ssgiPass.create(vk, d + "ssgi.comp.spv", {UB, CIS, CIS, CIS, CIS, CIS, SI});
+    ssgiPass.addSet(vk, {{UB, 0, 0, {}, ubo.buffer}, {CIS, hdrA.view, linearClamp}, {CIS, gDepth.view, nearestClamp},
+                         {CIS, gNormal.view, nearestClamp}, {CIS, gAlbedo.view, nearestClamp},
+                         {CIS, gMotion.view, nearestClamp}, {SI, ssgiRT.view}});
+    ssgiBlendPass.create(vk, d + "ssgi_blend.comp.spv", {UB, CIS, CIS, CIS, CIS, CIS, CIS, SI});
+    ssgiBlendPass.addSet(vk, {{UB, 0, 0, {}, ubo.buffer}, {CIS, ssgiRT.view, linearClamp},
+                              {CIS, gAlbedo.view, nearestClamp}, {CIS, gNormal.view, nearestClamp},
+                              {CIS, gEmissive.view, nearestClamp}, {CIS, gMotion.view, nearestClamp},
+                              {CIS, gDepth.view, nearestClamp}, {SI, hdrA.view}});
+    // Screen-space water & wet clearcoat reflections (after Lighting + Volume + Smoke + SSGI)
     ssrWater.create(vk, d + "ssr_water.comp.spv", {UB, CIS, CIS, CIS, CIS, SI});
     ssrWater.addSet(vk, {{UB, 0, 0, {}, ubo.buffer}, {CIS, hdrA.view, linearClamp}, {CIS, gDepth.view, nearestClamp},
                          {CIS, gNormal.view, nearestClamp}, {CIS, gMotion.view, nearestClamp}, {SI, ssrRT.view}});
@@ -1512,6 +1526,7 @@ void Renderer::renderFrame(const ShotDesc& shot, int frame, std::vector<DrawRunt
         u.lookHighTint = glm::vec4(K.highlightTint, 0.f);
         u.subframeParams = glm::vec4((float)s, (float)N, apertureR, effFocalDist);
         u.sampleInfo = glm::ivec4((int)sampleIdx, 0, 0, 0);
+        u.cinemaParams = glm::vec4(K.ssgiStrength, 3.0f, 0.f, 0.f);
         {
             std::vector<const VolumeDesc*> vols;
             for (auto& v : shot.volumes) {
@@ -1848,7 +1863,16 @@ void Renderer::renderFrame(const ShotDesc& shot, int frame, std::vector<DrawRunt
         }
         smoke.record(cb);
         fullBarrier(cb);
-        // Screen-Space Water & Wet Clearcoat Reflections (after Lighting + Volume + Smoke so hulls & fireballs reflect!)
+        // Module 3: 1-Bounce Stochastic SSGI (after Lighting + Volume + Smoke so fireballs & sails bounce GI!)
+        if (K.ssgiStrength > 0.001f) {
+            ssgiPass.bind(cb);
+            vkCmdDispatch(cb, groups(ssgiRT.extent.width, 8), groups(ssgiRT.extent.height, 8), 1);
+            fullBarrier(cb);
+            ssgiBlendPass.bind(cb);
+            vkCmdDispatch(cb, groups(W, 8), groups(H, 8), 1);
+            fullBarrier(cb);
+        }
+        // Screen-Space Water & Wet Clearcoat Reflections (after Lighting + Volume + Smoke + SSGI!)
         if (K.ssrStrength > 0.01f) {
             ssrWater.bind(cb);
             vkCmdDispatch(cb, groups(ssrRT.extent.width, 8), groups(ssrRT.extent.height, 8), 1);
