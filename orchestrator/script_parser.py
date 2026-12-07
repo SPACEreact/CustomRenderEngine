@@ -24,6 +24,8 @@ import re
 from .scene_schema import load_director_kb, normalize_scene, slug
 
 CAMERA_KW = [
+    ("portrait_push", ["portrait push", "portrait_push", "pushes in toward", "push in toward the character",
+                       "push in on the character", "push in toward the face", "close-to-medium", "medium-to-close"]),
     ("pampas_glide", ["pampas glide", "pampas grass", "gliding dolly", "low-angle gliding",
                       "skimming just above", "pampas_glide"]),
     ("through_breach", ["through the hull", "through the breach", "through the shattered", "through midships",
@@ -493,6 +495,77 @@ def _infer_destruction_events(full: str, dur: float, elements: list[dict], scene
     return events
 
 
+def _parse_character_directives(directives: dict, full: str, fps: int, dur: float) -> dict:
+    """Parse CHARACTER / POSE / EMOTION / EMOTIONS / CLOTH directives into shot['character']."""
+    raw_char = (directives.get("CHARACTER") or "").strip()
+    raw_pose = (directives.get("POSE") or directives.get("POSES") or "").strip()
+    raw_emo = (directives.get("EMOTION") or directives.get("EMOTIONS") or "").strip()
+    raw_cloth = (directives.get("CLOTH") or "").strip()
+    enabled = bool(raw_char or raw_pose or raw_emo or raw_cloth)
+    if not enabled:
+        return {"enabled": False, "name": "char_hero", "style": "samurai", "cloth": True, "poses": [], "emotions": []}
+
+    low_char = raw_char.lower()
+    style = "samurai"
+    name = "char_hero"
+    toks = [t.strip() for t in re.split(r"[,;/]+", low_char) if t.strip()]
+    if toks:
+        style = toks[0].replace(" ", "_")
+    cloth = True
+    if raw_cloth.lower() in ("none", "off", "false", "0"):
+        cloth = False
+    elif any(w in low_char for w in ("no cloak", "no cloth")):
+        cloth = False
+
+    # Parse POSE: "0=calm_stance, 41=dread_recoil(cubic_out), 81=rage_brace(overshoot)"
+    poses: list[dict] = []
+    if raw_pose:
+        for item in re.split(r"[,;]+", raw_pose):
+            item = item.strip()
+            if not item:
+                continue
+            m = re.match(r"(\d+)\s*(?:=|:|->|\s+)\s*([a-zA-Z0-9_\-]+)(?:\s*\(\s*([a-zA-Z0-9_\-]+)\s*\))?", item)
+            if m:
+                poses.append({
+                    "frame": int(m.group(1)),
+                    "pose": m.group(2).lower(),
+                    "ease": (m.group(3) or "hermite").lower(),
+                })
+
+    # Parse EMOTION / EMOTIONS: "0-40 calm, 41-80 dread, 81-120 rage" or "0=calm, 41=dread, 81=rage"
+    emotions: list[dict] = []
+    total_f = max(1, round(dur * fps))
+    if raw_emo:
+        for item in re.split(r"[,;]+", raw_emo):
+            item = item.strip()
+            if not item:
+                continue
+            mr = re.match(r"(\d+)\s*(?:-|to|\.\.)\s*(\d+)\s*(?:=|:|\s+)\s*([a-zA-Z0-9_\-]+)", item, re.I)
+            if mr:
+                emotions.append({
+                    "start_frame": int(mr.group(1)),
+                    "end_frame": int(mr.group(2)),
+                    "emotion": mr.group(3).lower(),
+                })
+                continue
+            mk = re.match(r"(\d+)\s*(?:=|:|->|\s+)\s*([a-zA-Z0-9_\-]+)", item, re.I)
+            if mk:
+                emotions.append({
+                    "start_frame": int(mk.group(1)),
+                    "end_frame": total_f,
+                    "emotion": mk.group(2).lower(),
+                })
+        # Fix open-ended end_frame if single-frame keys were given
+        for idx in range(len(emotions) - 1):
+            if emotions[idx]["end_frame"] >= total_f and emotions[idx + 1]["start_frame"] > emotions[idx]["start_frame"]:
+                emotions[idx]["end_frame"] = emotions[idx + 1]["start_frame"] - 1
+
+    return {
+        "enabled": True, "name": name, "style": style, "cloth": cloth,
+        "poses": poses, "emotions": emotions,
+    }
+
+
 def _parse_shot(i: int, block: dict, scene: dict, hdr_optics: dict | None = None) -> dict:
     directives, action, destroy_lines = {}, [], []
     for line in block["lines"]:
@@ -501,7 +574,8 @@ def _parse_shot(i: int, block: dict, scene: dict, hdr_optics: dict | None = None
                                                   "TITLE CARD", "AUDIO", "SFX", "ASSET", "VFX", "DESTROY", "DENT",
                                                   "TIME SCALE", "SLOWMO", "SLOW-MO", "BULLET TIME", "PREWARM",
                                                   "CLEARANCE", "LENS", "FOCUS", "DUTCH", "SUBFRAMES", "SHUTTER",
-                                                  "SUN JITTER", "SPRING SHAKE", "OCEAN ROLL", "CAMERA PRESET"):
+                                                  "SUN JITTER", "SPRING SHAKE", "OCEAN ROLL", "CAMERA PRESET",
+                                                  "CHARACTER", "POSE", "POSES", "EMOTION", "EMOTIONS", "CLOTH"):
             dk = m.group(1).strip().upper()
             if dk in ("DESTROY", "DENT"):
                 destroy_lines.append((dk, m.group(2).strip()))
@@ -653,6 +727,9 @@ def _parse_shot(i: int, block: dict, scene: dict, hdr_optics: dict | None = None
     smoke = fire or _has(full, "smoke", "smoking", "smoulder", "smolder", "ash", "dust")
     overlay = directives.get("SUPER") or directives.get("TEXT") or directives.get("TITLE CARD") or ""
     sim_scale, sim_prewarm, cam_clearance, sim_ramps = _parse_sim_timing(directives, full, dur, move)
+    character = _parse_character_directives(directives, full, int(scene.get("fps", 24)), dur)
+    if character["enabled"] and move == "dolly_in" and framing in ("close", "medium"):
+        move = "portrait_push"
     return {
         "id": f"shot_{i + 1:02d}", "heading": heading, "description": action_text, "duration": dur,
         "sim_time_scale": sim_scale, "sim_prewarm": sim_prewarm, "cam_clearance": cam_clearance,
@@ -672,6 +749,7 @@ def _parse_shot(i: int, block: dict, scene: dict, hdr_optics: dict | None = None
         "vfx": {"ocean": ocean, "storm_intensity": storm, "debris": debris, "smoke": smoke, "fire": fire,
                 "battle": battle, "motion_blur": True, "destruction": has_destruction},
         "destruction_events": destruction_events,
+        "character": character,
         "audio_cues": [w for w in ("thunder", "impact", "explosion", "cannon", "waves", "wind") if w in full],
         "overlay_text": overlay.strip().strip('"“”'),
     }

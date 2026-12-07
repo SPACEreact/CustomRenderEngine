@@ -85,7 +85,8 @@ def _is_subsurface_mat(name: str, preset: str = "") -> bool:
 
 
 def _mat_entry(mat: dict, name: str = "", tint=None, emissive=None, roughness_scale=None, metallic_scale=None,
-               normal_strength: float = 1.0, subsurface: float | None = None, wind_sway: float = 0.0) -> dict:
+               normal_strength: float = 1.0, subsurface: float | None = None, wind_sway: float = 0.0,
+               face_sdf: bool = False, face_slot: int = 0) -> dict:
     has_orm = bool(mat.get("orm"))
     if roughness_scale is None:
         roughness_scale = 1.0 if has_orm else float(mat.get("roughness", 0.784))
@@ -93,7 +94,7 @@ def _mat_entry(mat: dict, name: str = "", tint=None, emissive=None, roughness_sc
         metallic_scale = 1.0 if has_orm else float(mat.get("metallic", 0.0))
     if subsurface is None:
         subsurface = 0.6 if _is_subsurface_mat(name, mat.get("preset", "")) else 0.0
-    return {
+    entry = {
         "albedo": mat.get("albedo", ""), "normal": mat.get("normal", ""), "orm": mat.get("orm", ""),
         "tint": list(tint) if tint is not None else [1, 1, 1],
         "emissive": list(emissive) if emissive is not None else [0, 0, 0],
@@ -103,6 +104,10 @@ def _mat_entry(mat: dict, name: str = "", tint=None, emissive=None, roughness_sc
         "subsurface": round(float(subsurface), 4),
         "wind_sway": round(float(wind_sway), 4),
     }
+    if face_sdf:
+        entry["face_sdf"] = True
+        entry["face_slot"] = int(face_slot)
+    return entry
 
 
 def hex_to_rgb(h: str):
@@ -411,10 +416,12 @@ class SceneBuilder:
         ocean = vfx["ocean"]
         draws, placed, fleet = [], {}, []
         destructibles, fracture_impacts, deformations = [], [], []
+        face_emotions: list[dict] = []
         dest_by_asset: dict[str, list[dict]] = {}
         next_deform_group = 0
         sail = np.zeros(3)   # fleet velocity (m/s); the camera and the battle effects travel with the fleet
         hero_pos = np.zeros(3)
+        char_world_pos = None
         centers = 0
         has_galleon_and_bridge = ({e["asset"] for e in s["elements"]} >= {"galleon", "bridge"})
         island = ocean and any(e["asset"] in (LAND - {"bridge"}) for e in s["elements"])
@@ -589,6 +596,79 @@ class SceneBuilder:
             draws.append({"mesh": aid, "material": mat_name, "instances": inst, "float_on_ocean": bob,
                           "float_span": span, "visible_from": 0.0, "visible_until": 1e9, "wake": wake})
 
+        # -------------------------------------------- procedural character + SDF face + offline cloth
+        ch_cfg = s.get("character") or {}
+        if isinstance(ch_cfg, dict) and ch_cfg.get("enabled"):
+            from .char_rig import bake_character
+            from .emotions import build_emotion_track
+            from .nedo_cloth_baker import bake_cloth
+
+            cache_dir = self.root / "assets" / "cache"
+            if self.is_tsushima and self.tsushima_hmap is not None:
+                # Stand on the sunlit ridge crown facing +Z (camera) so weathered Torii frames screen-left
+                # and gnarled crimson maple frames screen-right in 50mm f/2.0 bokeh!
+                cx, cz = 0.20, -13.50
+                cy, _ = tsushima_terrain_field(cx, cz)
+                char_world_pos = np.array([cx, float(cy) - 0.02, cz], float)
+            else:
+                char_world_pos = np.array([0.0, land_y, 0.0], float)
+
+            wind_cfg = manifest.get("wind") or BIOME_CONFIGS["crimson_autumn"]["wind"]
+            cname = str(ch_cfg.get("name") or "char_hero")
+            cmeta = bake_character(
+                cache_dir, frame_count=n, fps=float(fps),
+                poses=ch_cfg.get("poses") or None, wind_cfg=wind_cfg,
+                world_pos=tuple(float(v) for v in char_world_pos), name=cname,
+            )
+            c_glb_rel = str(Path(cmeta["glb"]).resolve().relative_to(self.root.resolve())).replace("\\", "/")
+            c_vc_rel = str(Path(cmeta["vcache"]).resolve().relative_to(self.root.resolve())).replace("\\", "/")
+            manifest["meshes"][cname] = c_glb_rel
+            # 4 part materials matching char_rig.py primitives [char_skin, char_face_sdf, char_outfit, char_hair_sleeves]
+            skin_tint = [0.92, 0.78, 0.67]
+            manifest["materials"][f"{cname}#0"] = _mat_entry({}, name="char_skin", tint=skin_tint,
+                                                             roughness_scale=0.56, metallic_scale=0.0, subsurface=0.35)
+            manifest["materials"][f"{cname}#1"] = _mat_entry({}, name="char_face_sdf", tint=skin_tint,
+                                                             roughness_scale=0.52, metallic_scale=0.0, subsurface=0.35,
+                                                             face_sdf=True, face_slot=0)
+            manifest["materials"][f"{cname}#2"] = _mat_entry({}, name="char_outfit", tint=[0.11, 0.13, 0.18],
+                                                             roughness_scale=0.84, metallic_scale=0.0, subsurface=0.08)
+            manifest["materials"][f"{cname}#3"] = _mat_entry({}, name="char_hair_sleeves", tint=[0.055, 0.055, 0.075],
+                                                             roughness_scale=0.44, metallic_scale=0.0, subsurface=0.14)
+            manifest["materials"][cname] = manifest["materials"][f"{cname}#0"]
+
+            char_xform = trs(char_world_pos, yaw=0.04, scale=1.0)
+            draws.append({
+                "mesh": cname, "material": cname, "instances": [char_xform],
+                "float_on_ocean": False, "visible_from": 0.0, "visible_until": 1e9,
+                "vcache": c_vc_rel,
+            })
+            self.log(f"  {cname:12s} rig vcache={c_vc_rel} ({cmeta['vertex_count']} verts == glb {cmeta['glb_vertex_count']}, "
+                     f"{cmeta['triangles']} tris, {cmeta['joints']} joints, {'hit' if cmeta.get('cache_hit') else 'baked'})")
+
+            if ch_cfg.get("cloth", True):
+                cl_meta = bake_cloth(cache_dir, Path(cmeta["colliders"]), wind_cfg=wind_cfg, backend="auto", name="cloth_cloak")
+                cl_glb_rel = str(Path(cl_meta["glb"]).resolve().relative_to(self.root.resolve())).replace("\\", "/")
+                cl_vc_rel = str(Path(cl_meta["vcache"]).resolve().relative_to(self.root.resolve())).replace("\\", "/")
+                manifest["meshes"]["cloth_cloak"] = cl_glb_rel
+                manifest["materials"]["cloth_cloak#0"] = _mat_entry({}, name="samurai_cloak", tint=[0.14, 0.11, 0.13],
+                                                                    roughness_scale=0.82, metallic_scale=0.0, subsurface=0.22)
+                manifest["materials"]["cloth_cloak#1"] = _mat_entry({}, name="samurai_scarf", tint=[0.64, 0.09, 0.06],
+                                                                    roughness_scale=0.72, metallic_scale=0.0, subsurface=0.48)
+                manifest["materials"]["cloth_cloak"] = manifest["materials"]["cloth_cloak#0"]
+                draws.append({
+                    "mesh": "cloth_cloak", "material": "cloth_cloak", "instances": [char_xform],
+                    "float_on_ocean": False, "visible_from": 0.0, "visible_until": 1e9,
+                    "vcache": cl_vc_rel,
+                })
+                self.log(f"  {'cloth_cloak':12s} cloth vcache={cl_vc_rel} ({cl_meta['vertex_count']} verts == glb {cl_meta['glb_vertex_count']}, "
+                         f"{cl_meta['triangles']} tris, backend={cl_meta['backend']}, {'hit' if cl_meta.get('cache_hit') else 'baked'})")
+
+            emo_track = build_emotion_track(ch_cfg.get("emotions") or None, frame_count=n, fps=float(fps), slot=0, seed=17 + idx)
+            face_emotions.append(emo_track)
+            placed[cname] = (char_world_pos, 1.78)
+            hero_pos = char_world_pos.copy()
+            s["camera"]["subject"] = cname
+
         # --------------------------------------------------------------- camera
         subj = s["camera"]["subject"]
         spos, sh = placed[subj] if subj in placed else (hero_pos, 10.0)
@@ -641,6 +721,11 @@ class SceneBuilder:
             lights.append({"pos": [round(float(x), 3) for x in pos], "color": hex_to_rgb(pl["color"]),
                            "intensity": float(pl["intensity"]) * 4.0, "radius": 60.0, "flicker": 0.08,
                            "start_time": 0.0, "beacon": pl["attach_to"] == "lighthouse"})
+        # Soft warm sunset bounce-reflector fill for backlit character portraits so SDF face reads cleanly
+        if char_world_pos is not None:
+            fill_pos = char_world_pos + np.array([-2.1, 1.95, 2.9], float)
+            lights.append({"pos": [round(float(x), 3) for x in fill_pos], "color": [1.0, 0.78, 0.58],
+                           "intensity": 26.0, "radius": 16.0, "flicker": 0.0, "start_time": 0.0, "beacon": False})
         lighting = {"sun_dir": list(L[0]), "sun_color": list(L[1]), "sun_intensity": L[2],
                     "sky_zenith": list(L[3]), "sky_horizon": list(L[4]), "fog_color": list(L[5]),
                     "fog_density": L[6] * (1 + storm), "fog_height_falloff": 0.06, "exposure": L[7],
@@ -728,23 +813,26 @@ class SceneBuilder:
         if s["overlay_text"] and not manifest["post"].get("no_overlays"):
             events["overlays"].append({"text": s["overlay_text"], "start": round(t0 + 0.4, 3),
                                        "end": round(t0 + min(dur - 0.2, 3.4), 3)})
-        return {"id": s["id"], "start_frame": start, "frame_count": n, "duration": dur,
-                "sim_time_scale": round(sim_scale, 4), "sim_prewarm": round(sim_prewarm, 4),
-                "cam_clearance": round(cam_clearance, 3), "sim_ramps": sim_ramps,
-                "subframes": int(s.get("subframes", 1)),
-                "shutter_angle": round(float(s.get("shutter_angle", 180.0)), 2),
-                "sun_jitter_deg": round(float(s.get("sun_jitter_deg", 0.53)), 3),
-                "focal_mm": camera["focal_mm"],
-                "f_stop": camera["f_stop"],
-                "focal_distance": camera["focal_distance"],
-                "dutch_deg": camera["dutch_deg"],
-                "spring_shake_gain": round(float(s.get("spring_shake_gain", 1.0)), 3),
-                "ocean_roll_deg": round(float(s.get("ocean_roll_deg", 0.0)), 3),
-                "camera": camera,
-                "lighting": lighting, "draws": draws, "destructibles": destructibles,
-                "fracture_impacts": fracture_impacts, "deformations": deformations,
-                "ocean": ocean_cfg, "debris": debris, "volumes": volumes,
-                "motion_blur": {"enabled": vfx["motion_blur"], "strength": 0.5, "samples": 12}}
+        shot_out = {"id": s["id"], "start_frame": start, "frame_count": n, "duration": dur,
+                    "sim_time_scale": round(sim_scale, 4), "sim_prewarm": round(sim_prewarm, 4),
+                    "cam_clearance": round(cam_clearance, 3), "sim_ramps": sim_ramps,
+                    "subframes": int(s.get("subframes", 1)),
+                    "shutter_angle": round(float(s.get("shutter_angle", 180.0)), 2),
+                    "sun_jitter_deg": round(float(s.get("sun_jitter_deg", 0.53)), 3),
+                    "focal_mm": camera["focal_mm"],
+                    "f_stop": camera["f_stop"],
+                    "focal_distance": camera["focal_distance"],
+                    "dutch_deg": camera["dutch_deg"],
+                    "spring_shake_gain": round(float(s.get("spring_shake_gain", 1.0)), 3),
+                    "ocean_roll_deg": round(float(s.get("ocean_roll_deg", 0.0)), 3),
+                    "camera": camera,
+                    "lighting": lighting, "draws": draws, "destructibles": destructibles,
+                    "fracture_impacts": fracture_impacts, "deformations": deformations,
+                    "ocean": ocean_cfg, "debris": debris, "volumes": volumes,
+                    "motion_blur": {"enabled": vfx["motion_blur"], "strength": 0.5, "samples": 12}}
+        if face_emotions:
+            shot_out["face_emotions"] = face_emotions
+        return shot_out
 
     # ----------------------------------------------------------- impostor scatter
     @staticmethod
@@ -878,7 +966,21 @@ class SceneBuilder:
             move = "through_breach" if subject == "galleon" else ("through_bridge" if subject == "bridge" else "through_breach")
 
         keys = []  # tuples of (u, pos, target) or (u, pos, target, fov_override)
-        if move == "pampas_glide":
+        if move == "portrait_push":
+            # Cinematic 50mm f/2.0 close-to-medium push-in locked onto character face/eyes:
+            # golden-ratio framing keeping expressive face + crimson scarf + billowing hair crisp,
+            # with Torii arch & crimson maple bokeh visible behind the warrior's shoulders!
+            face_c = spos + np.array([0.0, 1.59, 0.10], float)
+            waypoints = [
+                # (u, cam_offset_xyz, target_offset_xyz)
+                (0.00, ( 0.22, -0.14, 2.30), ( 0.00, -0.05, 0.0)),
+                (0.33, ( 0.16, -0.11, 1.92), ( 0.00, -0.03, 0.0)),
+                (0.66, ( 0.10, -0.07, 1.52), ( 0.00, -0.01, 0.0)),
+                (1.00, ( 0.05, -0.03, 1.18), ( 0.00,  0.01, 0.0)),
+            ]
+            for u, coff, toff in waypoints:
+                keys.append((u, face_c + np.array(coff, float), face_c + np.array(toff, float), 27.0))
+        elif move == "pampas_glide":
             # Sweeping low-angle cinema glide skimming above rolling pampas grass toward Torii + crimson maple
             tgt_y, _ = tsushima_terrain_field(0.45, -25.8)
             tgt = np.array([0.45, tgt_y + 4.35, -25.8], float)

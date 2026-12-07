@@ -62,6 +62,12 @@ layout(set = 0, binding = 0, std140) uniform Frame {
     vec4 windParamsB;       // x = gustSpeed (m/s), y = gustFreq (1/m), z = gustStrength, w = foliageSwayScale
     vec4 tsushimaStyle;     // x = renderStyle (0=default, 1=tsushima), y = painterlyStrength, z = godraySteps, w = fogMidDist
     vec4 tsushimaFog;       // rgb = distantSilhouetteColor, w = distantSilhouetteStrength
+    // ---- Character Module 2: SDF Facial Emotion Engine (+256 B, up to 4 characters)
+    // [slot][0]: (eye_open, squint_lower, pupil_scale, brow_height)
+    // [slot][1]: (gaze_x, gaze_y, brow_tilt, brow_furrow)
+    // [slot][2]: (mouth_curve, mouth_open, mouth_width, brow_shadow)
+    // [slot][3]: (tear_level, blush_intensity, micro_tremor, anim_time)
+    vec4 faceParams[4][4];
 } F;
 
 const float PI = 3.14159265359;

@@ -170,6 +170,8 @@ SceneDesc loadScene(const std::string& path) {
         m.normalStrength = optFloat(v, "normal_strength", 1.f);
         m.subsurface = optFloat(v, "subsurface", 0.f);
         m.windSway = std::max(0.f, optFloat(v, "wind_sway", 0.f));
+        m.faceSdf = v.value("face_sdf", false);
+        m.faceSlot = std::clamp(optInt(v, "face_slot", 0), 0, 3);
         s.materials[k] = m;
     }
     if (j.contains("look") && j["look"].is_object()) s.look = parseLook(j["look"]);
@@ -389,6 +391,7 @@ SceneDesc loadScene(const std::string& path) {
             dd.visibleUntil = d.value("visible_until", 1e9f);
             dd.deformGroup = optInt(d, "deform_group", -1);
             dd.wake = d.value("wake", false);
+            dd.vcache = optStr(d, "vcache");
             for (auto& m : d["instances"]) dd.instances.push_back(readMat4(m));
             sh.draws.push_back(std::move(dd));
         }
@@ -499,6 +502,34 @@ SceneDesc loadScene(const std::string& path) {
         sh.motionBlur = mb.value("enabled", true);
         sh.mbStrength = mb.value("strength", 0.5f);
         sh.mbSamples = mb.value("samples", 12);
+        for (const auto& jfe : js.value("face_emotions", json::array())) {
+            if (!jfe.is_object()) continue;
+            FaceTrackDesc tr;
+            tr.slot = std::clamp(optInt(jfe, "slot", 0), 0, 3);
+            for (const auto& jk : jfe.value("keys", json::array())) {
+                if (!jk.is_object()) continue;
+                FaceKeyDesc fk;
+                fk.t = optFloat(jk, "t", 0.f);
+                fk.eyeOpen = optFloat(jk, "eye_open", fk.eyeOpen);
+                fk.squintLower = optFloat(jk, "squint_lower", fk.squintLower);
+                fk.pupilScale = optFloat(jk, "pupil_scale", fk.pupilScale);
+                if (jk.contains("gaze_xy")) fk.gazeXY = v2(jk["gaze_xy"], fk.gazeXY);
+                fk.browHeight = optFloat(jk, "brow_height", fk.browHeight);
+                fk.browTilt = optFloat(jk, "brow_tilt", fk.browTilt);
+                fk.browFurrow = optFloat(jk, "brow_furrow", fk.browFurrow);
+                fk.mouthCurve = optFloat(jk, "mouth_curve", fk.mouthCurve);
+                fk.mouthOpen = optFloat(jk, "mouth_open", fk.mouthOpen);
+                fk.mouthWidth = optFloat(jk, "mouth_width", fk.mouthWidth);
+                fk.browShadow = optFloat(jk, "brow_shadow", fk.browShadow);
+                fk.tearLevel = optFloat(jk, "tear_level", fk.tearLevel);
+                fk.blushIntensity = optFloat(jk, "blush_intensity", fk.blushIntensity);
+                fk.microTremor = optFloat(jk, "micro_tremor", fk.microTremor);
+                tr.keys.push_back(fk);
+            }
+            std::sort(tr.keys.begin(), tr.keys.end(),
+                      [](const FaceKeyDesc& a, const FaceKeyDesc& b) { return a.t < b.t; });
+            if (!tr.keys.empty()) sh.faceEmotions.push_back(std::move(tr));
+        }
         s.shots.push_back(std::move(sh));
     }
     if (!s.totalFrames)
@@ -796,4 +827,33 @@ glm::mat4 evalBuoyancy4Pt(const glm::mat4& baseTransform, const glm::vec3& veloc
     return glm::translate(glm::mat4(1.f), glm::vec3(basePos.x, basePos.y + state.heave, basePos.z)) * Rbase *
            glm::rotate(glm::mat4(1.f), state.pitch, glm::vec3(1.f, 0.f, 0.f)) *
            glm::rotate(glm::mat4(1.f), state.roll, glm::vec3(0.f, 0.f, 1.f)) * Sbase;
+}
+
+FaceKeyDesc evalFaceEmotion(const FaceTrackDesc& tr, float t) {
+    if (tr.keys.empty()) return FaceKeyDesc{};
+    if (tr.keys.size() == 1 || t <= tr.keys.front().t) return tr.keys.front();
+    if (t >= tr.keys.back().t) return tr.keys.back();
+    size_t i = 0;
+    while (i + 1 < tr.keys.size() && tr.keys[i + 1].t < t) ++i;
+    const FaceKeyDesc& a = tr.keys[i];
+    const FaceKeyDesc& b = tr.keys[i + 1];
+    const float span = std::max(b.t - a.t, 1e-5f);
+    const float u = std::clamp((t - a.t) / span, 0.f, 1.f);
+    FaceKeyDesc r;
+    r.t = t;
+    r.eyeOpen = glm::mix(a.eyeOpen, b.eyeOpen, u);
+    r.squintLower = glm::mix(a.squintLower, b.squintLower, u);
+    r.pupilScale = glm::mix(a.pupilScale, b.pupilScale, u);
+    r.gazeXY = glm::mix(a.gazeXY, b.gazeXY, u);
+    r.browHeight = glm::mix(a.browHeight, b.browHeight, u);
+    r.browTilt = glm::mix(a.browTilt, b.browTilt, u);
+    r.browFurrow = glm::mix(a.browFurrow, b.browFurrow, u);
+    r.mouthCurve = glm::mix(a.mouthCurve, b.mouthCurve, u);
+    r.mouthOpen = glm::mix(a.mouthOpen, b.mouthOpen, u);
+    r.mouthWidth = glm::mix(a.mouthWidth, b.mouthWidth, u);
+    r.browShadow = glm::mix(a.browShadow, b.browShadow, u);
+    r.tearLevel = glm::mix(a.tearLevel, b.tearLevel, u);
+    r.blushIntensity = glm::mix(a.blushIntensity, b.blushIntensity, u);
+    r.microTremor = glm::mix(a.microTremor, b.microTremor, u);
+    return r;
 }

@@ -100,7 +100,7 @@ add_executable(engine_core
   src/ImpostorBaker.cpp src/ImpostorRenderer.cpp src/MeshletManager.cpp src/GltfLoader.cpp src/Ktx2Texture.cpp
   src/VramTracker.cpp src/AssetTools.cpp src/Ibl.cpp src/SmokeParticles.cpp src/DebrisPhysics.cpp
   src/FractureTools.cpp src/DestructionRenderer.cpp src/OidnLoader.cpp
-  src/GrassRenderer.cpp src/FoliageParticles.cpp)
+  src/GrassRenderer.cpp src/FoliageParticles.cpp src/VertexCacheLoader.cpp)
 target_include_directories(engine_core PRIVATE src third_party/stb third_party)
 # Vulkan clip space is z in [0, 1]: must be set for every translation unit before glm is first included
 target_compile_definitions(engine_core PRIVATE GLM_FORCE_DEPTH_ZERO_TO_ONE)

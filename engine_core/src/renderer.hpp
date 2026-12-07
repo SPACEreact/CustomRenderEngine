@@ -11,6 +11,7 @@
 #include "GrassRenderer.hpp"
 #include "OidnLoader.hpp"
 #include "SmokeParticles.hpp"
+#include "VertexCacheLoader.hpp"
 #include "scene.hpp"
 #include "vk_core.hpp"
 
@@ -105,6 +106,7 @@ private:
     float oceanPatchA = 120.f, oceanPatchB = 18.f;
     std::map<std::string, Image> textures;
     std::map<std::string, GpuMesh> meshes;
+    std::map<std::string, VertexCacheMesh> vcacheMeshes;
     GpuMesh oceanGrid;
     std::map<std::string, VkDescriptorSet> materialSets;
     VkDescriptorSet oceanSet = VK_NULL_HANDLE, frameSet = VK_NULL_HANDLE, instanceSet = VK_NULL_HANDLE;
@@ -115,8 +117,8 @@ private:
                           instanceLayout = VK_NULL_HANDLE, gfxInstanceLayout = VK_NULL_HANDLE,
                           sparkSetLayout = VK_NULL_HANDLE;
     VkPipelineLayout gfxLayout = VK_NULL_HANDLE, oceanPipeLayout = VK_NULL_HANDLE, sparkPipeLayout = VK_NULL_HANDLE;
-    VkPipeline gbufferPipe = VK_NULL_HANDLE, oceanPipe = VK_NULL_HANDLE, shadowPipe = VK_NULL_HANDLE,
-               shadowAlphaPipe = VK_NULL_HANDLE, sparkPipe = VK_NULL_HANDLE;
+    VkPipeline gbufferPipe = VK_NULL_HANDLE, facePipe = VK_NULL_HANDLE, oceanPipe = VK_NULL_HANDLE,
+               shadowPipe = VK_NULL_HANDLE, shadowAlphaPipe = VK_NULL_HANDLE, sparkPipe = VK_NULL_HANDLE;
     VkDescriptorSet sparkSet = VK_NULL_HANDLE;
     ComputePass gtao, gtaoBlur, volFog, volumetricGodrays, volFogBlur, lighting, volume, ssgiPass, ssgiBlendPass,
                 ssrWater, ssrBlend, shockwavePass, mbTile, mbGather, accumPass, postTsushima, bloomDown, bloomBlur,

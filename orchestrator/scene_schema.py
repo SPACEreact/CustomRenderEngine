@@ -15,7 +15,7 @@ from pathlib import Path
 CAMERA_MOVES = ["static", "dolly_in", "dolly_out", "orbit", "crane_up", "crane_down", "pan_left",
                 "pan_right", "tracking", "flyover", "push_in_low", "reveal", "through_fleet",
                 "through_breach", "mast_orbit", "through_bridge", "low_debris_glide", "through_debris",
-                "pampas_glide"]
+                "pampas_glide", "portrait_push"]
 RENDER_STYLES = ["realistic", "tsushima"]
 BIOMES = ["", "crimson_autumn", "golden_temple", "storm_duel"]
 
@@ -96,6 +96,10 @@ SCENE_SCHEMA = _obj({
             "target": _str, "instance": _int, "kind": _enum(DESTRUCTION_KINDS), "time": _num,
             "region": _enum(DESTRUCTION_REGIONS), "radius": _num, "impulse": _num,
             "dent_depth": _num, "char_strength": _num, "splinters": _int})},
+        "character": _obj({"enabled": _bool, "name": _str, "style": _str, "cloth": _bool,
+                           "poses": {"type": "array", "items": _obj({"frame": _int, "pose": _str, "ease": _str})},
+                           "emotions": {"type": "array", "items": _obj({"start_frame": _int, "end_frame": _int,
+                                                                        "emotion": _str})}}),
         "audio_cues": {"type": "array", "items": _str},
         "overlay_text": _str,
     })},
@@ -128,6 +132,8 @@ DEFAULT_SHOT = {
     "vfx": {"ocean": False, "storm_intensity": 0.0, "debris": False, "smoke": False, "fire": False,
             "battle": False, "motion_blur": True, "destruction": False},
     "destruction_events": [],
+    "character": {"enabled": False, "name": "char_hero", "style": "samurai", "cloth": True,
+                  "poses": [], "emotions": []},
     "audio_cues": [], "overlay_text": "",
 }
 DEFAULT_SCENE = {
@@ -288,6 +294,36 @@ def normalize_scene(scene: dict) -> dict:
         s["destruction_events"] = devs
         if devs:
             v["destruction"] = True
+        ch = s.get("character") or {}
+        if isinstance(ch, dict) and ch.get("enabled"):
+            poses_clean = []
+            for pk in ch.get("poses") or []:
+                if isinstance(pk, dict) and pk.get("pose"):
+                    poses_clean.append({
+                        "frame": max(0, int(pk.get("frame", 0))),
+                        "pose": str(pk["pose"]).strip().lower(),
+                        "ease": str(pk.get("ease", "hermite")).strip().lower(),
+                    })
+            emos_clean = []
+            for ek in ch.get("emotions") or []:
+                if isinstance(ek, dict) and ek.get("emotion"):
+                    sf = max(0, int(ek.get("start_frame", ek.get("frame", 0))))
+                    ef = max(sf, int(ek.get("end_frame", sf)))
+                    emos_clean.append({
+                        "start_frame": sf, "end_frame": ef,
+                        "emotion": str(ek["emotion"]).strip().lower(),
+                    })
+            s["character"] = {
+                "enabled": True,
+                "name": slug(ch.get("name") or "char_hero"),
+                "style": str(ch.get("style") or "samurai").strip().lower(),
+                "cloth": bool(ch.get("cloth", True)),
+                "poses": poses_clean,
+                "emotions": emos_clean,
+            }
+        else:
+            s["character"] = {"enabled": False, "name": "char_hero", "style": "samurai", "cloth": True,
+                              "poses": [], "emotions": []}
         for pl in L["practical_lights"]:
             if pl["attach_to"] and pl["attach_to"] not in assets:
                 pl["attach_to"] = ""
@@ -313,7 +349,7 @@ def normalize_scene(scene: dict) -> dict:
         if not a["material"]:
             a["material"] = default_mats.get(gen, "stone")
         if a.get("tags") is None:
-            a["tags"] = list(DEFAULT_TAGS.get(gen, []))
+            a["tags"] = list(DEFAULT_TAGS.get(a["id"], DEFAULT_TAGS.get(gen, [])))
         if a.get("destructible") and "destructible" not in a["tags"]:
             a["tags"].append("destructible")
         if "destructible" in a["tags"]:

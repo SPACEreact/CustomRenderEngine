@@ -28,6 +28,8 @@ struct MaterialDesc {
     float normalStrength = 1.f;   // tangent-space normal XY scale
     float subsurface = 0.f;       // [0..1] backlit transmission (sails/foliage)
     float windSway = 0.f;         // [0..2] Tsushima Module 1 canopy wind sway amplitude
+    bool faceSdf = false;         // Character Module 2: pure-math 2D SDF face shader
+    int faceSlot = 0;             // Character Module 2: faceParams[faceSlot] index (0..3)
 };
 
 struct LookDesc {
@@ -92,6 +94,7 @@ struct DrawDesc {
     float visibleFrom = 0.f, visibleUntil = 1e9f;
     int deformGroup = -1;      // >=0: opt into GPU plastic deformation zones for this group
     bool wake = false;         // true: emit ocean contact/shoreline foam even when speed == 0
+    std::string vcache;        // Character/Cloth Module 3: optional VCAC .vcache path
 };
 
 struct FracturedAssetDesc {
@@ -189,6 +192,29 @@ struct SimRampDesc {
     float startT = 0.f, endT = 0.f, fromScale = 1.f, toScale = 1.f;
 };
 
+struct FaceKeyDesc {
+    float t = 0.f;
+    float eyeOpen = 0.85f;
+    float squintLower = 0.05f;
+    float pupilScale = 1.0f;
+    glm::vec2 gazeXY{0.f, 0.f};
+    float browHeight = 0.0f;
+    float browTilt = 0.0f;
+    float browFurrow = 0.0f;
+    float mouthCurve = 0.05f;
+    float mouthOpen = 0.0f;
+    float mouthWidth = 0.50f;
+    float browShadow = 0.0f;
+    float tearLevel = 0.0f;
+    float blushIntensity = 0.08f;
+    float microTremor = 0.0f;
+};
+
+struct FaceTrackDesc {
+    int slot = 0;
+    std::vector<FaceKeyDesc> keys;
+};
+
 struct ShotDesc {
     std::string id;
     int startFrame = 0, frameCount = 0;
@@ -222,6 +248,8 @@ struct ShotDesc {
     // Module 6: physical concussive spring-damper camera shake + ocean-swell horizon roll
     float springShakeGain = 1.f; // blast-triggered damped spring impulse gain (0 = disable)
     float oceanRollDeg = 0.f;    // low-frequency ocean-swell camera horizon roll amplitude (degrees)
+    // Character Module 2: per-slot facial emotion keyframe tracks
+    std::vector<FaceTrackDesc> faceEmotions;
 };
 
 // Octahedral impostor asset (Task 1): baked BC7/KTX2 atlases + a packed instance file
@@ -316,6 +344,7 @@ struct CameraState {
     float dutchDeg = 0.f;
 };
 CameraState evalCamera(const ShotDesc& s, float t);
+FaceKeyDesc evalFaceEmotion(const FaceTrackDesc& tr, float t);
 float evalSimTimeScale(const ShotDesc& s, float tCam);
 float lightningFlash(const LightingDesc& l, float t);
 

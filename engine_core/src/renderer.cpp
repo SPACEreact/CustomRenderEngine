@@ -76,6 +76,8 @@ struct FrameUBO {
     glm::vec4 windParamsB;         // gustSpeed, gustFreq, gustStrength, foliageSwayScale
     glm::vec4 tsushimaStyle;       // renderStyle (0/1), painterlyStrength, godraySteps, fogMidDist
     glm::vec4 tsushimaFog;         // rgb = distantSilhouetteColor, w = distantSilhouetteStrength
+    // Character Module 2: SDF Facial Emotion Engine (+256 B, matching common.glsl bit-for-bit)
+    glm::vec4 faceParams[4][4];
 };
 
 struct InstanceGPU {
@@ -193,7 +195,7 @@ Renderer::~Renderer() {
                            &oceanSpectrum, &oceanFFT, &oceanFinalize, &debris, &sparkSim})
         p->destroy(vk);
     clusterCull.destroy(vk);
-    for (VkPipeline p : {gbufferPipe, oceanPipe, shadowPipe, shadowAlphaPipe, sparkPipe, impostorPipe,
+    for (VkPipeline p : {gbufferPipe, facePipe, oceanPipe, shadowPipe, shadowAlphaPipe, sparkPipe, impostorPipe,
                          impostorShadowPipe, meshletPipe})
         if (p) vkDestroyPipeline(vk.device, p, nullptr);
     vkDestroyPipelineLayout(vk.device, gfxLayout, nullptr);
@@ -218,6 +220,7 @@ Renderer::~Renderer() {
     for (auto l : {frameLayout, materialLayout, oceanSetLayout, instanceLayout, gfxInstanceLayout, sparkSetLayout})
         if (l) vkDestroyDescriptorSetLayout(vk.device, l, nullptr);
     for (auto& [k, m] : meshes) { vk.destroyBuffer(m.vbo); vk.destroyBuffer(m.ibo); }
+    for (auto& [k, vc] : vcacheMeshes) vc.destroy(vk);
     vk.destroyBuffer(oceanGrid.vbo);
     vk.destroyBuffer(oceanGrid.ibo);
     for (auto& [k, t] : textures) vk.destroyImage(t);
@@ -649,6 +652,13 @@ void Renderer::loadTerrainMap() {
 }
 
 void Renderer::loadAssets() {
+    // Track which meshes are animated by an offline .vcache so we retain their CPU base vertices briefly
+    std::map<std::string, bool> needsCpuMesh;
+    for (const auto& sh : scene.shots)
+        for (const auto& d : sh.draws)
+            if (!d.vcache.empty()) needsCpuMesh[d.mesh] = true;
+    std::map<std::string, std::pair<MeshData, std::vector<VcachePart>>> cpuMeshes;
+
     // Only assets referenced by the manifest are loaded: the script decides the GPU budget.
     for (auto& [name, path] : scene.meshes) {
         fs::path p = fs::path(path).is_absolute() ? fs::path(path) : fs::path(opt.root) / path;
@@ -657,6 +667,7 @@ void Renderer::loadAssets() {
             GltfModel model = loadGltf(p.string(), false);
             MeshData merged;
             std::vector<MeshPart> parts;
+            std::vector<VcachePart> vcParts;
             for (auto& prim : model.primitives) {   // primitives in material order -> one draw range each
                 MeshPart part{(uint32_t)merged.indices.size(), (uint32_t)prim.mesh.indices.size()};
                 uint32_t base = (uint32_t)merged.vertices.size();
@@ -665,14 +676,37 @@ void Renderer::loadAssets() {
                 merged.bmin = glm::min(merged.bmin, prim.mesh.bmin);
                 merged.bmax = glm::max(merged.bmax, prim.mesh.bmax);
                 parts.push_back(part);
+                vcParts.push_back({part.firstIndex, part.indexCount});
             }
             meshes[name] = uploadMesh(vk, merged);
             meshes[name].parts = parts;
+            if (needsCpuMesh.count(name)) cpuMeshes[name] = {std::move(merged), std::move(vcParts)};
             std::printf("[engine] mesh %-14s %7u tris  (glb, %zu parts)\n", name.c_str(), meshes[name].indexCount / 3,
                         parts.size());
         } else {
-            meshes[name] = uploadMesh(vk, loadObj(p.string()));
+            MeshData obj = loadObj(p.string());
+            meshes[name] = uploadMesh(vk, obj);
+            if (needsCpuMesh.count(name)) cpuMeshes[name] = {std::move(obj), {}};
             std::printf("[engine] mesh %-14s %7u tris\n", name.c_str(), meshes[name].indexCount / 3);
+        }
+    }
+    // Load offline VCAC vertex caches (Character Rig / NeDO / Verlet cloth)
+    for (const auto& sh : scene.shots) {
+        for (const auto& d : sh.draws) {
+            if (d.vcache.empty()) continue;
+            const std::string key = d.mesh + "|" + d.vcache;
+            if (vcacheMeshes.count(key)) continue;
+            auto ci = cpuMeshes.find(d.mesh);
+            if (ci == cpuMeshes.end()) {
+                std::fprintf(stderr, "[vcache] warning: base mesh '%s' not found for %s\n", d.mesh.c_str(),
+                             d.vcache.c_str());
+                continue;
+            }
+            fs::path vp = fs::path(d.vcache).is_absolute() ? fs::path(d.vcache) : fs::path(opt.root) / d.vcache;
+            VertexCacheMesh vc;
+            if (vc.load(vk, vp.string(), ci->second.first, ci->second.second)) {
+                vcacheMeshes[key] = std::move(vc);
+            }
         }
     }
     int grid = 384;
@@ -808,6 +842,7 @@ void Renderer::createPipelines() {
         VK_CHECK(vkCreatePipelineLayout(vk.device, &opli, nullptr, &oceanPipeLayout));
     }
     gbufferPipe = createGraphicsPipeline("gbuffer.vert.spv", "gbuffer.frag.spv", false, 2);
+    facePipe = createGraphicsPipeline("gbuffer.vert.spv", "face_sdf.frag.spv", false, 2);
     oceanPipe = createGraphicsPipeline("ocean.vert.spv", "ocean.frag.spv", false, 1, oceanPipeLayout);
     shadowPipe = createGraphicsPipeline("shadow.vert.spv", "", true, 1);
     shadowAlphaPipe = createGraphicsPipeline("shadow_alpha.vert.spv", "shadow_alpha.frag.spv", true, 3);
@@ -2137,6 +2172,23 @@ void Renderer::renderFrame(const ShotDesc& shot, int frame, std::vector<DrawRunt
             u.tsushimaStyle = glm::vec4((float)scene.renderStyle, K.painterlyStrength, K.godraySteps, K.fogMidDist);
             u.tsushimaFog = glm::vec4(K.distantSilhouetteColor, K.distantSilhouetteStrength);
         }
+        {   // Character Module 2: evaluate per-slot SDF facial emotion tracks at exact sub-frame tCam
+            FaceKeyDesc defFace{};
+            for (int fs = 0; fs < 4; ++fs) {
+                u.faceParams[fs][0] = glm::vec4(defFace.eyeOpen, defFace.squintLower, defFace.pupilScale, defFace.browHeight);
+                u.faceParams[fs][1] = glm::vec4(defFace.gazeXY.x, defFace.gazeXY.y, defFace.browTilt, defFace.browFurrow);
+                u.faceParams[fs][2] = glm::vec4(defFace.mouthCurve, defFace.mouthOpen, defFace.mouthWidth, defFace.browShadow);
+                u.faceParams[fs][3] = glm::vec4(defFace.tearLevel, defFace.blushIntensity, defFace.microTremor, tCam);
+            }
+            for (const FaceTrackDesc& tr : shot.faceEmotions) {
+                if (tr.slot < 0 || tr.slot >= 4) continue;
+                FaceKeyDesc fk = evalFaceEmotion(tr, tCam);
+                u.faceParams[tr.slot][0] = glm::vec4(fk.eyeOpen, fk.squintLower, fk.pupilScale, fk.browHeight);
+                u.faceParams[tr.slot][1] = glm::vec4(fk.gazeXY.x, fk.gazeXY.y, fk.browTilt, fk.browFurrow);
+                u.faceParams[tr.slot][2] = glm::vec4(fk.mouthCurve, fk.mouthOpen, fk.mouthWidth, fk.browShadow);
+                u.faceParams[tr.slot][3] = glm::vec4(fk.tearLevel, fk.blushIntensity, fk.microTremor, tCam);
+            }
+        }
         {
             std::vector<const VolumeDesc*> vols;
             for (auto& v : shot.volumes) {
@@ -2240,6 +2292,17 @@ void Renderer::renderFrame(const ShotDesc& shot, int frame, std::vector<DrawRunt
 
         // ---------------------------------------------------------------- record sub-frame
         FrameWriter::Slot* outSlot = isFinal ? &frameWriter.acquireSlot() : nullptr;
+        const uint32_t vcacheSlot = outSlot ? (outSlot->index % 4u) : 4u;
+        if (!vcacheMeshes.empty()) {
+            for (auto& r : draws) {
+                if (r.desc->vcache.empty()) continue;
+                if (tSim < r.desc->visibleFrom || tSim >= r.desc->visibleUntil) continue;
+                auto it = vcacheMeshes.find(r.desc->mesh + "|" + r.desc->vcache);
+                if (it != vcacheMeshes.end() && it->second.valid()) {
+                    it->second.update(tSim, vcacheSlot);
+                }
+            }
+        }
         VkCommandBuffer cb = outSlot ? outSlot->cb : simCb;
         VkFence fence = outSlot ? outSlot->fence : simFence;
         vk.beginCommandBuffer(cb);
@@ -2287,7 +2350,7 @@ void Renderer::renderFrame(const ShotDesc& shot, int frame, std::vector<DrawRunt
                 GfxMaterialPC pc{};
                 if (mi != scene.materials.end()) {
                     pc.tint = glm::vec4(mi->second.tint * tintMul, mi->second.windSway);
-                    pc.emissive = glm::vec4(mi->second.emissive, 0.f);
+                    pc.emissive = glm::vec4(mi->second.emissive, mi->second.faceSdf ? float(mi->second.faceSlot + 1) : 0.f);
                     pc.pbrParams = glm::vec4(mi->second.roughnessScale, mi->second.metallicScale,
                                              mi->second.normalStrength, mi->second.subsurface);
                 } else {
@@ -2315,18 +2378,34 @@ void Renderer::renderFrame(const ShotDesc& shot, int frame, std::vector<DrawRunt
                 auto mi = scene.materials.find(material);
                 return mi != scene.materials.end() && (mi->second.windSway > 0.001f || mi->second.subsurface > 0.4f);
             };
+            auto isFaceSdfMat = [&](const std::string& material) -> bool {
+                auto mi = scene.materials.find(material);
+                return mi != scene.materials.end() && mi->second.faceSdf;
+            };
             bool curShadowAlpha = false;
             auto setShadowPipe = [&](bool alpha) {
                 if (!shadowPass || alpha == curShadowAlpha) return;
                 curShadowAlpha = alpha;
                 vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, alpha ? shadowAlphaPipe : shadowPipe);
             };
-            auto drawMesh = [&](const GpuMesh& m, const std::string& material, uint32_t firstInst, uint32_t count) {
+            bool curFacePipe = false;
+            auto setGbufferPipe = [&](bool face) {
+                if (shadowPass || face == curFacePipe) return;
+                curFacePipe = face;
+                vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, face ? facePipe : gbufferPipe);
+            };
+            auto drawMesh = [&](const GpuMesh& m, const std::string& material, uint32_t firstInst, uint32_t count,
+                                const VertexCacheMesh* vc = nullptr) {
                 if (!count) return;
-                vkCmdBindVertexBuffers(cb, 0, 1, &m.vbo.buffer, &zero);
-                vkCmdBindIndexBuffer(cb, m.ibo.buffer, 0, VK_INDEX_TYPE_UINT32);
+                if (vc && vc->valid()) {
+                    vc->bind(cb, vcacheSlot);
+                } else {
+                    vkCmdBindVertexBuffers(cb, 0, 1, &m.vbo.buffer, &zero);
+                    vkCmdBindIndexBuffer(cb, m.ibo.buffer, 0, VK_INDEX_TYPE_UINT32);
+                }
                 if (m.parts.empty()) {
                     if (!shadowPass) {
+                        setGbufferPipe(isFaceSdfMat(material));
                         bindMaterial(material);
                     } else if (isAlphaShadowMat(material)) {
                         setShadowPipe(true);
@@ -2370,7 +2449,9 @@ void Renderer::renderFrame(const ShotDesc& shot, int frame, std::vector<DrawRunt
                 // .glb: one draw per glTF material, material key "<material>#<part>"
                 for (size_t p = 0; p < m.parts.size(); ++p) {
                     std::string key = material + "#" + std::to_string(p);
-                    bindMaterial(scene.materials.count(key) ? key : material);
+                    const std::string& matKey = scene.materials.count(key) ? key : material;
+                    setGbufferPipe(isFaceSdfMat(matKey));
+                    bindMaterial(matKey);
                     vkCmdDrawIndexed(cb, m.parts[p].indexCount, count, m.parts[p].firstIndex, 0, firstInst);
                 }
             };
@@ -2385,8 +2466,14 @@ void Renderer::renderFrame(const ShotDesc& shot, int frame, std::vector<DrawRunt
             if (shadowPass) pushDefaultPC();
             for (auto& r : draws) {
                 if (tSim < r.desc->visibleFrom || tSim >= r.desc->visibleUntil) continue;
-                drawMesh(meshes.at(r.desc->mesh), r.desc->material, r.firstInstance, (uint32_t)r.base.size());
+                const VertexCacheMesh* vc = nullptr;
+                if (!r.desc->vcache.empty()) {
+                    auto it = vcacheMeshes.find(r.desc->mesh + "|" + r.desc->vcache);
+                    if (it != vcacheMeshes.end() && it->second.valid()) vc = &it->second;
+                }
+                drawMesh(meshes.at(r.desc->mesh), r.desc->material, r.firstInstance, (uint32_t)r.base.size(), vc);
             }
+            if (!shadowPass) setGbufferPipe(false);
             if (shadowPass) { setShadowPipe(false); pushDefaultPC(); }
             destruction.drawDestructibles(cb, shadowPass, bindMaterial);
             if (shot.debris.enabled && meshes.count(shot.debris.mesh))

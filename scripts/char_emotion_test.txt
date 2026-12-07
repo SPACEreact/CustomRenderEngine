@@ -1,0 +1,27 @@
+TITLE: Char Emotion Test
+RENDER STYLE: tsushima
+BIOME: crimson_autumn
+LOOK: crimson_autumn
+OVERLAYS: none
+RESOLUTION: 1280x720
+FPS: 24
+SUBFRAMES: 8
+SHUTTER: 180
+LENS: 50mm f/2.0
+WIND: 0.96, 0.28, speed=9.8, gust=1.55
+GRASS: 196608
+LEAVES: 16384
+AUDIO: calm score, wind
+ASSET: japanese_pine = tag: foliage
+ASSET: autumn_maple = tag: foliage
+
+SHOT 1 - EXT. TSUSHIMA AUTUMN SHRINE MEADOW - GOLDEN HOUR
+DURATION: 5.0s
+CHARACTER: samurai, cloak
+CLOTH: haori_scarf
+POSE: 0=calm_stance(hermite), 36=calm_stance(hermite), 52=dread_recoil(cubic_out), 76=dread_recoil(hermite), 92=rage_brace(overshoot), 120=rage_brace(hermite)
+EMOTIONS: 0-40 calm, 41-80 dread, 81-120 rage
+CAMERA: portrait push, close-to-medium dolly slowly pushing in toward the character's face
+LIGHTING: golden hour sunset rim backlight filtering through the weathered wooden torii gate and gnarled crimson maple canopy
+
+A lone samurai stands poised on a wind-swept hillside amid swaying silver-gold pampas grass, framed by a weathered vermilion wooden torii gate and a gnarled crimson maple shedding swirling autumn leaves, with distant pine forest and autumn maples clothing misty mountain ridges and mossy boulders around the shrine crown. Through frames 0-40 the warrior breathes calmly as wind stirs their dark ink hair and crimson scarf with a natural blink; through frames 41-80 creeping dread constricts their pupils as a moody brow shadow descends and their eyelids tremble; through frames 81-120 fierce rage and resolve ignite as brows furrow sharply, eyes narrow, and a surging autumn wind gust whips their cloak and hair dramatically across the golden-hour light.
