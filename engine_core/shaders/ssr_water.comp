@@ -52,7 +52,7 @@ void main() {
 
     // Raymarch in world space with adaptive exponential step sizes + binary refinement
     const int STEPS = 28;
-    float jitter = ign(vec2(px) + fract(F.camPos.w * 5.7) * 64.0);
+    float jitter = ignT(vec2(px) + vec2(9.3, 4.7));
     float startT = isOcean ? 0.45 : 0.25;
     float maxT = isOcean ? 220.0 : 45.0;
 

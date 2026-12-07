@@ -194,7 +194,7 @@ float shadow4(vec3 wp, vec3 N, vec3 Lk) {
     float d = length(wp - F.camPos.xyz);
     if (d >= F.csmSplits.w) return 1.0;
     int c = d < F.csmSplits.x ? 0 : (d < F.csmSplits.y ? 1 : (d < F.csmSplits.z ? 2 : 3));
-    float rot = ign(vec2(gl_GlobalInvocationID.xy)) * 6.2831853;
+    float rot = ignT(vec2(gl_GlobalInvocationID.xy)) * 6.2831853;
     float s = cascadeShadow(c, wp, N, Lk, rot);
     float far = F.csmSplits[c];
     float near = c == 0 ? 0.0 : F.csmSplits[c - 1];
@@ -218,7 +218,7 @@ float contactShadow(vec3 wp, vec3 N, vec3 Lk, vec3 ro) {
     if (NoL <= 0.02) return 1.0;
 
     float rayLen = F.lookLight.y * clamp(0.65 + viewDist * 0.02, 0.65, 2.2);
-    float jitter = ign(vec2(gl_GlobalInvocationID.xy) + vec2(3.7, 11.1));
+    float jitter = ignT(vec2(gl_GlobalInvocationID.xy) + vec2(3.7, 11.1));
     const int STEPS = 8;
     float thickness = max(0.06, rayLen * 0.14);
 

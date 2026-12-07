@@ -237,7 +237,31 @@ SceneDesc loadScene(const std::string& path) {
         std::sort(sh.simRamps.begin(), sh.simRamps.end(),
                   [](const SimRampDesc& a, const SimRampDesc& b) { return a.startT < b.startT; });
         auto& cam = js["camera"];
-        for (auto& k : cam["keys"]) sh.camKeys.push_back({k.value("t", 0.f), v3(k["pos"]), v3(k["target"]), k.value("fov", 50.f)});
+        sh.focalMm = optFloat(cam, "focal_mm", optFloat(js, "focal_mm", 35.f));
+        sh.fStop = std::max(0.f, optFloat(cam, "f_stop", optFloat(js, "f_stop", 0.f)));
+        sh.focalDistance = std::max(0.f, optFloat(cam, "focal_distance", optFloat(js, "focal_distance", 0.f)));
+        sh.dutchDeg = optFloat(cam, "dutch_deg", optFloat(js, "dutch_deg", 0.f));
+        sh.subframes = std::max(1, optInt(js, "subframes", optInt(cam, "subframes", 1)));
+        sh.shutterAngle = std::clamp(optFloat(js, "shutter_angle", optFloat(cam, "shutter_angle", 180.f)), 1.f, 360.f);
+        sh.sunJitterDeg = std::max(0.f, optFloat(js, "sun_jitter_deg", 0.53f));
+        for (auto& k : cam["keys"]) {
+            CamKey ck{};
+            ck.t = k.value("t", 0.f);
+            ck.pos = v3(k["pos"]);
+            ck.target = v3(k["target"]);
+            ck.focalMm = optFloat(k, "focal_mm", 0.f);
+            ck.fStop = std::max(0.f, optFloat(k, "f_stop", 0.f));
+            ck.focalDistance = std::max(0.f, optFloat(k, "focal_distance", 0.f));
+            ck.dutchDeg = optFloat(k, "dutch_deg", 0.f);
+            if (k.contains("fov") && k["fov"].is_number()) {
+                ck.fov = k["fov"].get<float>();
+            } else if (ck.focalMm > 1.f) {
+                ck.fov = glm::degrees(2.f * std::atan(12.f / ck.focalMm));
+            } else {
+                ck.fov = 50.f;
+            }
+            sh.camKeys.push_back(ck);
+        }
         sh.shake = cam.value("shake", 0.f);
         sh.camSeed = cam.value("seed", 1);
         auto& L = js["lighting"];
@@ -543,9 +567,28 @@ static glm::vec3 catmull(const glm::vec3& p0, const glm::vec3& p1, const glm::ve
 CameraState evalCamera(const ShotDesc& s, float t) {
     const auto& k = s.camKeys;
     CameraState c{};
-    if (k.empty()) return {{0, 5, 20}, {0, 3, 0}, 50.f};
+    c.focalMm = s.focalMm;
+    c.fStop = s.fStop;
+    c.focalDistance = s.focalDistance;
+    c.dutchDeg = s.dutchDeg;
+    if (k.empty()) {
+        c.pos = {0, 5, 20};
+        c.target = {0, 3, 0};
+        c.fov = 50.f;
+        return c;
+    }
+    auto effFocal = [&](const CamKey& ck) { return ck.focalMm > 0.f ? ck.focalMm : s.focalMm; };
+    auto effFStop = [&](const CamKey& ck) { return ck.fStop > 0.f ? ck.fStop : s.fStop; };
+    auto effFocus = [&](const CamKey& ck) { return ck.focalDistance > 0.f ? ck.focalDistance : s.focalDistance; };
+    auto effDutch = [&](const CamKey& ck) { return std::fabs(ck.dutchDeg) > 1e-4f ? ck.dutchDeg : s.dutchDeg; };
     if (k.size() == 1) {
-        c = {k[0].pos, k[0].target, k[0].fov};
+        c.pos = k[0].pos;
+        c.target = k[0].target;
+        c.fov = k[0].fov;
+        c.focalMm = effFocal(k[0]);
+        c.fStop = effFStop(k[0]);
+        c.focalDistance = effFocus(k[0]);
+        c.dutchDeg = effDutch(k[0]);
     } else {
         float T = k.back().t > 0 ? k.back().t : 1.f;
         float u = glm::clamp(t / T, 0.f, 1.f);
@@ -560,6 +603,10 @@ CameraState evalCamera(const ShotDesc& s, float t) {
         c.pos = catmull(a.pos, k[i].pos, k[i + 1].pos, d.pos, lt);
         c.target = catmull(a.target, k[i].target, k[i + 1].target, d.target, lt);
         c.fov = glm::mix(k[i].fov, k[i + 1].fov, lt);
+        c.focalMm = glm::mix(effFocal(k[i]), effFocal(k[i + 1]), lt);
+        c.fStop = glm::mix(effFStop(k[i]), effFStop(k[i + 1]), lt);
+        c.focalDistance = glm::mix(effFocus(k[i]), effFocus(k[i + 1]), lt);
+        c.dutchDeg = glm::mix(effDutch(k[i]), effDutch(k[i + 1]), lt);
     }
     if (s.shake > 0) {
         float sd = (float)(s.camSeed % 1000);

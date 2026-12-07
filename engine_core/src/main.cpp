@@ -23,6 +23,7 @@ static void usage() {
               "                   [--frames A:B] [--scale s] [--device N] [--device-name substr] [--list-devices]\n"
               "                   [--validation] [--fail-on-validation-error] [--denoise]\n"
               "                   [--writer-threads N] [--readback-slots N] [--png-level 0..9]\n"
+              "                   [--subframes N] [--shutter-angle DEG] [--fstop F] [--focal-dist M]\n"
               "                   [--vram-limit GB] [--report-dir dir]\n"
               "       engine_core --bake-impostor in.glb --out dir [--grid 8] [--size 2048] [--roughness 0.8]\n"
               "       engine_core --normalize-glb in.gltf out.glb [--length m] [--max-tris 150000] [--rotate-y deg]\n"
@@ -71,6 +72,10 @@ int main(int argc, char** argv) {
         else if (a == "--writer-threads") opt.writerThreads = std::stoi(next());
         else if (a == "--readback-slots") opt.readbackSlots = std::stoi(next());
         else if (a == "--png-level") opt.pngLevel = std::stoi(next());
+        else if (a == "--subframes") opt.subframes = std::stoi(next());
+        else if (a == "--shutter-angle") opt.shutterAngle = std::stof(next());
+        else if (a == "--fstop") opt.fStop = std::stof(next());
+        else if (a == "--focal-dist") opt.focalDist = std::stof(next());
         else if (a == "--vram-limit") vramLimitGB = std::stod(next());
         else if (a == "--report-dir") opt.reportDir = next();
         else if (a == "--bake-impostor") bake.input = next();

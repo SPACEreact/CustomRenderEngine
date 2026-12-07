@@ -457,7 +457,7 @@ void DebrisPhysics::stepAll(float t, float dt, const std::vector<HullCollider>& 
                             const std::function<float(float, float)>& water, bool oceanEnabled,
                             bool isPrewarm, glm::vec3 camPos, glm::vec3 camFwd) {
     if (!m->sys) return;
-    dt = std::max(dt, 1e-4f);
+    dt = std::max(dt, 1e-5f);
     BodyInterface& bi = m->sys->GetBodyInterface();
 
     // 1. Move legacy kinematic ship hull colliders (only rebuild BoxShape if extents actually changed)

@@ -62,6 +62,10 @@ struct RenderOptions {
     int writerThreads = 0;            // 0 = auto (clamp(hw/2, 2, 6))
     int readbackSlots = 4;            // HOST_CACHED ring buffer slots (auto-clamped to 2 at 4K)
     int pngLevel = 3;                 // stbi_write_png_compression_level (0..9)
+    int subframes = 0;                // 0 = use shot.subframes (default 1); >=1 overrides all shots
+    float shutterAngle = 0.f;         // 0 = use shot.shutterAngle (default 180 deg); >0 overrides
+    float fStop = 0.f;                // 0 = use shot/key f_stop (0 = pinhole); >0 overrides DoF aperture
+    float focalDist = 0.f;            // 0 = use shot/key focal_distance / auto target; >0 overrides
     std::string reportDir;            // vram_report.json / cull_stats.json (default: parent of frames dir)
 };
 
@@ -87,7 +91,7 @@ private:
     bool lutLoaded = false;
     Image gAlbedo, gNormal, gEmissive, gMotion, gDepth, shadowMap;
     Image aoRaw, aoTemp, volFogA, volFogB, ssrRT;
-    Image hdrA, hdrB, tileMax, ldr;
+    Image hdrA, hdrB, accumHdr, tileMax, ldr;
     Image bloomMip[BLOOM_LEVELS];   // dual-Kawase chain: 1/2 .. 1/32 resolution, R11G11B10_FLOAT
     Image oceanDisp, oceanNormal, rippleTex;
     int oceanN = 256;
@@ -103,7 +107,7 @@ private:
     VkPipelineLayout gfxLayout = VK_NULL_HANDLE;
     VkPipeline gbufferPipe = VK_NULL_HANDLE, oceanPipe = VK_NULL_HANDLE, shadowPipe = VK_NULL_HANDLE;
     ComputePass gtao, gtaoBlur, volFog, volFogBlur, lighting, volume, ssrWater, ssrBlend,
-                mbTile, mbGather, bloomDown, bloomBlur, autoExposure, composite;
+                mbTile, mbGather, accumPass, bloomDown, bloomBlur, autoExposure, composite;
     ComputePass oceanSpectrum, oceanFFT, oceanFinalize, debris;
 
     // geometry scaling: octahedral impostors (Task 1) + meshlet LOD heroes (Task 2)
@@ -125,6 +129,7 @@ private:
 
     glm::mat4 prevViewProj{1.f};
     float shotSimTime = 0.f, shotOceanTime = 0.f;
+    bool shotIblReady = false;
 
     void createTargets();
     void createPipelines();
@@ -141,6 +146,9 @@ private:
     void dispatchOcean(const ShotDesc& shot, float oceanTime, float dtSim);
     void initDebris(const DebrisDesc& d, uint32_t offset);
     void loadVolume(const std::string& name);
+    void stepSim(const ShotDesc& shot, int frame, std::vector<DrawRuntime>& draws, uint32_t debrisOffset, float tSim,
+                 float dtSim, float tOcean, bool firstStep, bool recordStats, bool updateOcean, const glm::vec3& camPos,
+                 const glm::vec3& camFwd);
     void renderFrame(const ShotDesc& shot, int frame, std::vector<DrawRuntime>& draws, uint32_t debrisOffset, bool outputFrame);
     void floatOnOcean(const ShotDesc& shot, std::vector<DrawRuntime>& draws, float t);
     std::vector<HullCollider> hullColliders(const std::vector<DrawRuntime>& draws, float t) const;

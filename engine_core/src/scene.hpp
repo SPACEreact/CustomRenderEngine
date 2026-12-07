@@ -62,6 +62,10 @@ struct CamKey {
     float t;
     glm::vec3 pos, target;
     float fov;
+    float focalMm = 0.f;        // >0: physical lens focal length (mm, 24mm vertical filmback)
+    float fStop = 0.f;          // >0: thin-lens aperture f-stop (0 = inherit shot / pinhole)
+    float focalDistance = 0.f;  // >0: focus plane distance in meters (0 = auto target distance)
+    float dutchDeg = 0.f;       // roll angle around view axis (degrees)
 };
 
 struct PointLight {
@@ -199,6 +203,14 @@ struct ShotDesc {
     bool motionBlur = true;
     float mbStrength = 0.5f;
     int mbSamples = 12;
+    // Module 1: offline sub-frame shutter accumulation, thin-lens DoF & solar-disc soft shadows
+    int subframes = 1;           // 1 = legacy single-pass; >=4 = physical sub-frame accumulation
+    float shutterAngle = 180.f;  // cinema shutter angle in degrees (180 = 0.5 frame exposure)
+    float sunJitterDeg = 0.53f;  // solar disc angular diameter (deg) for physical soft penumbra
+    float focalMm = 35.f;        // default shot lens focal length (mm) for aperture radius
+    float fStop = 0.f;           // 0 = pinhole; >0 (e.g. 2.0, 2.8) enables thin-lens bokeh DoF
+    float focalDistance = 0.f;   // 0 = auto focus to length(target - pos)
+    float dutchDeg = 0.f;        // default camera roll (degrees)
 };
 
 // Octahedral impostor asset (Task 1): baked BC7/KTX2 atlases + a packed instance file
@@ -241,6 +253,10 @@ std::vector<float> loadVol(const std::string& path, int& nx, int& ny, int& nz);
 struct CameraState {
     glm::vec3 pos, target;
     float fov;
+    float focalMm = 35.f;
+    float fStop = 0.f;
+    float focalDistance = 0.f;
+    float dutchDeg = 0.f;
 };
 CameraState evalCamera(const ShotDesc& s, float t);
 float evalSimTimeScale(const ShotDesc& s, float tCam);

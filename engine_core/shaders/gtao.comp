@@ -49,8 +49,8 @@ void main() {
 
     // Multi-scale radius: scales gently with camera distance so far hulls still keep cavity depth
     float baseRadius = max(F.lookLight.w, 0.2) * clamp(0.65 + viewDist * 0.015, 0.65, 2.5);
-    float rot = ign(vec2(px) + fract(F.camPos.w * 3.17) * 64.0) * 6.2831853;
-    float jitter = ign(vec2(px) * 1.7 + vec2(17.3, 9.1));
+    float rot = ignT(vec2(px)) * 6.2831853;
+    float jitter = ignT(vec2(px) + vec2(17.3, 9.1));
 
     const int SLICES = 4;
     const int STEPS = 4;

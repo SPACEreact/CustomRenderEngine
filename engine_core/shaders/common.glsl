@@ -52,6 +52,9 @@ layout(set = 0, binding = 0, std140) uniform Frame {
     vec4 lookGain;          // gain.rgb, 0
     vec4 lookShadowTint;    // shadowTint.rgb, 0
     vec4 lookHighTint;      // highlightTint.rgb, 0
+    // ---- Module 1: offline sub-frame accumulation & temporal convergence
+    vec4 subframeParams;    // x = subIdx, y = subCount, z = dofApertureR (m), w = focalDist (m)
+    ivec4 sampleInfo;       // x = monotonic sampleIndex (frame*subCount + subIdx), y..w = reserved
 } F;
 
 const float PI = 3.14159265359;
@@ -68,6 +71,11 @@ float hash13(vec3 p3) {
 }
 float ign(vec2 p) {
     return fract(52.9829189 * fract(dot(p, vec2(0.06711056, 0.00583715))));
+}
+// Temporal-converging IGN seeded by monotonic sampleIndex using Martin Roberts' R2 sequence
+float ignT(vec2 p) {
+    float s = float(F.sampleInfo.x & 1023);
+    return ign(p + fract(s * vec2(0.75487767, 0.56984029)) * 64.0);
 }
 float vnoise3(vec3 p) {
     vec3 i = floor(p), f = fract(p);

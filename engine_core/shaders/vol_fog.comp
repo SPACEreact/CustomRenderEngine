@@ -62,7 +62,7 @@ void main() {
     }
 
     const int STEPS = 24;
-    float jitter = ign(vec2(px) + fract(F.camPos.w * 11.3) * 128.0);
+    float jitter = ignT(vec2(px) + vec2(5.1, 13.7));
     float baseDens = max(F.fogColor.w, 0.0022) * F.lookAtmo.w;
     float hFalloff = max(F.fogParams.x, 0.015);
 
