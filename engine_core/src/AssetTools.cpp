@@ -2,6 +2,7 @@
 
 #include <stb_image_write.h>
 
+#include "FractureTools.hpp"
 #include "GltfLoader.hpp"
 #include "Ktx2Texture.hpp"
 
@@ -791,5 +792,15 @@ int runAssetTool(const AssetToolOptions& o) {
     if (o.mode == "encode-hdri") return encodeHdri(o);
     if (o.mode == "bake-flipbook") return bakeFlipbook(o);
     if (o.mode == "bake-storm-sky") return bakeStormSky(o);
+    if (o.mode == "fracture-mesh") {
+        FractureOptions fo;
+        fo.input = o.input;
+        fo.outputDir = o.output;
+        fo.pieces = o.pieces;
+        fo.style = o.style;
+        fo.seed = o.seed;
+        fo.maxEdge = o.maxEdge;
+        return runFractureTool(fo);
+    }
     throw std::runtime_error("unknown tool " + o.mode);
 }

@@ -406,8 +406,44 @@ class AssetManager:
         self.assets.mkdir(parents=True, exist_ok=True)
         self.cache_file.write_text(json.dumps(self.cache, indent=1))
         self.credits.save()
-        sources = [v["source"] for cat in self.index.values() for v in cat.values()]
+
+        index_path = self.assets / "asset_index.json"
+        merged = {cat: {} for cat in ("meshes", "textures", "hdris", "flipbooks", "fractures")}
+        if index_path.exists():
+            try:
+                prev = json.loads(index_path.read_text(encoding="utf-8"))
+            except Exception:  # noqa: BLE001
+                prev = {}
+            for cat, entries in prev.items():
+                if cat in ("generated_by", "third_party") or not isinstance(entries, dict):
+                    continue
+                bucket = merged.setdefault(cat, {})
+                for k, v in entries.items():
+                    p = self.root / k
+                    if not p.exists():
+                        continue
+                    if cat == "fractures" and not (p / "chunks.json").exists():
+                        continue
+                    bucket[self._rel(p)] = v
+        for cat, entries in self.index.items():
+            bucket = merged.setdefault(cat, {})
+            for k, v in entries.items():
+                bucket[k] = v
+
+        def _norm(p: str) -> str:
+            return p.replace("\\", "/").rstrip("/")
+
+        def _matches_credit(src: str, entry: dict) -> bool:
+            lp = _norm(entry.get("local_path", ""))
+            if lp and src.startswith(lp):
+                return True
+            aid = entry.get("asset_id", "")
+            return bool(aid and (f"/{aid}/" in f"/{src}/" or f"/{aid}_" in f"/{src}" or src.endswith(f"/{aid}")))
+
+        sources = [_norm(v["source"]) for cat in merged.values() for v in cat.values()
+                   if isinstance(v, dict) and isinstance(v.get("source"), str)]
         third = [{k: e[k] for k in ("asset_id", "asset_name", "source_site", "url", "author", "license", "local_path")}
-                 for e in self.credits.entries if any(src.startswith(e["local_path"].rstrip("/")) for src in sources)]
-        idx = {"generated_by": "orchestrator.asset_pipeline.manager", **self.index, "third_party": third}
-        (self.assets / "asset_index.json").write_text(json.dumps(idx, indent=1))
+                 for e in self.credits.entries
+                 if any(_matches_credit(src, e) for src in sources)]
+        idx = {"generated_by": "orchestrator.asset_pipeline.manager", **merged, "third_party": third}
+        index_path.write_text(json.dumps(idx, indent=1))

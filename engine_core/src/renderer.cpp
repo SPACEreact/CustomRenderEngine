@@ -147,6 +147,7 @@ Renderer::~Renderer() {
     impostors.destroy(vk);
     ibl.destroy(vk);
     smoke.destroy(vk);
+    destruction.destroy(vk);
     for (auto& h : heroes) {
         MeshletManager::destroy(vk, h.gpu);
         vk.destroyBuffer(h.plain.vbo);
@@ -168,7 +169,7 @@ Renderer::~Renderer() {
                      &hdrA, &hdrB, &tileMax, &ldr, &oceanDisp, &oceanNormal, &rippleTex})
         vk.destroyImage(*i);
     for (auto& b : bloomMip) vk.destroyImage(b);
-    for (Buffer* b : {&ubo, &instances, &dummyDeformBuffer, &exposureBuf, &particles, &hdrReadback, &oceanH0, &oceanFields, &oceanReadback})
+    for (Buffer* b : {&ubo, &instances, &exposureBuf, &particles, &hdrReadback, &oceanH0, &oceanFields, &oceanReadback})
         vk.destroyBuffer(*b);
     for (VkSampler s : {linearRepeat, linearClamp, nearestClamp, shadowSampler}) vkDestroySampler(vk.device, s, nullptr);
 }
@@ -239,14 +240,6 @@ void Renderer::createTargets() {
     oceanReadback = vk.createBuffer((VkDeviceSize)N * N * 8, VK_BUFFER_USAGE_TRANSFER_DST_BIT,
                                     BufferMem::HostReadback, "host_visible");
 
-    // Zeroed 4128 B DeformBuffer placeholder for #15 deform.glsl contract (swapped to DestructionRenderer in G3)
-    dummyDeformBuffer = vk.createBuffer(4128, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, false, "buffers");
-    {
-        std::vector<uint8_t> zbuf(4128, 0);
-        glm::vec4 dummyMeta(0.f, 0.f, 0.f, -1.f);
-        std::memcpy(zbuf.data() + 4112, &dummyMeta, sizeof(dummyMeta));
-        vk.upload(dummyDeformBuffer, zbuf.data(), zbuf.size());
-    }
     // 256-bin histogram + adaptedMul = 1.0f SSBO for optional auto-exposure
     struct ExposureInit {
         uint32_t hist[256] = {};
@@ -256,9 +249,10 @@ void Renderer::createTargets() {
                                   VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, false, "buffers");
     vk.upload(exposureBuf, &expInit, sizeof(expInit));
 
+    const uint32_t maxChunks = destruction.maxChunkInstances(scene, opt.root);
     size_t maxInst = 1, maxParticles = 1;
     for (auto& s : scene.shots) {
-        size_t n = 0;
+        size_t n = maxChunks;
         for (auto& d : s.draws) n += d.instances.size();
         if (s.debris.enabled) n += (size_t)s.debris.count;
         maxInst = std::max(maxInst, n);
@@ -268,6 +262,7 @@ void Renderer::createTargets() {
     size_t heroInst = 0;
     for (auto& h : scene.heroMeshes) heroInst += h.instances.size();
     instances = vk.createBuffer((maxInst + heroInst) * sizeof(InstanceGPU), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, true);
+    destruction.initDeformBuffer(vk, (uint32_t)(maxInst + heroInst));
     particles = vk.createBuffer(maxParticles * sizeof(ParticleGPU), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, true);
 
     linearRepeat = vk.createSampler(VK_FILTER_LINEAR, VK_SAMPLER_ADDRESS_MODE_REPEAT, false, 16.f);
@@ -557,6 +552,7 @@ void Renderer::loadAssets() {
     std::string hdri;
     if (!scene.hdri.empty()) hdri = (fs::path(scene.hdri).is_absolute() ? fs::path(scene.hdri) : fs::path(opt.root) / scene.hdri).string();
     ibl.init(vk, hdri, scene.hdriRange, 0.f, opt.shaderDir);   // per-shot rotation is applied at lookup
+    destruction.loadFracturedAssets(vk, scene, opt.root);
 }
 
 VkPipeline Renderer::createGraphicsPipeline(const std::string& vsName, const std::string& fsName, bool depthOnly,
@@ -684,7 +680,7 @@ void Renderer::createPipelines() {
     frameSet = alloc(frameLayout);
     writeDescriptors(vk, frameSet, {{UB, 0, 0, {}, ubo.buffer}, {CIS, texMicroDetail.view, linearRepeat, RO}});
     instanceSet = alloc(gfxInstanceLayout);
-    writeDescriptors(vk, instanceSet, {{SB, 0, 0, {}, instances.buffer}, {SB, 0, 0, {}, dummyDeformBuffer.buffer}});
+    writeDescriptors(vk, instanceSet, {{SB, 0, 0, {}, instances.buffer}, {SB, 0, 0, {}, destruction.deformVkBuffer()}});
     for (auto& [name, m] : scene.materials) {
         VkDescriptorSet s = alloc(materialLayout);
         writeDescriptors(vk, s, {{CIS, texture(m.albedo, true, texWhite).view, linearRepeat, RO},
@@ -842,6 +838,7 @@ void Renderer::writeReports() {
     VramTracker::get().writeReport((dir / "vram_report.json").string(), vk.props.deviceName, vk.enabledExtensions,
                                    vk.validationErrors.load(std::memory_order_relaxed),
                                    vk.validationWarnings.load(std::memory_order_relaxed));
+    destruction.writeStats(dir.string());
     if (heroes.empty() && impostors.empty()) return;
     std::ofstream f(dir / "cull_stats.json");
     f << "{\n  \"tiers\": " << MESHLET_TIERS << ",\n  \"heroes\": [";
@@ -981,13 +978,22 @@ void Renderer::setupShot(const ShotDesc& shot, std::vector<DrawRuntime>& draws, 
         off += (uint32_t)d.instances.size();
         draws.push_back(std::move(r));
     }
+    std::vector<DeformableDrawRef> defRefs;
+    defRefs.reserve(draws.size());
+    for (const auto& r : draws)
+        if (r.desc->deformGroup >= 0) defRefs.push_back({r.firstInstance, (uint32_t)r.base.size(), r.desc->deformGroup});
+    glm::vec3 debLo(-0.5f), debHi(0.5f);
+    if (shot.debris.enabled && meshes.count(shot.debris.mesh)) {
+        debLo = meshes.at(shot.debris.mesh).bmin;
+        debHi = meshes.at(shot.debris.mesh).bmax;
+    }
+    auto staticHulls = hullColliders(draws, 0.f);
+    off = destruction.setupDestructibles(shot, defRefs, off, physics, &inst[0].model, staticHulls, debLo, debHi);
     debrisOffset = off;
     if (shot.ocean.enabled) initOcean(shot.ocean);
     if (shot.debris.enabled) {
         initDebris(shot.debris, off);   // zeroes the debris instance range
-        glm::vec3 lo(-0.5f), hi(0.5f);
-        if (meshes.count(shot.debris.mesh)) lo = meshes.at(shot.debris.mesh).bmin, hi = meshes.at(shot.debris.mesh).bmax;
-        physics.reset(shot.debris, lo, hi, hullColliders(draws, 0.f).size());
+        if (!destruction.hasActiveShotDestructibles()) physics.reset(shot.debris, debLo, debHi, staticHulls.size());
     }
     for (auto& v : shot.volumes)
         if (v.kind == 0 && !v.grid.empty()) { loadVolume(v.grid); break; }
@@ -1136,8 +1142,15 @@ void Renderer::renderFrame(const ShotDesc& shot, int frame, std::vector<DrawRunt
         for (auto& r : draws) r.prev = r.base;
     }
     floatOnOcean(shot, draws, t);
-    if (shot.debris.enabled) {   // Jolt step: debris vs hulls, buoyancy on the current ocean surface
-        auto water = [&](float x, float z) { return shot.ocean.enabled ? sampleOceanHeight(x, z) : 0.f; };
+    auto water = [&](float x, float z) { return shot.ocean.enabled ? sampleOceanHeight(x, z) : 0.f; };
+    if (destruction.hasActiveShotDestructibles() || !shot.deformations.empty()) {
+        destruction.stepDestruction(shot, frame, t, dt, physics, &((InstanceGPU*)instances.mapped)[0].model, debrisOffset,
+                                    hullColliders(draws, t), water);
+        if (!destruction.hasActiveShotDestructibles() && shot.debris.enabled) {
+            physics.step(t, dt, hullColliders(draws, t), water);
+            physics.write(&((InstanceGPU*)instances.mapped)[debrisOffset].model);
+        }
+    } else if (shot.debris.enabled) {   // Jolt step: debris vs hulls, buoyancy on the current ocean surface
         physics.step(t, dt, hullColliders(draws, t), water);
         physics.write(&((InstanceGPU*)instances.mapped)[debrisOffset].model);
         if (std::getenv("DEBRIS_DEBUG") && frame % 6 == 0) {
@@ -1323,6 +1336,14 @@ void Renderer::renderFrame(const ShotDesc& shot, int frame, std::vector<DrawRunt
                 ++nw;
             }
         }
+        std::vector<WakeShipInfo> dw;
+        destruction.collectWakes(dw);
+        for (const WakeShipInfo& w : dw) {
+            if (nw >= MAX_WAKES) break;
+            u.wakeA[nw] = glm::vec4(w.posXZ.x, w.posXZ.y, w.headingXZ.x, w.headingXZ.y);
+            u.wakeB[nw] = glm::vec4(w.halfLen, w.halfBeam, w.speed, 0.f);
+            ++nw;
+        }
         u.wakeCount = glm::ivec4(nw, 0, 0, 0);
     }
     u.counts.y = frame;
@@ -1425,6 +1446,7 @@ void Renderer::renderFrame(const ShotDesc& shot, int frame, std::vector<DrawRunt
             if (t < r.desc->visibleFrom || t >= r.desc->visibleUntil) continue;
             drawMesh(meshes.at(r.desc->mesh), r.desc->material, r.firstInstance, (uint32_t)r.base.size());
         }
+        destruction.drawDestructibles(cb, shadowPass, bindMaterial);
         if (shot.debris.enabled && meshes.count(shot.debris.mesh))
             drawMesh(meshes.at(shot.debris.mesh), shot.debris.material, debrisOffset, (uint32_t)shot.debris.count);
         // hero meshes: GPU-culled meshlet LOD through vkCmdDrawIndexedIndirect (plain mesh when small)

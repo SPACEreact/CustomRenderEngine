@@ -27,7 +27,8 @@ static void usage() {
               "       engine_core --bake-impostor in.glb --out dir [--grid 8] [--size 2048] [--roughness 0.8]\n"
               "       engine_core --normalize-glb in.gltf out.glb [--length m] [--max-tris 150000] [--rotate-y deg]\n"
               "       engine_core --encode-texture in.jpg out.ktx2 [--srgb|--linear] [--max 2048] [--swizzle arm2orm]\n"
-              "       engine_core --encode-hdri in.hdr out.ktx2 [--max 2048] [--range 64]");
+              "       engine_core --encode-hdri in.hdr out.ktx2 [--max 2048] [--range 64]\n"
+              "       engine_core --fracture-mesh in.(obj|glb) out_dir [--pieces 28] [--style auto] [--seed 1] [--max-edge 1.2]");
 }
 
 static std::string resolveDefaultShaderDir(const char* argv0) {
@@ -79,11 +80,15 @@ int main(int argc, char** argv) {
         } else if (a == "--bake-storm-sky") {   // --bake-storm-sky out.hdr [--max 2048]
             tool.mode = "bake-storm-sky";
             tool.output = next();
-        } else if (a == "--normalize-glb" || a == "--encode-texture" || a == "--encode-hdri") {
+        } else if (a == "--normalize-glb" || a == "--encode-texture" || a == "--encode-hdri" || a == "--fracture-mesh") {
             tool.mode = a.substr(2);
             tool.input = next();
             tool.output = next();
-        } else if (a == "--length") tool.length = std::stof(next());
+        } else if (a == "--pieces") tool.pieces = std::stoi(next());
+        else if (a == "--style") tool.style = next();
+        else if (a == "--seed") tool.seed = std::stoi(next());
+        else if (a == "--max-edge") tool.maxEdge = std::stof(next());
+        else if (a == "--length") tool.length = std::stof(next());
         else if (a == "--max-tris") tool.maxTris = std::stoi(next());
         else if (a == "--gun-decks") tool.gunDecks = std::stoi(next());
         else if (a == "--rotate-y") tool.rotateY = std::stof(next());

@@ -1,0 +1,27 @@
+TITLE: Destruction Showcase
+STYLE: cinematic, teal and orange grade, film grain
+AUDIO: epic score, wind, ocean waves
+RESOLUTION: 960x540
+FPS: 24
+ASSET: galleon = tag: destructible
+ASSET: bridge = tag: destructible
+
+SHOT 1 - EXT. STORMY SEA - DAY
+DURATION: 2.5s
+CAMERA: orbit around the galleon, medium, handheld shake
+LIGHTING: stormy day
+DENT: galleon bow at 0.45s
+DESTROY: galleon split midships at 0.90s
+DESTROY: galleon dismast at 1.00s
+A lone warship ploughs through heavy storm waves. A cannonball dents and scorches the
+port bow, then a devastating broadside splits the ship hull midships and snaps the mainmast.
+Shattered timbers and splinters blast into the ocean amid fire and billowing smoke.
+
+SHOT 2 - EXT. RIVER CANYON BRIDGE - GOLDEN HOUR
+DURATION: 2.5s
+CAMERA: dolly in toward the bridge, wide
+LIGHTING: golden hour
+DESTROY: bridge collapse center_span at 0.65s
+A massive arched stone bridge spans the canyon river at sunset. An explosive strike
+buckles and collapses the center span, sending fractured masonry slabs crashing down while
+the heavy stone piers remain anchored.

@@ -1,31 +1,31 @@
-# Third-party assets used by the render pipeline (generated 2026-12-06)
+# Third-party assets used by the render pipeline (generated 2026-12-07)
 
 Dutch Ship Large 01 (dutch_ship_large_01)
   author:  James Ray Cock, Rico Cilliers, Nicolò Zubbini
   license: CC0 1.0
   source:  Poly Haven - https://polyhaven.com/a/dutch_ship_large_01
-  file:    assets/sources/ships/dutch_ship_large_01
+  file:    overhaul_assets\ships\dutch_ship_large_01
 
 Dutch Ship Large 02 (dutch_ship_large_02)
   author:  James Ray Cock, Rico Cilliers, Nicolò Zubbini
   license: CC0 1.0
   source:  Poly Haven - https://polyhaven.com/a/dutch_ship_large_02
-  file:    assets/sources/ships/dutch_ship_large_02
+  file:    overhaul_assets\ships\dutch_ship_large_02
 
 Dutch Ship Medium (dutch_ship_medium)
   author:  James Ray Cock, Rico Cilliers, Nicolò Zubbini
   license: CC0 1.0
   source:  Poly Haven - https://polyhaven.com/a/dutch_ship_medium
-  file:    assets/sources/ships/dutch_ship_medium
+  file:    overhaul_assets\ships\dutch_ship_medium
 
 The Sky Is On Fire (the_sky_is_on_fire)
   author:  Greg Zaal, Rico Cilliers
   license: CC0 1.0
   source:  Poly Haven - https://polyhaven.com/a/the_sky_is_on_fire
-  file:    assets/sources/hdris/the_sky_is_on_fire_2k.hdr
+  file:    overhaul_assets\hdris\the_sky_is_on_fire_2k.hdr
 
 Umhlanga Sunrise (umhlanga_sunrise)
   author:  Greg Zaal
   license: CC0 1.0
   source:  Poly Haven - https://polyhaven.com/a/umhlanga_sunrise
-  file:    assets/sources/hdris/umhlanga_sunrise_2k.hdr
+  file:    overhaul_assets\hdris\umhlanga_sunrise_2k.hdr

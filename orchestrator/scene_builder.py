@@ -149,6 +149,8 @@ class SceneBuilder:
         self.has_destruction = any(s["vfx"].get("destruction") or s.get("destruction_events") for s in scene["shots"])
         if any(s["vfx"]["debris"] for s in scene["shots"]) or self.has_destruction:
             used.add("__debris")
+            if self.has_destruction:
+                used.add("__debris_stone")
         if any(s["vfx"]["ocean"] for s in scene["shots"]) and any(e["asset"] in LAND for s in scene["shots"]
                                                                    for e in s["elements"]):
             if not any(e["asset"] in ("bridge", "wall") for s in scene["shots"] for e in s["elements"]):
@@ -172,10 +174,14 @@ class SceneBuilder:
             manifest["flipbooks"] = {"smoke": self.assets.flipbook("smoke"), "fire": self.assets.flipbook("fire")}
         self.log(f"[assets] resolving {len(used)} assets required by the script")
         for aid in sorted(used):
-            a = asset_by_id.get(aid) or ({"id": "debris_splinter", "generator": "splinter", "material": "raw_wood",
-                                          "source": "procedural", "path": "", "prompt": ""} if (self.battle or galleons) else
-                                         {"id": "debris_shard", "generator": "shard", "material": "planks",
-                                          "source": "procedural", "path": "", "prompt": ""})
+            if aid == "__debris_stone":
+                a = {"id": "debris_stone", "generator": "rock", "material": "stone",
+                     "source": "procedural", "path": "", "prompt": ""}
+            else:
+                a = asset_by_id.get(aid) or ({"id": "debris_splinter", "generator": "splinter", "material": "raw_wood",
+                                              "source": "procedural", "path": "", "prompt": ""} if (self.battle or galleons) else
+                                             {"id": "debris_shard", "generator": "shard", "material": "planks",
+                                              "source": "procedural", "path": "", "prompt": ""})
             mid = a["id"]
             tags = set(a.get("tags") or [])
             is_dest = bool(a.get("destructible")) or ("destructible" in tags)
@@ -410,7 +416,7 @@ class SceneBuilder:
         # --------------------------------------------------------------- camera
         subj = s["camera"]["subject"]
         spos, sh = placed[subj] if subj in placed else (hero_pos, 10.0)
-        camera = self._camera(s["camera"], np.array(spos, float), max(float(sh), 3.0), dur, rng, ocean)
+        camera = self._camera(s["camera"], np.array(spos, float), max(float(sh), 3.0), dur, rng, ocean, subject=subj)
         for k in camera["keys"]:   # keep the framing: the camera rides along with the sailing fleet
             k["pos"] = [round(float(a + b * k["t"]), 3) for a, b in zip(k["pos"], sail)]
             k["target"] = [round(float(a + b * k["t"]), 3) for a, b in zip(k["target"], sail)]
@@ -581,11 +587,16 @@ class SceneBuilder:
         self.log(f"  {aid}: {m} impostor instances, clearing {clear:.0f} m, field radius {r_max:.0f} m")
 
     # ------------------------------------------------------------------ camera
-    def _camera(self, c, spos, height, dur, rng, ocean):
+    def _camera(self, c, spos, height, dur, rng, ocean, subject: str = ""):
         dist_f, fov = FRAMING[c["framing"]]
         D = height * dist_f
         focus = spos + [0, height * 0.45, 0]
         az = rng.uniform(-0.6, 0.6) + math.pi * 0.15
+        if subject == "galleon" and c["move"] != "through_fleet":
+            # Dramatic 3/4 broadside framing so hull length, decks, and masts read clearly
+            az = math.pi * 0.44
+            D = height * (1.42 if c["framing"] == "medium" else dist_f * 0.78)
+            focus = spos + [0, height * 0.34, 0]
         min_y = 1.6 if ocean else 0.6
 
         def at(azimuth, dist, h):
@@ -720,15 +731,18 @@ class SceneBuilder:
             wo = [round(float(x), 3) for x in wpos]
 
             if kind != "dent":
+                eff_radius = float(ev.get("radius", 6.5))
+                if style_str == "ship" and kind == "split":
+                    eff_radius = max(eff_radius, 11.5)
                 fracture_impacts.append({
                     "target_id": tgt["id"],
                     "time": round(te, 3),
                     "kind": kind,
                     "local_origin": [round(float(x), 3) for x in local_pt],
                     "local_dir": [round(float(x), 4) for x in local_dir],
-                    "radius": round(float(ev.get("radius", 6.5)), 3),
-                    "impulse": round(float(ev.get("impulse", 22.0)), 3),
-                    "damage": 6.0 if kind in ("split", "collapse", "shatter", "dismast") else 4.0,
+                    "radius": round(eff_radius, 3),
+                    "impulse": round(float(ev.get("impulse", 22.0)) * (1.2 if style_str == "ship" else 1.0), 3),
+                    "damage": 7.5 if kind in ("split", "collapse", "shatter", "dismast") else 4.5,
                     "splinters": int(ev.get("splinters", 280)),
                 })
                 sp_cnt = int(ev.get("splinters", 280))
@@ -738,15 +752,16 @@ class SceneBuilder:
 
             # Synced fireball/smoke/dust burst + flash light + water spray + audio impact
             is_stone = def_style == 2
+            smoke_r = 6.0 if style_str == "ship" else 8.5
             volumes.append({
                 "enabled": True, "kind": 1, "grid": "", "seed": float(rng.uniform(0, 10)),
-                "bounds_min": [wo[0] - 8.5, wo[1] - 4.5, wo[2] - 8.5],
-                "bounds_max": [wo[0] + 8.5, wo[1] + 20.0, wo[2] + 8.5],
-                "density": 1.35 if is_stone else 1.55,
+                "bounds_min": [wo[0] - smoke_r, wo[1] - 3.5, wo[2] - smoke_r],
+                "bounds_max": [wo[0] + smoke_r, wo[1] + 17.0, wo[2] + smoke_r],
+                "density": 1.25 if is_stone else 1.30,
                 "albedo": [0.46, 0.42, 0.36] if is_stone else [0.24, 0.23, 0.22],
                 "emission": [1.0, 0.48, 0.14],
-                "emission_strength": 35.0 if kind == "dent" else (48.0 if is_stone else 65.0),
-                "start_time": round(te, 3), "rise_speed": 1.25,
+                "emission_strength": 35.0 if kind == "dent" else (48.0 if is_stone else 62.0),
+                "start_time": round(te, 3), "rise_speed": 1.45,
             })
             if ocean and kind != "dent":
                 volumes.append({
@@ -761,13 +776,16 @@ class SceneBuilder:
             events["impacts"].append(round(t0 + te, 3))
 
         if emitters:
-            did = self._debris_id(manifest)
+            any_stone = any(self.fractured_info.get(ev["target"], {}).get("style") in ("bridge", "stone", "masonry")
+                            for ev in s.get("destruction_events") or [])
+            did = "debris_stone" if (any_stone and "debris_stone" in manifest["meshes"]) else self._debris_id(manifest)
             debris.clear()
             debris.update({
                 "enabled": True, "mesh": did, "material": f"{did}_mat", "mode": "explode",
                 "count": sum(e["count"] for e in emitters), "origin": emitters[0]["origin"],
                 "start_time": emitters[0]["start_time"], "speed": 18.0, "spread": 35.0,
-                "gravity": -9.81, "seed": int(rng.integers(1, 1 << 20)), "scale": 1.0,
+                "gravity": -9.81, "seed": int(rng.integers(1, 1 << 20)),
+                "scale": 0.38 if did == "debris_stone" else 1.0,
                 "emitters": emitters,
             })
 

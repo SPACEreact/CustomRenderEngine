@@ -6,6 +6,7 @@
 #include "ImpostorRenderer.hpp"
 #include "MeshletManager.hpp"
 #include "DebrisPhysics.hpp"
+#include "DestructionRenderer.hpp"
 #include "SmokeParticles.hpp"
 #include "scene.hpp"
 #include "vk_core.hpp"
@@ -77,7 +78,7 @@ private:
     uint32_t W, H;
 
     // shared resources
-    Buffer ubo, instances, dummyDeformBuffer, exposureBuf, particles, hdrReadback, oceanH0, oceanFields, oceanReadback;
+    Buffer ubo, instances, exposureBuf, particles, hdrReadback, oceanH0, oceanFields, oceanReadback;
     FrameWriter frameWriter;
     VkCommandBuffer oceanCb = VK_NULL_HANDLE, simCb = VK_NULL_HANDLE;
     VkFence oceanFence = VK_NULL_HANDLE, simFence = VK_NULL_HANDLE;
@@ -107,7 +108,8 @@ private:
 
     // geometry scaling: octahedral impostors (Task 1) + meshlet LOD heroes (Task 2)
     Ibl ibl;
-    DebrisPhysics physics;   // Jolt rigid-body debris
+    DebrisPhysics physics;   // Jolt rigid-body debris + structural fracture
+    DestructionRenderer destruction;
     SmokeParticles smoke;   // flipbook smoke / fire for explosion bursts (Task 5)
     ImpostorRenderer impostors;
     std::vector<HeroRuntime> heroes;

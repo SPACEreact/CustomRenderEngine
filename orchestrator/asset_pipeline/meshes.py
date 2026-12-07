@@ -427,16 +427,16 @@ def gen_bridge(seed=14, span=28.0, width=7.0, height=8.5):
         transform(_subdiv_box(3.4, height, width * 1.04, 3, 6, 5), (-span * 0.5 + 1.5, height * 0.5, 0.0)),
         transform(_subdiv_box(3.4, height, width * 1.04, 3, 6, 5), (span * 0.5 - 1.5, height * 0.5, 0.0)),
     ]
-    # Center masonry arch ribs (9 voussoir blocks forming an arch between the two piers)
-    arch_span = span * 0.56 - 2.6
-    n_seg = 9
+    # Center masonry arch ribs (15 closely stepped voussoir blocks forming a smooth arch between the piers)
+    arch_span = span * 0.56 - 2.4
+    n_seg = 15
     for k in range(n_seg):
         u0 = (k + 0.5) / n_seg
         x = (u0 - 0.5) * arch_span
-        arch_y = height - 1.2 - 2.4 * (1.0 - (2.0 * u0 - 1.0) ** 2)
-        h_blk = max(0.9, (height - 1.1) - arch_y + 0.6)
-        cy = arch_y + h_blk * 0.5 - 0.3
-        parts.append(transform(_subdiv_box(arch_span / n_seg + 0.2, h_blk, width * 0.88, 2, 2, 4), (x, cy, 0.0)))
+        arch_y = height - 1.15 - 2.6 * math.sqrt(max(0.0, 1.0 - (2.0 * u0 - 1.0) ** 2))
+        h_blk = max(0.85, (height - 1.0) - arch_y + 0.5)
+        cy = arch_y + h_blk * 0.5 - 0.25
+        parts.append(transform(_subdiv_box(arch_span / n_seg + 0.28, h_blk, width * 0.90, 2, 2, 4), (x, cy, 0.0)))
     return merge(*parts)
 
 

@@ -15,6 +15,10 @@ struct AssetToolOptions {
     int maxTris = 150000, maxSize = 2048;
     int gunDecks = 0;   // --gun-decks N: fit N broadside gun decks (ports, lids, cannon) to the hull
     bool srgb = true;
+    // --fracture-mesh options
+    int pieces = 28, seed = 1;
+    std::string style = "auto";
+    float maxEdge = 1.2f;
 };
 
 int runAssetTool(const AssetToolOptions& o);
