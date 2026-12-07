@@ -1,0 +1,22 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = 0, binding = 1) uniform sampler2D hdrIn;
+layout(set = 0, binding = 2, rgba16f) uniform writeonly image2D outHalf;
+void main() {
+    ivec2 px = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 sz = imageSize(outHalf);
+    if (any(greaterThanEqual(px, sz))) return;
+    vec2 uv = (vec2(px) + 0.5) / vec2(sz);
+    vec2 o = 0.5 / vec2(sz);
+    vec3 c = (textureLod(hdrIn, uv + vec2(-o.x, -o.y), 0.0).rgb + textureLod(hdrIn, uv + vec2(o.x, -o.y), 0.0).rgb +
+              textureLod(hdrIn, uv + vec2(-o.x, o.y), 0.0).rgb + textureLod(hdrIn, uv + vec2(o.x, o.y), 0.0).rgb) * 0.25;
+    float thr = F.fogParams.w / max(F.fogParams.y, 1e-3);
+    float br = max(max(c.r, c.g), c.b);
+    float knee = thr * 0.5;
+    float soft = clamp(br - thr + knee, 0.0, 2.0 * knee);
+    soft = soft * soft / (4.0 * knee + 1e-5);
+    float contrib = max(soft, br - thr) / max(br, 1e-5);
+    imageStore(outHalf, px, vec4(min(c * contrib, vec3(200.0)), 1.0));
+}

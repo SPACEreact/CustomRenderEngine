@@ -1,0 +1,40 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "ibl_common.glsl"
+// Specular prefiltered cube: one dispatch per mip, GGX importance sampling with pdf-based source lod.
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+layout(set = 0, binding = 0) uniform sampler2D hdri;
+layout(set = 0, binding = 1, rgba16f) uniform writeonly image2DArray outCube;
+layout(push_constant) uniform PC { vec4 p; vec4 q; } pc;   // rotation, range, roughness, - | src width, src mips, -, -
+
+void main() {
+    ivec3 id = ivec3(gl_GlobalInvocationID);
+    int size = imageSize(outCube).x;
+    if (id.x >= size || id.y >= size) return;
+    vec3 N = cubeDir(id.z, (vec2(id.xy) + 0.5) / float(size));
+    float rough = pc.p.z;
+    if (rough < 0.01) {
+        imageStore(outCube, id, vec4(decodeRGBM(textureLod(hdri, equirectUV(N, pc.p.x), 0.0), pc.p.y), 1.0));
+        return;
+    }
+    float a = rough * rough;
+    vec3 acc = vec3(0.0);
+    float w = 0.0;
+    const uint NS = 96u;
+    float texelSA = 4.0 * IBL_PI / (pc.q.x * pc.q.x * 0.5);   // equirect texel solid angle (average)
+    for (uint i = 0u; i < NS; ++i) {
+        vec3 H = importanceGGX(hammersley(i, NS), N, a);
+        vec3 L = normalize(2.0 * dot(N, H) * H - N);
+        float NoL = dot(N, L);
+        if (NoL <= 0.0) continue;
+        float NoH = max(dot(N, H), 0.0);
+        float d = (NoH * NoH * (a * a - 1.0) + 1.0);
+        float D = a * a / (IBL_PI * d * d);
+        float pdf = D * 0.25 + 1e-4;
+        float sampleSA = 1.0 / (float(NS) * pdf);
+        float lod = clamp(0.5 * log2(sampleSA / texelSA) + 1.0, 0.0, pc.q.y - 1.0);
+        acc += decodeRGBM(textureLod(hdri, equirectUV(L, pc.p.x), lod), pc.p.y) * NoL;
+        w += NoL;
+    }
+    imageStore(outCube, id, vec4(acc / max(w, 1e-4), 1.0));
+}

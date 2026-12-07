@@ -1,0 +1,21 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+// Motion blur, pass 1: dominant (max-length) velocity per 16x16 tile.
+layout(local_size_x = 16, local_size_y = 16) in;
+layout(set = 0, binding = 1) uniform sampler2D gMotion;
+layout(set = 0, binding = 2, rg16f) uniform writeonly image2D tileMax;
+shared vec2 sv[256];
+void main() {
+    ivec2 px = ivec2(gl_GlobalInvocationID.xy);
+    vec2 v = vec2(0.0);
+    if (all(lessThan(px, ivec2(F.screen.xy)))) v = texelFetch(gMotion, px, 0).xy;
+    uint li = gl_LocalInvocationIndex;
+    sv[li] = v;
+    barrier();
+    for (uint s = 128u; s > 0u; s >>= 1) {
+        if (li < s && dot(sv[li + s], sv[li + s]) > dot(sv[li], sv[li])) sv[li] = sv[li + s];
+        barrier();
+    }
+    if (li == 0u) imageStore(tileMax, ivec2(gl_WorkGroupID.xy), vec4(sv[0], 0.0, 0.0));
+}

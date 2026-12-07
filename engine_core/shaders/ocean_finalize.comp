@@ -1,0 +1,37 @@
+#version 450
+// Tessendorf FFT ocean, step 3: sign-correct, scale, and write displacement / normal / Jacobian foam maps.
+layout(local_size_x = 16, local_size_y = 16) in;
+layout(set = 0, binding = 0, std430) readonly buffer Fields { vec2 fld[]; };
+layout(set = 0, binding = 1, rgba16f) uniform writeonly image2D dispImg;     // dx, h, dz, jacobian
+layout(set = 0, binding = 2, rgba16f) uniform image2D normalImg;             // n.xyz, foam (persistent)
+layout(push_constant) uniform PC { float choppy; float scale; int N; float foamAmt; float patchSize; float dt; } pc;
+
+vec3 disp(ivec2 p) {
+    int N = pc.N;
+    p = (p + N) % N;
+    int idx = p.y * N + p.x;
+    float sgn = ((p.x + p.y) & 1) == 1 ? -1.0 : 1.0;
+    return vec3(fld[N * N + idx].x * pc.choppy, fld[idx].x, fld[2 * N * N + idx].x * pc.choppy) * sgn * pc.scale;
+}
+
+void main() {
+    ivec2 id = ivec2(gl_GlobalInvocationID.xy);
+    if (id.x >= pc.N || id.y >= pc.N) return;
+    float texel = pc.patchSize / float(pc.N);
+    vec3 c = disp(id), r = disp(id + ivec2(1, 0)), l = disp(id - ivec2(1, 0));
+    vec3 u = disp(id + ivec2(0, 1)), d = disp(id - ivec2(0, 1));
+    vec3 tx = vec3(2.0 * texel, 0.0, 0.0) + (r - l);
+    vec3 tz = vec3(0.0, 0.0, 2.0 * texel) + (u - d);
+    vec3 n = normalize(cross(tz, tx));
+    float Jxx = 1.0 + (r.x - l.x) / (2.0 * texel);
+    float Jzz = 1.0 + (u.z - d.z) / (2.0 * texel);
+    float Jxz = (u.x - d.x) / (2.0 * texel);
+    float J = Jxx * Jzz - Jxz * Jxz;
+    // whitecaps: Jacobian folding, sharpened and biased to the crests (height above the mean)
+    float crest = smoothstep(-0.2, 0.8, c.y / max(pc.scale, 1e-3) * 0.5);
+    float foamNew = clamp(pow(clamp((0.95 - J) * 3.0, 0.0, 1.0), 0.7) * pc.foamAmt * (0.25 + 0.6 * crest), 0.0, 1.0);
+    float foamOld = imageLoad(normalImg, id).w;
+    float foam = max(foamNew, foamOld * exp(-pc.dt * 1.2));
+    imageStore(dispImg, id, vec4(c, J));
+    imageStore(normalImg, id, vec4(n, foam));
+}

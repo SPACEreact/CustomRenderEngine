@@ -1,0 +1,123 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+// Volumetric raymarcher for up to MAX_VOLUMES participating-media volumes per frame (sorted far -> near):
+//   kind 0: baked density grid (VOL1, converted from OpenVDB / Mantaflow / EmberGen) - smoke columns, fire
+//   kind 1: explosion burst - expanding fireball that cools into a rising, lingering grey smoke cloud
+//   kind 2: water spray - white mist thrown up by a near-water blast, collapsing back down
+// Lit by the sun (density shadow march), sky ambient, lightning and every point light; fire self-emits.
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = 0, binding = 1) uniform sampler3D densityTex;
+layout(set = 0, binding = 2) uniform sampler2D gDepth;
+layout(set = 0, binding = 3, r11f_g11f_b10f) uniform image2D hdr;
+
+vec2 boxHit(vec3 ro, vec3 rd, vec3 bmin, vec3 bmax) {
+    vec3 inv = 1.0 / rd;
+    vec3 t0 = (bmin - ro) * inv, t1 = (bmax - ro) * inv;
+    vec3 tmin = min(t0, t1), tmax = max(t0, t1);
+    return vec2(max(max(tmin.x, tmin.y), tmin.z), min(min(tmax.x, tmax.y), tmax.z));
+}
+
+// returns density, writes normalised "heat" (0..1) for emission
+float density(int i, vec3 p, out float heat) {
+    heat = 0.0;
+    vec3 bmin = F.volA[i].xyz, bmax = F.volB[i].xyz;
+    vec3 uvw = (p - bmin) / (bmax - bmin);
+    if (any(lessThan(uvw, vec3(0.0))) || any(greaterThan(uvw, vec3(1.0)))) return 0.0;
+    float age = F.volD[i].w, dens = F.volA[i].w, seed = F.volE[i].x, rise = F.volE[i].y;
+    int kind = int(F.volB[i].w + 0.5);
+    float time = F.camPos.w;
+    if (kind == 0) {
+        float grow = smoothstep(0.0, 1.0, age * 0.45 - uvw.y + 0.15);
+        float base = texture(densityTex, uvw).r;
+        float detail = fbm3(p * 0.45 - vec3(0.0, time * 1.4, 0.0) + vec3(sin(time * 0.3), 0.0, 0.0));
+        heat = clamp(1.0 - uvw.y * 2.6, 0.0, 1.0);
+        return max(base * (detail * 2.2 - 0.55), 0.0) * dens * grow;
+    }
+    vec3 ext = (bmax - bmin) * 0.5;
+    vec3 c = vec3((bmin.x + bmax.x) * 0.5, bmin.y + ext.y * 0.35, (bmin.z + bmax.z) * 0.5);
+    float R = min(ext.x, ext.z);
+    if (kind == 1) {
+        float r = R * (0.15 + 0.85 * (1.0 - exp(-age * 2.6))) * (1.0 + age * 0.04);
+        c.y += age * rise + r * 0.25;
+        vec3 q = (p - c) / vec3(r, r * 0.85, r);
+        float n = fbm3(p * 0.45 + vec3(seed * 17.0, -time * 0.9, seed * 5.0));
+        float shape = 1.0 - length(q) + (n - 0.5) * 1.7;
+        float d = smoothstep(0.0, 0.35, shape);
+        float fade = exp(-max(age - 2.5, 0.0) * 0.25);
+        heat = clamp(exp(-age * 2.4) * 1.6 * smoothstep(0.0, 0.8, shape + 0.2), 0.0, 1.0);
+        return d * dens * fade;
+    }
+    // spray: tall column that rises fast, then falls and thins out
+    float up = max(age * (9.0 - age * 6.0), 0.0);
+    vec3 q = (p - (c + vec3(0.0, up * 0.5 - ext.y * 0.25, 0.0))) / vec3(R * (0.5 + age * 0.5), max(up, 0.5) + 1.0, R * (0.5 + age * 0.5));
+    float n = fbm3(p * 0.6 + vec3(seed * 13.0, -time * 2.0, 0.0));
+    float shape = 1.0 - length(q) + (n - 0.5) * 1.2;
+    vec3 e3 = min(uvw, 1.0 - uvw);   // soft box walls: no hard clipped edges once the column collapses
+    float wall = smoothstep(0.0, 0.18, min(min(e3.x, e3.z), e3.y));
+    return smoothstep(0.0, 0.3, shape) * dens * exp(-age * 1.3) * wall;
+}
+
+void main() {
+    ivec2 px = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(px, ivec2(F.screen.xy)))) return;
+    int nv = F.counts.z;
+    if (nv == 0) return;
+    vec2 uv = (vec2(px) + 0.5) * F.screen.zw;
+    vec4 far = F.invViewProj * vec4(uv * 2.0 - 1.0, 1.0, 1.0);
+    vec3 ro = F.camPos.xyz;
+    vec3 rd = normalize(far.xyz / far.w - ro);
+    float depth = texelFetch(gDepth, px, 0).r;
+    vec4 wp = F.invViewProj * vec4(uv * 2.0 - 1.0, depth, 1.0);
+    float sceneT = depth >= 1.0 ? 1e9 : length(wp.xyz / wp.w - ro);
+    vec3 L = normalize(F.sunDir.xyz);
+    vec3 sun = F.sunColor.rgb * F.sunDir.w;
+    vec3 amb = mix(F.skyHorizon.rgb, F.skyZenith.rgb, 0.6) * 1.5 + vec3(0.6, 0.65, 0.85) * F.sunColor.w;
+    float jitter = hash12(vec2(px) + F.camPos.w * 61.0);
+    vec3 col = imageLoad(hdr, px).rgb;
+    bool touched = false;
+    for (int i = 0; i < nv; ++i) {
+        if (F.volD[i].w <= 0.0) continue;
+        vec2 t = boxHit(ro, rd, F.volA[i].xyz, F.volB[i].xyz);
+        t.x = max(t.x, 0.0);
+        t.y = min(t.y, sceneT);
+        if (t.x >= t.y) continue;
+        touched = true;
+        const int STEPS = 40;
+        float dt = (t.y - t.x) / float(STEPS);
+        float sstep = max(length(F.volB[i].xyz - F.volA[i].xyz) * 0.05, 0.6);
+        float T = 1.0;
+        vec3 acc = vec3(0.0);
+        for (int s = 0; s < STEPS && T > 0.01; ++s) {
+            vec3 p = ro + rd * (t.x + (float(s) + jitter) * dt);
+            float heat;
+            float d = density(i, p, heat);
+            if (d <= 0.001) continue;
+            float od = 0.0, hh;
+            for (int j = 1; j <= 4; ++j) od += density(i, p + L * float(j) * sstep, hh) * sstep;
+            vec3 lit = sun * exp(-od) * (0.6 + 0.6 * pow(max(dot(rd, L), 0.0), 4.0)) + amb * (0.55 + 0.45 * exp(-od * 0.5));
+            if (F.rimDir.w > 0.0) {   // storm-break rim light, forward scattering (Henyey-Greenstein, g = 0.6)
+                vec3 Lr = normalize(F.rimDir.xyz);
+                float odr = 0.0;
+                for (int j = 1; j <= 3; ++j) odr += density(i, p + Lr * float(j) * sstep * 1.5, hh) * sstep * 1.5;
+                const float g = 0.6;
+                float c = dot(rd, Lr);
+                float hg = (1.0 - g * g) / (4.0 * PI * pow(1.0 + g * g - 2.0 * g * c, 1.5));
+                lit += F.rimColor.rgb * F.rimDir.w * exp(-odr) * hg * 4.0 * PI * 0.5;
+            }
+            for (int k = 0; k < F.counts.x; ++k) {
+                vec3 lv = F.lightPos[k].xyz - p;
+                float dd = length(lv);
+                float w = clamp(1.0 - pow(dd / F.lightPos[k].w, 4.0), 0.0, 1.0);
+                lit += F.lightColor[k].rgb * w * w / (dd * dd + 9.0) * 0.03;
+            }
+            vec3 emit = F.volD[i].rgb * F.volC[i].w * heat * heat * mix(vec3(1.0, 0.22, 0.04), vec3(1.0, 0.8, 0.45), heat);
+            vec3 S = d * (F.volC[i].rgb * lit) + emit * d;
+            float Ts = exp(-d * dt);
+            acc += T * (S - S * Ts) / max(d, 1e-4);
+            T *= Ts;
+        }
+        col = col * T + acc;
+    }
+    if (touched) imageStore(hdr, px, vec4(col, 1.0));
+}

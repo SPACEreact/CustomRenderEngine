@@ -1,0 +1,33 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "ibl_common.glsl"
+// Split-sum BRDF lookup table: x = NoV, y = roughness -> (scale, bias) for F0.
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = 0, binding = 0, rg16f) uniform writeonly image2D outLut;
+
+float G1(float NoX, float k) { return NoX / (NoX * (1.0 - k) + k); }
+
+void main() {
+    ivec2 id = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 size = imageSize(outLut);
+    if (any(greaterThanEqual(id, size))) return;
+    float NoV = max((float(id.x) + 0.5) / float(size.x), 1e-3);
+    float rough = (float(id.y) + 0.5) / float(size.y);
+    float a = rough * rough, k = a * 0.5;
+    vec3 V = vec3(sqrt(1.0 - NoV * NoV), 0.0, NoV), N = vec3(0, 0, 1);
+    float A = 0.0, B = 0.0;
+    const uint NS = 256u;
+    for (uint i = 0u; i < NS; ++i) {
+        vec3 H = importanceGGX(hammersley(i, NS), N, a);
+        vec3 L = normalize(2.0 * dot(V, H) * H - V);
+        float NoL = max(L.z, 0.0), NoH = max(H.z, 0.0), VoH = max(dot(V, H), 0.0);
+        if (NoL > 0.0) {
+            float G = G1(NoV, k) * G1(NoL, k);
+            float Gv = G * VoH / (NoH * NoV);
+            float Fc = pow(1.0 - VoH, 5.0);
+            A += (1.0 - Fc) * Gv;
+            B += Fc * Gv;
+        }
+    }
+    imageStore(outLut, id, vec4(A / float(NS), B / float(NS), 0.0, 0.0));
+}

@@ -1,0 +1,23 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = 0, binding = 1) uniform sampler2D src;
+layout(set = 0, binding = 2, rgba16f) uniform writeonly image2D dst;
+layout(push_constant) uniform PC { vec2 dir; } pc;
+void main() {
+    ivec2 px = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 sz = imageSize(dst);
+    if (any(greaterThanEqual(px, sz))) return;
+    vec2 uv = (vec2(px) + 0.5) / vec2(sz);
+    vec2 st = pc.dir / vec2(sz);
+    const float w[7] = float[](0.1964825501511404, 0.2969069646728344, 0.09447039785044732, 0.010381362401148057,
+                               0.0, 0.0, 0.0);
+    const float off[4] = float[](0.0, 1.411764705882353, 3.2941176470588234, 5.176470588235294);
+    vec3 c = textureLod(src, uv, 0.0).rgb * w[0];
+    for (int i = 1; i < 4; ++i) {
+        c += textureLod(src, uv + st * off[i] * 2.0, 0.0).rgb * w[i];
+        c += textureLod(src, uv - st * off[i] * 2.0, 0.0).rgb * w[i];
+    }
+    imageStore(dst, px, vec4(c, 1.0));
+}

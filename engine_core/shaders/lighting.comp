@@ -1,0 +1,308 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+// Deferred lighting: one compute thread per pixel reads the G-buffer and evaluates sun (PCF shadowed),
+// dozens of point lights, hemispheric ambient, lightning, ocean BRDF + subsurface scattering,
+// analytic in-scattering halos around lights and exponential height fog.
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = 0, binding = 1) uniform sampler2D gAlbedo;
+layout(set = 0, binding = 2) uniform sampler2D gNormal;
+layout(set = 0, binding = 3) uniform sampler2D gEmissive;
+layout(set = 0, binding = 4) uniform sampler2D gMotion;
+layout(set = 0, binding = 5) uniform sampler2D gDepth;
+layout(set = 0, binding = 6) uniform sampler2DShadow shadowMap;
+layout(set = 0, binding = 7, r11f_g11f_b10f) uniform writeonly image2D outHDR;
+layout(set = 0, binding = 8) uniform sampler2D hdriSky;        // equirect RGBM (BC7)
+layout(set = 0, binding = 9) uniform samplerCube iblIrradiance;
+layout(set = 0, binding = 10) uniform samplerCube iblSpecular;
+layout(set = 0, binding = 11) uniform sampler2D brdfLut;
+
+#include "ibl_common.glsl"
+bool hasHdri() { return F.hdriParams.z > 0.5; }
+// world direction -> HDRI space (sky rotated by hdriParams.x about +Y)
+vec3 iblDir(vec3 d) {
+    float c = cos(F.hdriParams.x), s = sin(F.hdriParams.x);
+    return vec3(c * d.x + s * d.z, d.y, -s * d.x + c * d.z);
+}
+vec3 hdriRadiance(vec3 d, float lod) {
+    return decodeRGBM(textureLod(hdriSky, equirectUV(iblDir(d), 0.0), lod), F.rimColor.w) * F.hdriParams.y;
+}
+// RGBM is not linear: decode the 4 nearest texels first, then filter (no seams at 4x4 multiplier blocks)
+vec3 hdriRadianceSharp(vec3 d) {
+    ivec2 sz = textureSize(hdriSky, 0);
+    vec2 p = equirectUV(iblDir(d), 0.0) * vec2(sz) - 0.5;
+    ivec2 i0 = ivec2(floor(p));
+    vec2 f = p - vec2(i0);
+    vec3 c[4];
+    for (int k = 0; k < 4; ++k) {
+        ivec2 q = i0 + ivec2(k & 1, k >> 1);
+        q.x = (q.x % sz.x + sz.x) % sz.x;
+        q.y = clamp(q.y, 0, sz.y - 1);
+        c[k] = decodeRGBM(texelFetch(hdriSky, q, 0), F.rimColor.w);
+    }
+    return mix(mix(c[0], c[1], f.x), mix(c[2], c[3], f.x), f.y) * F.hdriParams.y;
+}
+// sky seen directly or in mirror reflections: HDRI (+ lightning) or the procedural sky
+vec3 environment(vec3 d, bool direct) {
+    if (!hasHdri()) return skyColor(d, direct);
+    vec3 c = direct ? hdriRadianceSharp(vec3(d.x, max(d.y, 0.0), d.z)) : hdriRadiance(vec3(d.x, max(d.y, 0.0), d.z), 1.0);
+    return c + vec3(0.55, 0.6, 0.8) * F.sunColor.w * 0.35;
+}
+vec3 envSpecular(vec3 R, float rough) {
+    if (!hasHdri()) return skyColor(R, false);
+    float lod = rough * (F.hdriParams.w - 1.0);
+    return textureLod(iblSpecular, iblDir(R), lod).rgb * F.hdriParams.y + vec3(0.5, 0.55, 0.75) * F.sunColor.w * 0.25;
+}
+vec3 envIrradiance(vec3 N) {
+    return textureLod(iblIrradiance, iblDir(N), 0.0).rgb * F.hdriParams.y + vec3(0.4, 0.45, 0.6) * F.sunColor.w * 0.3;
+}
+
+float D_GGX(float NoH, float a) { float a2 = a * a; float d = NoH * NoH * (a2 - 1.0) + 1.0; return a2 / (PI * d * d); }
+float V_Smith(float NoV, float NoL, float a) {
+    float k = a * 0.5;
+    return 0.25 / ((NoV * (1.0 - k) + k) * (NoL * (1.0 - k) + k));
+}
+vec3 F_Schlick(vec3 f0, float VoH) { return f0 + (1.0 - f0) * pow(1.0 - VoH, 5.0); }
+
+vec3 brdf(vec3 N, vec3 V, vec3 L, vec3 albedo, float rough, float metal) {
+    vec3 H = normalize(V + L);
+    float NoL = max(dot(N, L), 0.0), NoV = max(dot(N, V), 1e-3), NoH = max(dot(N, H), 0.0), VoH = max(dot(V, H), 0.0);
+    float a = max(rough * rough, 0.002);
+    vec3 f0 = mix(vec3(0.04), albedo, metal);
+    vec3 Fr = F_Schlick(f0, VoH);
+    vec3 spec = D_GGX(NoH, a) * V_Smith(NoV, NoL, a) * Fr;
+    vec3 diff = (1.0 - Fr) * (1.0 - metal) * albedo / PI;
+    return (diff + spec) * NoL;
+}
+
+// ---- cascaded shadow maps (3 tiles in one atlas), 5x5 Poisson PCF, blended across cascade borders
+const vec2 POISSON[25] = vec2[](
+    vec2(-0.978, -0.106), vec2(-0.887, 0.431), vec2(-0.745, -0.612), vec2(-0.642, 0.065), vec2(-0.574, 0.774),
+    vec2(-0.476, -0.288), vec2(-0.396, -0.866), vec2(-0.340, 0.392), vec2(-0.225, -0.592), vec2(-0.164, 0.019),
+    vec2(-0.110, 0.949), vec2(-0.040, -0.311), vec2(0.016, 0.585), vec2(0.081, -0.968), vec2(0.153, 0.259),
+    vec2(0.206, -0.512), vec2(0.311, 0.839), vec2(0.355, -0.118), vec2(0.429, 0.479), vec2(0.512, -0.783),
+    vec2(0.593, 0.143), vec2(0.676, -0.402), vec2(0.758, 0.611), vec2(0.871, -0.081), vec2(0.962, 0.312));
+
+float cascadeShadow(int c, vec3 wp, vec3 N, float rot) {
+    float tiles = F.csmParams.x, tileSize = F.csmParams.y;
+    vec2 atlas = vec2(textureSize(shadowMap, 0));
+    float texelWorld = 2.0 / (F.csm[c][0][0] * tileSize);          // world size of one shadow texel
+    vec4 lp = F.csm[c] * vec4(wp + N * texelWorld * 1.5, 1.0);   // normal offset scaled to the cascade
+    vec3 p = lp.xyz / lp.w;
+    vec2 uv = p.xy * 0.5 + 0.5;
+    if (any(lessThan(uv, vec2(0.0))) || any(greaterThan(uv, vec2(1.0))) || p.z > 1.0) return 1.0;
+    vec2 origin = vec2(float(c % int(tiles)), float(c / int(tiles))) * tileSize;
+    vec2 lo = (origin + 1.5) / atlas, hi = (origin + tileSize - 1.5) / atlas;
+    vec2 base = (origin + uv * tileSize) / atlas;
+    float radius = 1.8 / atlas.x * tileSize / 1024.0;
+    float cr = cos(rot), sr = sin(rot);
+    float s = 0.0;
+    for (int i = 0; i < 25; ++i) {
+        vec2 o = vec2(cr * POISSON[i].x - sr * POISSON[i].y, sr * POISSON[i].x + cr * POISSON[i].y) * radius;
+        s += texture(shadowMap, vec3(clamp(base + o, lo, hi), p.z - 0.0004 * float(c + 1)));
+    }
+    return s / 25.0;
+}
+
+float shadow(vec3 wp, vec3 N) {
+    float d = length(wp - F.camPos.xyz);
+    if (d >= F.csmSplits.w) return 1.0;
+    int c = d < F.csmSplits.x ? 0 : (d < F.csmSplits.y ? 1 : 2);
+    float rot = hash12(gl_GlobalInvocationID.xy) * 6.2831853;   // per-pixel rotated Poisson disk
+    float s = cascadeShadow(c, wp, N, rot);
+    float far = F.csmSplits[c], near = c == 0 ? 0.0 : F.csmSplits[c - 1];
+    float band = (far - near) * F.csmParams.z;
+    if (c < 2 && d > far - band) {   // blend into the next cascade near the border
+        float t = (d - (far - band)) / band;
+        s = mix(s, cascadeShadow(c + 1, wp, N, rot), t);
+    } else if (c == 2 && d > far - band) {
+        s = mix(s, 1.0, (d - (far - band)) / band);   // fade out at the max shadow distance
+    }
+    return s;
+}
+
+// ---- SSAO: 16-sample normal-oriented hemisphere (world space, radius 0.8 m), interleaved gradient noise,
+// range-checked against the reconstructed depth. Applied to ambient / IBL only.
+float ign(vec2 p) { return fract(52.9829189 * fract(dot(p, vec2(0.06711056, 0.00583715)))); }
+float ssao(vec3 wp, vec3 N, vec3 ro) {
+    const int NS = 16;
+    const float RADIUS = 0.8;
+    float noise = ign(vec2(gl_GlobalInvocationID.xy)) * 6.2831853;
+    vec3 up = abs(N.y) < 0.99 ? vec3(0, 1, 0) : vec3(1, 0, 0);
+    vec3 T = normalize(cross(up, N)), B = cross(N, T);
+    float occ = 0.0;
+    float dP = length(wp - ro);
+    for (int i = 0; i < NS; ++i) {
+        float fi = (float(i) + 0.5) / float(NS);
+        float phi = noise + float(i) * 2.39996323;            // golden-angle spiral
+        float ct = sqrt(1.0 - fi), st = sqrt(fi);             // cosine-weighted
+        vec3 dir = T * (cos(phi) * st) + B * (sin(phi) * st) + N * ct;
+        float scale = mix(0.15, 1.0, fi * fi);                // denser near the point
+        vec3 sp = wp + N * 0.03 + dir * RADIUS * scale;
+        vec4 c = F.viewProj * vec4(sp, 1.0);
+        if (c.w <= 0.0) continue;
+        vec2 suv = c.xy / c.w * 0.5 + 0.5;
+        if (any(lessThan(suv, vec2(0.0))) || any(greaterThan(suv, vec2(1.0)))) continue;
+        float sd = textureLod(gDepth, suv, 0.0).r;
+        if (sd >= 1.0) continue;
+        vec4 sw = F.invViewProj * vec4(suv * 2.0 - 1.0, sd, 1.0);
+        float sceneDist = length(sw.xyz / sw.w - ro);
+        float sampleDist = length(sp - ro);
+        float diff = sampleDist - sceneDist;                  // > 0: sample is behind the visible surface
+        float range = smoothstep(0.0, 1.0, RADIUS / max(abs(dP - sceneDist), 1e-3));
+        occ += step(0.02, diff) * range;
+    }
+    return clamp(1.0 - occ / float(NS), 0.0, 1.0);
+}
+
+float lightAtten(float d, float radius) {
+    float w = clamp(1.0 - pow(d / radius, 4.0), 0.0, 1.0);
+    return w * w / (d * d + 1.0);
+}
+
+// closed-form single scattering of a point light along the view ray (participating-media halo)
+vec3 lightHalos(vec3 ro, vec3 rd, float tmax) {
+    vec3 acc = vec3(0.0);
+    float media = F.fogColor.w * 6.0 + 0.004 + F.skyHorizon.w * 0.01;
+    for (int i = 0; i < F.counts.x; ++i) {
+        vec3 lp = F.lightPos[i].xyz;
+        float tc = dot(lp - ro, rd);
+        vec3 cp = ro + rd * clamp(tc, 0.0, tmax);
+        float h = max(length(cp - lp), 0.05);
+        float integral = (atan((tmax - tc) / h) - atan((0.0 - tc) / h)) / h;
+        vec3 c = F.lightColor[i].rgb;
+        acc += c * integral * media * 0.006;
+        // bright core (lamp lens) when the light itself is visible
+        if (tc > 0.0 && tc < tmax + 0.5) acc += c * 0.0004 / (h * h + 0.0015 * tc * tc);
+    }
+    return acc;
+}
+
+void main() {
+    ivec2 px = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 size = ivec2(F.screen.xy);
+    if (any(greaterThanEqual(px, size))) return;
+    vec2 uv = (vec2(px) + 0.5) * F.screen.zw;
+    float depth = texelFetch(gDepth, px, 0).r;
+    vec4 ndcFar = F.invViewProj * vec4(uv * 2.0 - 1.0, 1.0, 1.0);
+    vec3 ro = F.camPos.xyz;
+    vec3 rd = normalize(ndcFar.xyz / ndcFar.w - ro);
+    float flash = F.sunColor.w;
+
+    if (depth >= 1.0) {
+        vec3 sky;
+        float skyDist = 2500.0;
+        if (rd.y < 0.0 && ro.y > 0.0) {
+            // below the horizon past the ocean grid: shade as distant flat ocean
+            float t = ro.y / -rd.y;
+            skyDist = min(t, 20000.0);
+            vec3 Nf = vec3(0.0, 1.0, 0.0);
+            float NoV = max(-rd.y, 0.0);
+            float fres = 0.02 + 0.98 * pow(1.0 - NoV, 5.0);
+            vec3 R = reflect(rd, Nf);
+            vec3 amb = mix(F.skyHorizon.rgb, F.skyZenith.rgb, 0.5);
+            vec3 sunR = F.sunColor.rgb * F.sunDir.w;
+            vec3 body = F.oceanDeep.rgb * (amb * 2.0 + sunR * 0.2);
+            if (hasHdri()) body = F.oceanDeep.rgb * (envIrradiance(vec3(0, 1, 0)) * 2.0 + sunR * 0.2);
+            sky = mix(body, environment(R, false), fres);
+        } else {
+            sky = environment(rd, true);
+        }
+        sky = applyFog(sky, ro, rd, skyDist);
+        sky += lightHalos(ro, rd, 2500.0);
+        imageStore(outHDR, px, vec4(sky, 1.0));
+        return;
+    }
+    vec4 wp4 = F.invViewProj * vec4(uv * 2.0 - 1.0, depth, 1.0);
+    vec3 wp = wp4.xyz / wp4.w;
+    vec4 a = texelFetch(gAlbedo, px, 0);
+    vec4 n = texelFetch(gNormal, px, 0);
+    vec4 e = texelFetch(gEmissive, px, 0);
+    vec4 m = texelFetch(gMotion, px, 0);
+    vec3 albedo = a.rgb, N = normalize(n.xyz), V = -rd;
+    float ao = a.a, rough = n.w, metal = e.a;
+    vec3 L = normalize(F.sunDir.xyz);
+    vec3 sunRad = F.sunColor.rgb * F.sunDir.w;
+    bool rim = F.rimDir.w > 0.0;
+    vec3 Lr = normalize(F.rimDir.xyz);
+    vec3 rimRad = F.rimColor.rgb * F.rimDir.w;
+    float sh = shadow(wp, N);                 // shadow of the key light (rim when present)
+    float shSun = rim ? 1.0 : sh;             // the overcast sun becomes a soft, unshadowed fill
+    vec3 Lk = rim ? Lr : L;                   // key light direction (SSS, glints)
+    vec3 keyRad = rim ? rimRad : sunRad;
+    float dist = length(wp - ro);
+    vec3 col = vec3(0.0);
+    vec3 flashCol = vec3(0.75, 0.8, 1.0) * flash * 1.2;
+    vec3 flashDir = normalize(vec3(-0.2, 1.0, 0.35));
+
+    if (m.z > 0.5) {
+        // ---------------------------------------------------------------- ocean surface
+        float foam = m.w;
+        float NoV = max(dot(N, V), 0.0);
+        float fres = 0.02 + 0.98 * pow(1.0 - NoV, 5.0);
+        vec3 R = reflect(rd, N);
+        R.y = abs(R.y);
+        vec3 refl = hasHdri() ? envSpecular(R, 0.08) : skyColor(R, false);
+        // subsurface: light transmitted through thin wave crests, strongest looking toward the key light
+        float crest = clamp(wp.y / max(F.oceanDeep.w, 0.3) * 0.5 + 0.35, 0.0, 1.0);
+        float towardKey = pow(clamp(dot(V, -Lk) * 0.5 + 0.5, 0.0, 1.0), 3.0);
+        vec3 amb = hasHdri() ? envIrradiance(vec3(0, 1, 0)) : mix(F.skyHorizon.rgb, F.skyZenith.rgb, 0.5);
+        vec3 sss = F.oceanSSS.rgb * (crest * crest) * (keyRad * (0.3 + towardKey * 1.5) + amb * 2.0 + flashCol * 0.6);
+        vec3 body = F.oceanDeep.rgb * (amb * 2.0 + sunRad * 0.2 + flashCol * 0.2) + sss;
+        col = mix(body, refl, fres);
+        vec3 H = normalize(V + L);
+        float spec = D_GGX(max(dot(N, H), 0.0), 0.02) * 0.02 * max(dot(N, L), 0.0);
+        col += sunRad * spec * shSun;
+        if (rim) {   // golden glitter path toward the storm break
+            vec3 Hr = normalize(V + Lr);
+            float sr = D_GGX(max(dot(N, Hr), 0.0), 0.035) * 0.02 * max(dot(N, Lr), 0.0);
+            col += rimRad * sr * sh;
+        }
+        for (int i = 0; i < F.counts.x; ++i) {
+            vec3 lv = F.lightPos[i].xyz - wp;
+            float d = length(lv);
+            vec3 Ll = lv / d;
+            vec3 Hl = normalize(V + Ll);
+            float s = D_GGX(max(dot(N, Hl), 0.0), 0.04) * 0.04 * max(dot(N, Ll), 0.0);
+            col += F.lightColor[i].rgb * lightAtten(d, F.lightPos[i].w) * (s * 6.0 + 0.02);
+        }
+        vec3 foamLit = vec3(0.85) * (sunRad * max(dot(N, L), 0.0) * shSun + keyRad * max(dot(N, Lk), 0.0) * sh * (rim ? 1.0 : 0.0)
+                                     + amb * 2.5 + flashCol);
+        for (int i = 0; i < F.counts.x; ++i) {
+            float d = length(F.lightPos[i].xyz - wp);
+            foamLit += vec3(0.85) * F.lightColor[i].rgb * lightAtten(d, F.lightPos[i].w) * 0.3;
+        }
+        col = mix(col, foamLit, clamp(foam, 0.0, 1.0));
+    } else {
+        // ---------------------------------------------------------------- opaque PBR surface
+        col = brdf(N, V, L, albedo, rough, metal) * sunRad * shSun;
+        if (rim) col += brdf(N, V, Lr, albedo, rough, metal) * rimRad * sh;
+        for (int i = 0; i < F.counts.x; ++i) {
+            vec3 lv = F.lightPos[i].xyz - wp;
+            float d = length(lv);
+            col += brdf(N, V, lv / d, albedo, rough, metal) * F.lightColor[i].rgb * lightAtten(d, F.lightPos[i].w);
+        }
+        col += albedo * flashCol * max(dot(N, flashDir), 0.0) * 0.8;
+        float NoV = max(dot(N, V), 1e-3);
+        vec3 R = reflect(rd, N);
+        ao *= ssao(wp, N, ro);   // ambient occlusion: ambient + IBL only, never direct light
+        if (hasHdri()) {
+            // image-based lighting: diffuse irradiance + split-sum prefiltered specular
+            vec3 f0 = mix(vec3(0.04), albedo, metal);
+            vec2 ab = textureLod(brdfLut, vec2(NoV, rough), 0.0).rg;
+            vec3 Fr = f0 + (max(vec3(1.0 - rough), f0) - f0) * pow(1.0 - NoV, 5.0);
+            vec3 kd = (1.0 - Fr) * (1.0 - metal);
+            col += kd * albedo * envIrradiance(N) * ao;
+            col += envSpecular(R, rough) * (f0 * ab.x + ab.y) * ao;
+        } else {
+            vec3 hemi = mix(F.skyHorizon.rgb * 0.6, F.skyZenith.rgb, N.y * 0.5 + 0.5);
+            col += albedo * (1.0 - metal * 0.7) * hemi * ao * 1.2;
+            float fres = 0.04 + 0.96 * pow(1.0 - NoV, 5.0);
+            col += skyColor(R, false) * fres * (1.0 - rough) * ao * mix(0.3, 1.0, metal);
+        }
+        col += e.rgb;
+    }
+    col = applyFog(col, ro, rd, dist);
+    col += lightHalos(ro, rd, dist);
+    imageStore(outHDR, px, vec4(col, 1.0));
+}

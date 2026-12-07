@@ -1,0 +1,195 @@
+"""Scene description schema (Layer 1 output) + normalisation.
+
+The high-level scene file is what the LLM / rule parser produces from a script. It only uses
+a closed vocabulary (camera moves, lighting moods, placements, grades) so the scene builder can
+turn it deterministically into the explicit render manifest consumed by the C++ core.
+"""
+from __future__ import annotations
+
+import copy
+import re
+
+CAMERA_MOVES = ["static", "dolly_in", "dolly_out", "orbit", "crane_up", "crane_down", "pan_left",
+                "pan_right", "tracking", "flyover", "push_in_low", "reveal", "through_fleet"]
+FRAMINGS = ["extreme_wide", "wide", "medium", "close"]
+LIGHT_MOODS = ["stormy_day", "stormy_night", "night", "overcast", "golden_hour", "noon", "dawn", "foggy", "dusk"]
+TIMES = ["day", "night", "dawn", "dusk", "golden_hour"]
+PLACEMENTS = ["center", "scatter", "ring", "line", "floating", "cluster", "fleet"]
+GRADES = ["teal_orange", "cold", "warm", "neutral", "bleach_bypass", "noir"]
+SOURCES = ["procedural", "file", "url", "blender", "colab"]
+# geometry-scaling tags: foliage / background_prop -> baked octahedral impostor (instanced at scale),
+# hero -> meshlet LOD with GPU culling (meshes over 50k triangles)
+TAGS = ["foliage", "background_prop", "hero"]
+DEFAULT_TAGS = {"tree": ["foliage"], "bush": ["foliage"], "monument": ["hero"]}
+MAX_ELEMENT_COUNT = 100000
+MUSIC_MOODS = ["ominous", "tense", "epic", "calm", "hopeful", "melancholic"]
+BEDS = ["ocean", "wind", "rain"]
+
+_str = {"type": "string"}
+_num = {"type": "number"}
+_int = {"type": "integer"}
+_bool = {"type": "boolean"}
+
+
+def _enum(v):
+    return {"type": "string", "enum": v}
+
+
+def _obj(props: dict) -> dict:
+    return {"type": "object", "properties": props, "required": list(props), "additionalProperties": False}
+
+
+SCENE_SCHEMA = _obj({
+    "title": _str,
+    "fps": _int,
+    "width": _int,
+    "height": _int,
+    "shots": {"type": "array", "items": _obj({
+        "id": _str,
+        "heading": _str,
+        "description": _str,
+        "duration": _num,
+        "time_of_day": _enum(TIMES),
+        "camera": _obj({"move": _enum(CAMERA_MOVES), "framing": _enum(FRAMINGS), "subject": _str,
+                        "shake": _num}),
+        "lighting": _obj({"mood": _enum(LIGHT_MOODS), "lightning": _bool,
+                          "practical_lights": {"type": "array", "items": _obj({
+                              "color": _str, "intensity": _num, "attach_to": _str})}}),
+        "elements": {"type": "array", "items": _obj({"asset": _str, "count": _int,
+                                                     "placement": _enum(PLACEMENTS)})},
+        "vfx": _obj({"ocean": _bool, "storm_intensity": _num, "debris": _bool, "smoke": _bool,
+                     "fire": _bool, "battle": _bool, "motion_blur": _bool}),
+        "audio_cues": {"type": "array", "items": _str},
+        "overlay_text": _str,
+    })},
+    "assets": {"type": "array", "items": _obj({
+        "id": _str, "generator": _str, "material": _str, "source": _enum(SOURCES), "path": _str,
+        "prompt": _str, "tags": {"type": "array", "items": _enum(TAGS)}})},
+    "audio": _obj({"mood": _enum(MUSIC_MOODS), "beds": {"type": "array", "items": _enum(BEDS)},
+                   "user_file": _str}),
+    "post": _obj({"grade": _enum(GRADES), "vignette": _num, "grain": _num, "letterbox": _bool,
+                  "fade_in": _num, "fade_out": _num, "title_card": _str}),
+})
+
+DEFAULT_SHOT = {
+    "id": "shot_01", "heading": "", "description": "", "duration": 4.0, "time_of_day": "night",
+    "camera": {"move": "dolly_in", "framing": "wide", "subject": "", "shake": 0.0},
+    "lighting": {"mood": "overcast", "lightning": False, "practical_lights": []},
+    "elements": [],
+    "vfx": {"ocean": False, "storm_intensity": 0.0, "debris": False, "smoke": False, "fire": False,
+            "battle": False, "motion_blur": True},
+    "audio_cues": [], "overlay_text": "",
+}
+DEFAULT_SCENE = {
+    "title": "untitled", "fps": 24, "width": 960, "height": 540, "shots": [], "assets": [],
+    "audio": {"mood": "ominous", "beds": [], "user_file": ""},
+    "post": {"grade": "teal_orange", "vignette": 0.35, "grain": 0.04, "letterbox": True,
+             "fade_in": 0.6, "fade_out": 1.0, "title_card": ""},
+}
+
+
+def _merge(default, value):
+    if isinstance(default, dict):
+        value = value if isinstance(value, dict) else {}
+        return {k: _merge(v, value.get(k)) for k, v in default.items()}
+    if value is None:
+        return copy.deepcopy(default)
+    if isinstance(default, bool):
+        return bool(value)
+    if isinstance(default, int) and not isinstance(default, bool):
+        try:
+            return int(value)
+        except (TypeError, ValueError):
+            return default
+    if isinstance(default, float):
+        try:
+            return float(value)
+        except (TypeError, ValueError):
+            return default
+    return value
+
+
+def _pick(value, allowed, fallback):
+    return value if value in allowed else fallback
+
+
+def slug(s: str) -> str:
+    return re.sub(r"[^a-z0-9]+", "_", s.lower()).strip("_") or "asset"
+
+
+def normalize_scene(scene: dict) -> dict:
+    """Fill defaults, clamp ranges, coerce enums and make every referenced asset exist."""
+    out = _merge(DEFAULT_SCENE, scene)
+    out["fps"] = max(1, min(out["fps"], 120))
+    out["width"] = max(64, min(out["width"], 7680)) // 2 * 2
+    out["height"] = max(64, min(out["height"], 4320)) // 2 * 2
+    out["audio"]["mood"] = _pick(out["audio"]["mood"], MUSIC_MOODS, "ominous")
+    out["audio"]["beds"] = [b for b in out["audio"].get("beds") or [] if b in BEDS]
+    p = out["post"]
+    p["grade"] = _pick(p["grade"], GRADES, "teal_orange")
+    for k, hi in (("vignette", 1.0), ("grain", 0.3), ("fade_in", 5.0), ("fade_out", 5.0)):
+        p[k] = max(0.0, min(float(p[k]), hi))
+
+    assets = {}
+    for a in scene.get("assets") or []:
+        if not isinstance(a, dict) or not a.get("id"):
+            continue
+        aid = slug(a["id"])
+        assets[aid] = {"id": aid, "generator": a.get("generator") or aid, "material": a.get("material") or "stone",
+                       "source": _pick(a.get("source"), SOURCES, "procedural"), "path": a.get("path") or "",
+                       "prompt": a.get("prompt") or "",
+                       "tags": [t for t in (a.get("tags") or []) if t in TAGS] if a.get("tags") is not None else None}
+
+    shots = []
+    for i, s in enumerate(scene.get("shots") or []):
+        s = _merge(DEFAULT_SHOT, s)
+        s["id"] = slug(s["id"]) if s["id"] and s["id"] != "shot_01" else f"shot_{i + 1:02d}"
+        s["duration"] = max(0.5, min(float(s["duration"]), 60.0))
+        s["time_of_day"] = _pick(s["time_of_day"], TIMES, "night")
+        c = s["camera"]
+        c["move"] = _pick(c["move"], CAMERA_MOVES, "dolly_in")
+        c["framing"] = _pick(c["framing"], FRAMINGS, "wide")
+        c["shake"] = max(0.0, min(float(c["shake"]), 1.0))
+        c["subject"] = slug(c["subject"]) if c["subject"] else ""
+        L = s["lighting"]
+        L["mood"] = _pick(L["mood"], LIGHT_MOODS, "overcast")
+        L["practical_lights"] = [_merge({"color": "#ffb060", "intensity": 30.0, "attach_to": ""}, pl)
+                                 for pl in L.get("practical_lights") or []]
+        for pl in L["practical_lights"]:
+            pl["attach_to"] = slug(pl["attach_to"]) if pl["attach_to"] else ""
+        els = []
+        for e in s.get("elements") or []:
+            e = _merge({"asset": "rock", "count": 1, "placement": "center"}, e)
+            e["asset"] = slug(e["asset"])
+            e["count"] = max(1, min(int(e["count"]), MAX_ELEMENT_COUNT))
+            e["placement"] = _pick(e["placement"], PLACEMENTS, "scatter")
+            els.append(e)
+        s["elements"] = els
+        v = s["vfx"]
+        v["storm_intensity"] = max(0.0, min(float(v["storm_intensity"]), 1.0))
+        if not c["subject"] and els:
+            c["subject"] = els[0]["asset"]
+        for e in els:
+            assets.setdefault(e["asset"], {"id": e["asset"], "generator": e["asset"], "material": "",
+                                           "source": "procedural", "path": "", "prompt": "", "tags": None})
+        for pl in L["practical_lights"]:
+            if pl["attach_to"] and pl["attach_to"] not in assets:
+                pl["attach_to"] = ""
+        shots.append(s)
+    if not shots:
+        shots.append(_merge(DEFAULT_SHOT, {}))
+    out["shots"] = shots
+
+    from .asset_pipeline.meshes import resolve_generator
+    default_mats = {"rock": "rock", "shard": "planks", "crate": "planks", "pillar": "concrete",
+                    "lighthouse": "painted", "ship": "wood", "tree": "foliage", "buoy": "red_paint",
+                    "terrain": "rock", "sphere": "metal", "galleon": "dark_wood",
+                    "galleon_sails": "canvas", "splinter": "raw_wood", "monument": "stone"}
+    for a in assets.values():
+        gen = resolve_generator(a["generator"])
+        if not a["material"]:
+            a["material"] = default_mats.get(gen, "stone")
+        if a.get("tags") is None:
+            a["tags"] = list(DEFAULT_TAGS.get(gen, []))
+    out["assets"] = list(assets.values())
+    return out

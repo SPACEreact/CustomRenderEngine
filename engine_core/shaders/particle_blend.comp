@@ -1,0 +1,15 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+// Composites the premultiplied particle layer over the lit HDR frame, before motion blur and bloom.
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = 0, binding = 1) uniform sampler2D particleRT;
+layout(set = 0, binding = 2, r11f_g11f_b10f) uniform image2D hdr;
+void main() {
+    ivec2 px = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(px, ivec2(F.screen.xy)))) return;
+    vec4 p = texelFetch(particleRT, px, 0);
+    if (p.a <= 0.0 && dot(p.rgb, vec3(1.0)) <= 0.0) return;
+    vec3 c = imageLoad(hdr, px).rgb;
+    imageStore(hdr, px, vec4(p.rgb + c * (1.0 - p.a), 1.0));
+}

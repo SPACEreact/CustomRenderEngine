@@ -1,0 +1,8 @@
+numpy>=1.26
+pillow>=10
+pyyaml>=6
+requests>=2.31
+anthropic>=0.70        # Claude parser (optional: falls back to the rule-based parser)
+# Colab worker (install inside the Colab runtime):
+#   fastapi uvicorn pydantic  [+ diffusers transformers accelerate torch for AI textures]
+# Optional: openvdb (convert .vdb caches), Blender on PATH or BLENDER_BIN (mesh prep / AO baking)

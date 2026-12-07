@@ -1,0 +1,14 @@
+TITLE: Geometry Scaling Test
+STYLE: cinematic, natural grade
+AUDIO: calm, wind
+RESOLUTION: 1920x1080
+FPS: 24
+ASSET: monument = tag: hero
+ASSET: tree = tag: foliage
+
+SHOT 1 - EXT. ANCIENT FOREST CLEARING - DAY
+DURATION: 1s
+CAMERA: slow orbit around the monument, wide
+LIGHTING: golden hour, warm sun
+A weathered stone monument stands alone in a clearing, surrounded by a forest of 50,000 trees that
+stretches to the horizon.

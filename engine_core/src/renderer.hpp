@@ -1,0 +1,135 @@
+// Offline deferred renderer: shadow -> G-buffer (instanced) -> compute lighting -> volumetrics ->
+// motion blur -> bloom -> ACES composite -> PNG frames. Ocean (FFT) and debris run as compute.
+#pragma once
+#include "Ibl.hpp"
+#include "ImpostorRenderer.hpp"
+#include "MeshletManager.hpp"
+#include "DebrisPhysics.hpp"
+#include "SmokeParticles.hpp"
+#include "scene.hpp"
+#include "vk_core.hpp"
+
+#include <future>
+#include <map>
+#include <string>
+
+static constexpr int BLOOM_LEVELS = 5;   // dual-Kawase bloom mip chain
+
+struct MeshPart {               // one glTF material's index range inside a merged .glb mesh
+    uint32_t firstIndex = 0, indexCount = 0;
+};
+
+struct GpuMesh {
+    Buffer vbo, ibo;
+    uint32_t indexCount = 0;
+    glm::vec3 bmin, bmax;
+    std::vector<MeshPart> parts;   // empty for OBJ meshes (single material)
+};
+
+struct DrawRuntime {
+    const DrawDesc* desc;
+    uint32_t firstInstance;
+    std::vector<glm::mat4> base;      // authored transforms
+    std::vector<glm::mat4> prev;      // last frame's transforms
+};
+
+// Hero mesh at runtime: meshlet LOD path (GPU culled, indirect) or plain mesh when <= 50k triangles.
+struct HeroRuntime {
+    const HeroMeshDesc* desc = nullptr;
+    bool meshlet = false;
+    MeshletGpuMesh gpu;
+    GpuMesh plain;
+    uint32_t instanceBase = 0, instanceCount = 0;
+    Buffer drawsCamera, drawsShadow;        // VkDrawIndexedIndirectCommand slots
+    size_t cullSetCamera = 0, cullSetShadow = 0;
+};
+
+struct FrameCullStats {
+    int frame = 0;
+    uint32_t meshlets[MESHLET_TIERS] = {}, triangles[MESHLET_TIERS] = {}, shadowMeshlets[MESHLET_TIERS] = {};
+    uint32_t impostorsVisible = 0, impostorsTotal = 0;
+    double ms = 0.0;
+};
+
+struct RenderOptions {
+    std::string root = ".";
+    std::string shaderDir = "shaders";
+    std::string outDir;               // overrides scene frames_dir
+    int firstFrame = 0, lastFrame = -1;
+    float scale = 1.f;                // resolution scale for previews
+    bool denoise = false;
+    std::string reportDir;            // vram_report.json / cull_stats.json (default: parent of frames dir)
+};
+
+class Renderer {
+public:
+    Renderer(VkCore& vk, const SceneDesc& scene, const RenderOptions& opt);
+    ~Renderer();
+    void renderAll();
+
+private:
+    VkCore& vk;
+    const SceneDesc& scene;
+    RenderOptions opt;
+    uint32_t W, H;
+
+    // shared resources
+    Buffer ubo, instances, particles, ldrReadback, hdrReadback, oceanH0, oceanFields, oceanReadback;
+    VkSampler linearRepeat, linearClamp, nearestClamp, shadowSampler;
+    Image texWhite, texFlatNormal, texDefaultORM, volumeTex, volumeDummy;
+    Image gAlbedo, gNormal, gEmissive, gMotion, gDepth, shadowMap;
+    Image hdrA, hdrB, tileMax, ldr;
+    Image bloomMip[BLOOM_LEVELS];   // dual-Kawase chain: 1/2 .. 1/32 resolution, R11G11B10_FLOAT
+    Image oceanDisp, oceanNormal, rippleTex;
+    int oceanN = 256;
+    std::map<std::string, Image> textures;
+    std::map<std::string, GpuMesh> meshes;
+    GpuMesh oceanGrid;
+    std::map<std::string, VkDescriptorSet> materialSets;
+    VkDescriptorSet oceanSet = VK_NULL_HANDLE, frameSet = VK_NULL_HANDLE, instanceSet = VK_NULL_HANDLE;
+    std::string loadedVolume;
+
+    VkDescriptorSetLayout frameLayout = VK_NULL_HANDLE, materialLayout = VK_NULL_HANDLE, instanceLayout = VK_NULL_HANDLE;
+    VkPipelineLayout gfxLayout = VK_NULL_HANDLE;
+    VkPipeline gbufferPipe = VK_NULL_HANDLE, oceanPipe = VK_NULL_HANDLE, shadowPipe = VK_NULL_HANDLE;
+    ComputePass lighting, volume, mbTile, mbGather, bloomDown, bloomBlur, composite;
+    ComputePass oceanSpectrum, oceanFFT, oceanFinalize, debris;
+
+    // geometry scaling: octahedral impostors (Task 1) + meshlet LOD heroes (Task 2)
+    Ibl ibl;
+    DebrisPhysics physics;   // Jolt rigid-body debris
+    SmokeParticles smoke;   // flipbook smoke / fire for explosion bursts (Task 5)
+    ImpostorRenderer impostors;
+    std::vector<HeroRuntime> heroes;
+    VkPipelineLayout impostorLayout = VK_NULL_HANDLE;
+    VkPipeline impostorPipe = VK_NULL_HANDLE, impostorShadowPipe = VK_NULL_HANDLE, meshletPipe = VK_NULL_HANDLE;
+    VkSampler atlasSampler = VK_NULL_HANDLE;
+    ComputePass clusterCull;
+    Buffer cullStats;
+    uint32_t heroInstanceBase = 0;
+    std::vector<FrameCullStats> stats;
+    void loadGeometryScaling();
+    void writeReports();
+
+    std::future<void> pendingWrite;
+    glm::mat4 prevViewProj{1.f};
+    std::vector<uint8_t> pixels;
+
+    void createTargets();
+    void createPipelines();
+    void loadAssets();
+    void bakeRipples();
+    Image& texture(const std::string& path, bool srgb, Image& fallback);
+    // vertexMode: 0 = no vertex buffer, 1 = position only, 2 = full Vertex
+    VkPipeline createGraphicsPipeline(const std::string& vs, const std::string& fs, bool depthOnly, int vertexMode,
+                                      VkPipelineLayout layout = VK_NULL_HANDLE);
+    void setupShot(const ShotDesc& shot, std::vector<DrawRuntime>& draws, uint32_t& debrisOffset);
+    void initOcean(const OceanDesc& o);
+    void initDebris(const DebrisDesc& d, uint32_t offset);
+    void loadVolume(const std::string& name);
+    void renderFrame(const ShotDesc& shot, int frame, std::vector<DrawRuntime>& draws, uint32_t debrisOffset);
+    void floatOnOcean(const ShotDesc& shot, std::vector<DrawRuntime>& draws, float t);
+    std::vector<HullCollider> hullColliders(const std::vector<DrawRuntime>& draws, float t) const;
+    float sampleOceanHeight(float x, float z) const;
+    void writeFrame(int frame);
+};

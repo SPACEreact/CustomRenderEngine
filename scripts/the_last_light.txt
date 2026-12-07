@@ -1,0 +1,27 @@
+TITLE: The Last Light
+STYLE: cinematic, teal and orange grade, film grain, letterbox
+AUDIO: ominous score, wind, rain, ocean waves
+RESOLUTION: 960x540
+FPS: 24
+
+SHOT 1 - EXT. OPEN SEA - NIGHT
+DURATION: 4s
+CAMERA: low wide flyover skimming the waves toward the lighthouse, handheld shake
+LIGHTING: stormy night, lightning flashes, warm lamp in the lighthouse
+A violent storm churns the black ocean. Massive waves roll toward a lone lighthouse
+standing on jagged rocks. A dozen crates and two buoys bob on the swell.
+SUPER: "North Atlantic, 1897"
+
+SHOT 2 - EXT. LIGHTHOUSE ROCKS - NIGHT
+DURATION: 4s
+CAMERA: slow orbit around the lighthouse, medium wide
+LIGHTING: stormy night, lightning, warm beacon in the lighthouse
+Lightning strikes. A wooden ship smashes into the reef and explodes into thousands of
+splinters of debris. Fire and black smoke pour from the wreckage.
+
+SHOT 3 - EXT. OPEN SEA - DAWN
+DURATION: 4s
+CAMERA: crane up and pull back, extreme wide
+LIGHTING: dawn, cold overcast, fog
+The storm breaks. Wreckage and crates float on a calmer sea. The lighthouse
+still stands, its warm lamp glowing in the mist.

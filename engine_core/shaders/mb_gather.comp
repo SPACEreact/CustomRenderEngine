@@ -1,0 +1,56 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+// Motion blur, pass 2: gather along the neighbourhood-dominant velocity with depth/velocity weighting
+// so fast debris streaks across the frame while static background stays sharp.
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = 0, binding = 1) uniform sampler2D hdrIn;
+layout(set = 0, binding = 2) uniform sampler2D gMotion;
+layout(set = 0, binding = 3) uniform sampler2D gDepth;
+layout(set = 0, binding = 4) uniform sampler2D tileMax;
+layout(set = 0, binding = 5, r11f_g11f_b10f) uniform writeonly image2D hdrOut;
+
+float linDepth(float d) { return 1.0 / max(1.0 - d, 1e-6); }
+
+void main() {
+    ivec2 px = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(px, ivec2(F.screen.xy)))) return;
+    vec4 c0 = texelFetch(hdrIn, px, 0);
+    if (F.mbParams.z < 0.5) { imageStore(hdrOut, px, c0); return; }
+    ivec2 tile = px / 16;
+    ivec2 tsz = textureSize(tileMax, 0);
+    vec2 vmax = vec2(0.0);
+    for (int y = -1; y <= 1; ++y)
+        for (int x = -1; x <= 1; ++x) {
+            vec2 v = texelFetch(tileMax, clamp(tile + ivec2(x, y), ivec2(0), tsz - 1), 0).xy;
+            if (dot(v, v) > dot(vmax, vmax)) vmax = v;
+        }
+    float strength = F.mbParams.x;
+    vec2 vpx = vmax * strength * F.screen.xy;
+    float maxLen = 40.0;
+    if (length(vpx) > maxLen) vpx *= maxLen / length(vpx);
+    if (length(vpx) < 0.5) { imageStore(hdrOut, px, c0); return; }
+    vec2 uv = (vec2(px) + 0.5) * F.screen.zw;
+    vec2 vC = texelFetch(gMotion, px, 0).xy * strength * F.screen.xy;
+    float zC = linDepth(texelFetch(gDepth, px, 0).r);
+    int N = int(F.mbParams.y);
+    float jitter = hash12(vec2(px) + F.camPos.w) - 0.5;
+    vec3 sum = c0.rgb;
+    float wsum = 1.0;
+    for (int i = 0; i < N; ++i) {
+        float t = mix(-0.5, 0.5, (float(i) + 0.5 + jitter) / float(N));
+        vec2 suv = uv + vpx * t * F.screen.zw;
+        ivec2 sp = clamp(ivec2(suv * F.screen.xy), ivec2(0), ivec2(F.screen.xy) - 1);
+        vec2 vS = texelFetch(gMotion, sp, 0).xy * strength * F.screen.xy;
+        float zS = linDepth(texelFetch(gDepth, sp, 0).r);
+        float dist = abs(t) * length(vpx);
+        float fg = clamp(1.0 - (zS - zC) * 4.0, 0.0, 1.0);        // sample in front of centre
+        float bg = clamp(1.0 + (zS - zC) * 4.0, 0.0, 1.0);        // sample behind centre
+        float coverS = clamp(length(vS) - dist + 1.0, 0.0, 1.0);  // sample's own blur reaches us
+        float coverC = clamp(length(vC) - dist + 1.0, 0.0, 1.0);
+        float w = fg * coverS + bg * coverC + coverS * coverC * 2.0;
+        sum += textureLod(hdrIn, suv, 0.0).rgb * w;
+        wsum += w;
+    }
+    imageStore(hdrOut, px, vec4(sum / wsum, 1.0));
+}

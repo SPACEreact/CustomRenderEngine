@@ -1,0 +1,14 @@
+{
+  "source": "tree.glb",
+  "source_hash": "2b6f7e3ba40447dd",
+  "grid": 8,
+  "size": 2048,
+  "levels": 7,
+  "format": "BC7",
+  "layout": "hemi_octahedral",
+  "center": [-0.162936, 4.28319, -0.163222],
+  "radius": 5.19501,
+  "roughness": 0.8,
+  "triangles": 7350,
+  "atlases": {"albedo_alpha": "albedo_alpha.ktx2", "world_normal": "world_normal.ktx2", "depth": "depth.ktx2"}
+}

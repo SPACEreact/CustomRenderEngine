@@ -1,0 +1,39 @@
+#version 450
+// Tessendorf FFT ocean, step 2: radix-2 inverse FFT along rows (dir 0) or columns (dir 1).
+// One workgroup per row/column per field; butterflies run in shared memory.
+layout(local_size_x = 256) in;
+layout(set = 0, binding = 0, std430) buffer Fields { vec2 fld[]; };
+layout(push_constant) uniform PC { int dir; int N; int logN; int pad; } pc;
+shared vec2 data[512];
+
+vec2 cmul(vec2 a, vec2 b) { return vec2(a.x * b.x - a.y * b.y, a.x * b.y + a.y * b.x); }
+
+void main() {
+    int N = pc.N;
+    int line = int(gl_WorkGroupID.x);
+    int field = int(gl_WorkGroupID.y);
+    int base = field * N * N;
+    for (int i = int(gl_LocalInvocationID.x); i < N; i += 256) {
+        int src = pc.dir == 0 ? base + line * N + i : base + i * N + line;
+        int rev = int(bitfieldReverse(uint(i)) >> uint(32 - pc.logN));
+        data[rev] = fld[src];
+    }
+    barrier();
+    for (int len = 2; len <= N; len <<= 1) {
+        int hlen = len >> 1;
+        for (int b = int(gl_LocalInvocationID.x); b < N / 2; b += 256) {
+            int grp = b / hlen, j = b % hlen;
+            int i0 = grp * len + j, i1 = i0 + hlen;
+            float ang = 6.28318530718 * float(j) / float(len);   // +sign: inverse transform
+            vec2 tw = vec2(cos(ang), sin(ang));
+            vec2 a = data[i0], t = cmul(tw, data[i1]);
+            data[i0] = a + t;
+            data[i1] = a - t;
+        }
+        barrier();
+    }
+    for (int i = int(gl_LocalInvocationID.x); i < N; i += 256) {
+        int dst = pc.dir == 0 ? base + line * N + i : base + i * N + line;
+        fld[dst] = data[i];
+    }
+}

@@ -1,0 +1,25 @@
+TITLE: Broadside
+STYLE: cinematic, cold grade, film grain
+AUDIO: epic score, wind, ocean waves
+RESOLUTION: 960x540
+FPS: 30
+
+SHOT 1 - EXT. STORMY SEA - DAY
+DURATION: 4.5s
+CAMERA: low handheld camera weaving between the ships, medium wide
+LIGHTING: storm, overcast daylight
+A fleet of six galleons ploughs through a violent storm. Cannon fire erupts along the
+hulls. Explosions tear the wooden decks apart and thousands of splinters fly across the frame.
+
+SHOT 2 - EXT. STORMY SEA - DAY
+DURATION: 4.5s
+CAMERA: low handheld camera through the fleet, wide
+LIGHTING: storm, overcast daylight
+Broadsides thunder from galleon to galleon. Fireballs burst into grey smoke, debris rains
+onto the waves and spray explodes off the hulls.
+
+SHOT 3 - EXT. STORMY SEA - DAY
+DURATION: 4s
+CAMERA: low handheld camera weaving between the ships, wide
+LIGHTING: storm, overcast daylight
+The battle rages on. A last volley of cannon fire, smoke drifting over the burning fleet.

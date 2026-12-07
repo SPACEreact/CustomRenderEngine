@@ -1,0 +1,352 @@
+{
+ "generated_by": "orchestrator.asset_pipeline.manager",
+ "meshes": {
+  "assets/library/meshes/dutch_ship_large_01_a1748321a401.glb": {
+   "source": "assets/sources/ships/dutch_ship_large_01/dutch_ship_large_01_2k.gltf",
+   "source_triangles": 110616,
+   "triangles": 115440,
+   "materials": 7,
+   "size_m": [
+    12.57,
+    38.4,
+    41.0
+   ]
+  },
+  "assets/library/meshes/dutch_ship_large_02_767dff1ce35c.glb": {
+   "source": "assets/sources/ships/dutch_ship_large_02/dutch_ship_large_02_2k.gltf",
+   "source_triangles": 96506,
+   "triangles": 101330,
+   "materials": 7,
+   "size_m": [
+    12.57,
+    38.4,
+    41.0
+   ]
+  },
+  "assets/library/meshes/dutch_ship_medium_8b52aaac55c7.glb": {
+   "source": "assets/sources/ships/dutch_ship_medium/dutch_ship_medium_2k.gltf",
+   "source_triangles": 69162,
+   "triangles": 73986,
+   "materials": 7,
+   "size_m": [
+    11.6,
+    42.0,
+    41.0
+   ]
+  }
+ },
+ "textures": {
+  "assets/library/textures/dutch_ship_large_01_hull_diff_2k_c710607fa66b.ktx2": {
+   "source": "assets/sources/ships/dutch_ship_large_01/textures/dutch_ship_large_01_hull_diff_2k.jpg",
+   "size": [
+    2048,
+    2048
+   ],
+   "format": "BC7_SRGB"
+  },
+  "assets/library/textures/dutch_ship_large_01_hull_nor_gl_2k_d9a75b5723ac.ktx2": {
+   "source": "assets/sources/ships/dutch_ship_large_01/textures/dutch_ship_large_01_hull_nor_gl_2k.jpg",
+   "size": [
+    2048,
+    2048
+   ],
+   "format": "BC7_UNORM"
+  },
+  "assets/library/textures/dutch_ship_large_01_hull_arm_2k_057f0b6646df_arm2orm.ktx2": {
+   "source": "assets/sources/ships/dutch_ship_large_01/textures/dutch_ship_large_01_hull_arm_2k.jpg",
+   "size": [
+    2048,
+    2048
+   ],
+   "format": "BC7_UNORM"
+  },
+  "assets/library/textures/dutch_ship_large_01_rigging_diff_2k_2534efe70dc0.ktx2": {
+   "source": "assets/sources/ships/dutch_ship_large_01/textures/dutch_ship_large_01_rigging_diff_2k.jpg",
+   "size": [
+    2048,
+    2048
+   ],
+   "format": "BC7_SRGB"
+  },
+  "assets/library/textures/dutch_ship_large_01_rigging_nor_gl_2k_c955229d8143.ktx2": {
+   "source": "assets/sources/ships/dutch_ship_large_01/textures/dutch_ship_large_01_rigging_nor_gl_2k.jpg",
+   "size": [
+    2048,
+    2048
+   ],
+   "format": "BC7_UNORM"
+  },
+  "assets/library/textures/dutch_ship_large_01_rigging_arm_2k_554e5eb0598c_arm2orm.ktx2": {
+   "source": "assets/sources/ships/dutch_ship_large_01/textures/dutch_ship_large_01_rigging_arm_2k.jpg",
+   "size": [
+    2048,
+    2048
+   ],
+   "format": "BC7_UNORM"
+  },
+  "assets/library/textures/dutch_ship_large_01_sails_diff_2k_dd8773ea40aa.ktx2": {
+   "source": "assets/sources/ships/dutch_ship_large_01/textures/dutch_ship_large_01_sails_diff_2k.jpg",
+   "size": [
+    2048,
+    2048
+   ],
+   "format": "BC7_SRGB"
+  },
+  "assets/library/textures/dutch_ship_large_01_sails_nor_gl_2k_495e30233a5e.ktx2": {
+   "source": "assets/sources/ships/dutch_ship_large_01/textures/dutch_ship_large_01_sails_nor_gl_2k.jpg",
+   "size": [
+    2048,
+    2048
+   ],
+   "format": "BC7_UNORM"
+  },
+  "assets/library/textures/dutch_ship_large_01_sails_arm_2k_a1f4c82f083e_arm2orm.ktx2": {
+   "source": "assets/sources/ships/dutch_ship_large_01/textures/dutch_ship_large_01_sails_arm_2k.jpg",
+   "size": [
+    2048,
+    2048
+   ],
+   "format": "BC7_UNORM"
+  },
+  "assets/library/textures/dutch_ship_large_02_rigging_diff_2k_bb71760b2824.ktx2": {
+   "source": "assets/sources/ships/dutch_ship_large_02/textures/dutch_ship_large_02_rigging_diff_2k.jpg",
+   "size": [
+    2048,
+    2048
+   ],
+   "format": "BC7_SRGB"
+  },
+  "assets/library/textures/dutch_ship_large_02_rigging_nor_gl_2k_dd8dedb6d255.ktx2": {
+   "source": "assets/sources/ships/dutch_ship_large_02/textures/dutch_ship_large_02_rigging_nor_gl_2k.jpg",
+   "size": [
+    2048,
+    2048
+   ],
+   "format": "BC7_UNORM"
+  },
+  "assets/library/textures/dutch_ship_large_02_rigging_arm_2k_5133a7cd3a99_arm2orm.ktx2": {
+   "source": "assets/sources/ships/dutch_ship_large_02/textures/dutch_ship_large_02_rigging_arm_2k.jpg",
+   "size": [
+    2048,
+    2048
+   ],
+   "format": "BC7_UNORM"
+  },
+  "assets/library/textures/dutch_ship_large_02_hull_diff_2k_6f12bc669783.ktx2": {
+   "source": "assets/sources/ships/dutch_ship_large_02/textures/dutch_ship_large_02_hull_diff_2k.jpg",
+   "size": [
+    2048,
+    2048
+   ],
+   "format": "BC7_SRGB"
+  },
+  "assets/library/textures/dutch_ship_large_02_hull_nor_gl_2k_df735bf36ea5.ktx2": {
+   "source": "assets/sources/ships/dutch_ship_large_02/textures/dutch_ship_large_02_hull_nor_gl_2k.jpg",
+   "size": [
+    2048,
+    2048
+   ],
+   "format": "BC7_UNORM"
+  },
+  "assets/library/textures/dutch_ship_large_02_hull_arm_2k_c37e45f0eb79_arm2orm.ktx2": {
+   "source": "assets/sources/ships/dutch_ship_large_02/textures/dutch_ship_large_02_hull_arm_2k.jpg",
+   "size": [
+    2048,
+    2048
+   ],
+   "format": "BC7_UNORM"
+  },
+  "assets/library/textures/dutch_ship_large_02_sails_diff_2k_b5d250424b01.ktx2": {
+   "source": "assets/sources/ships/dutch_ship_large_02/textures/dutch_ship_large_02_sails_diff_2k.jpg",
+   "size": [
+    2048,
+    2048
+   ],
+   "format": "BC7_SRGB"
+  },
+  "assets/library/textures/dutch_ship_large_02_sails_nor_gl_2k_a0ed7aa58ad2.ktx2": {
+   "source": "assets/sources/ships/dutch_ship_large_02/textures/dutch_ship_large_02_sails_nor_gl_2k.jpg",
+   "size": [
+    2048,
+    2048
+   ],
+   "format": "BC7_UNORM"
+  },
+  "assets/library/textures/dutch_ship_large_02_sails_arm_2k_9c7930e6f103_arm2orm.ktx2": {
+   "source": "assets/sources/ships/dutch_ship_large_02/textures/dutch_ship_large_02_sails_arm_2k.jpg",
+   "size": [
+    2048,
+    2048
+   ],
+   "format": "BC7_UNORM"
+  },
+  "assets/library/textures/dutch_ship_medium_rigging_diff_2k_96c8a52a6bf4.ktx2": {
+   "source": "assets/sources/ships/dutch_ship_medium/textures/dutch_ship_medium_rigging_diff_2k.jpg",
+   "size": [
+    2048,
+    2048
+   ],
+   "format": "BC7_SRGB"
+  },
+  "assets/library/textures/dutch_ship_medium_rigging_nor_gl_2k_bb6f16df58bb.ktx2": {
+   "source": "assets/sources/ships/dutch_ship_medium/textures/dutch_ship_medium_rigging_nor_gl_2k.jpg",
+   "size": [
+    2048,
+    2048
+   ],
+   "format": "BC7_UNORM"
+  },
+  "assets/library/textures/dutch_ship_medium_rigging_arm_2k_a4a510792c47_arm2orm.ktx2": {
+   "source": "assets/sources/ships/dutch_ship_medium/textures/dutch_ship_medium_rigging_arm_2k.jpg",
+   "size": [
+    2048,
+    2048
+   ],
+   "format": "BC7_UNORM"
+  },
+  "assets/library/textures/dutch_ship_medium_hull_diff_2k_9336e7750eb5.ktx2": {
+   "source": "assets/sources/ships/dutch_ship_medium/textures/dutch_ship_medium_hull_diff_2k.jpg",
+   "size": [
+    2048,
+    2048
+   ],
+   "format": "BC7_SRGB"
+  },
+  "assets/library/textures/dutch_ship_medium_hull_nor_gl_2k_78075766a1c5.ktx2": {
+   "source": "assets/sources/ships/dutch_ship_medium/textures/dutch_ship_medium_hull_nor_gl_2k.jpg",
+   "size": [
+    2048,
+    2048
+   ],
+   "format": "BC7_UNORM"
+  },
+  "assets/library/textures/dutch_ship_medium_hull_arm_2k_c210dbbba966_arm2orm.ktx2": {
+   "source": "assets/sources/ships/dutch_ship_medium/textures/dutch_ship_medium_hull_arm_2k.jpg",
+   "size": [
+    2048,
+    2048
+   ],
+   "format": "BC7_UNORM"
+  },
+  "assets/library/textures/dutch_ship_medium_sails_diff_2k_084a6b8e21f9.ktx2": {
+   "source": "assets/sources/ships/dutch_ship_medium/textures/dutch_ship_medium_sails_diff_2k.jpg",
+   "size": [
+    2048,
+    2048
+   ],
+   "format": "BC7_SRGB"
+  },
+  "assets/library/textures/dutch_ship_medium_sails_nor_gl_2k_c6e4f550df42.ktx2": {
+   "source": "assets/sources/ships/dutch_ship_medium/textures/dutch_ship_medium_sails_nor_gl_2k.jpg",
+   "size": [
+    2048,
+    2048
+   ],
+   "format": "BC7_UNORM"
+  },
+  "assets/library/textures/dutch_ship_medium_sails_arm_2k_d17f25b82c43_arm2orm.ktx2": {
+   "source": "assets/sources/ships/dutch_ship_medium/textures/dutch_ship_medium_sails_arm_2k.jpg",
+   "size": [
+    2048,
+    2048
+   ],
+   "format": "BC7_UNORM"
+  },
+  "assets/library/textures/debris_splinter_mat_albedo_40fa8147a670.ktx2": {
+   "source": "assets/textures/debris_splinter_mat_albedo.png",
+   "size": [
+    512,
+    512
+   ],
+   "format": "BC7_SRGB"
+  },
+  "assets/library/textures/debris_splinter_mat_normal_556d5562f35a.ktx2": {
+   "source": "assets/textures/debris_splinter_mat_normal.png",
+   "size": [
+    512,
+    512
+   ],
+   "format": "BC7_UNORM"
+  },
+  "assets/library/textures/debris_splinter_mat_orm_bb2b28b8b10e.ktx2": {
+   "source": "assets/textures/debris_splinter_mat_orm.png",
+   "size": [
+    512,
+    512
+   ],
+   "format": "BC7_UNORM"
+  }
+ },
+ "hdris": {
+  "assets/library/hdris/storm_break_v2_b88adc0ed913.ktx2": {
+   "source": "assets/sources/hdris/storm_break_v2_generated.hdr",
+   "size": [
+    2048,
+    1024
+   ],
+   "encoding": "RGBM x64 BC7"
+  }
+ },
+ "flipbooks": {
+  "assets/library/flipbooks/smoke_v1": {
+   "source": "procedural (engine_core --bake-flipbook)",
+   "kind": "smoke",
+   "frames": 64,
+   "size": [
+    2048,
+    2048
+   ],
+   "maps": [
+    "color",
+    "normal",
+    "motion"
+   ],
+   "format": "BC7 KTX2"
+  },
+  "assets/library/flipbooks/fire_v1": {
+   "source": "procedural (engine_core --bake-flipbook)",
+   "kind": "fire",
+   "frames": 64,
+   "size": [
+    2048,
+    2048
+   ],
+   "maps": [
+    "color",
+    "normal",
+    "motion",
+    "emissive"
+   ],
+   "format": "BC7 KTX2"
+  }
+ },
+ "third_party": [
+  {
+   "asset_id": "dutch_ship_large_01",
+   "asset_name": "Dutch Ship Large 01",
+   "source_site": "Poly Haven",
+   "url": "https://polyhaven.com/a/dutch_ship_large_01",
+   "author": "James Ray Cock, Rico Cilliers, Nicol\u00f2 Zubbini",
+   "license": "CC0 1.0",
+   "local_path": "assets/sources/ships/dutch_ship_large_01"
+  },
+  {
+   "asset_id": "dutch_ship_large_02",
+   "asset_name": "Dutch Ship Large 02",
+   "source_site": "Poly Haven",
+   "url": "https://polyhaven.com/a/dutch_ship_large_02",
+   "author": "James Ray Cock, Rico Cilliers, Nicol\u00f2 Zubbini",
+   "license": "CC0 1.0",
+   "local_path": "assets/sources/ships/dutch_ship_large_02"
+  },
+  {
+   "asset_id": "dutch_ship_medium",
+   "asset_name": "Dutch Ship Medium",
+   "source_site": "Poly Haven",
+   "url": "https://polyhaven.com/a/dutch_ship_medium",
+   "author": "James Ray Cock, Rico Cilliers, Nicol\u00f2 Zubbini",
+   "license": "CC0 1.0",
+   "local_path": "assets/sources/ships/dutch_ship_medium"
+  }
+ ]
+}

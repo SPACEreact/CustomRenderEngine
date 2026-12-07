@@ -1,0 +1,1346 @@
+#include "renderer.hpp"
+
+#include "GltfLoader.hpp"
+#include "Ktx2Texture.hpp"
+#include "VramTracker.hpp"
+
+#include <glm/gtc/matrix_transform.hpp>
+#include <glm/gtc/type_ptr.hpp>
+
+#include <stb_image.h>
+#include <stb_image_write.h>
+
+#ifdef ENGINE_WITH_OIDN
+#include <OpenImageDenoise/oidn.h>
+#endif
+
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <random>
+
+namespace fs = std::filesystem;
+
+static constexpr int MAX_LIGHTS = 32;
+static constexpr int MAX_VOLUMES = 12;
+static constexpr int CSM_CASCADES = 3;
+static constexpr int MAX_WAKES = 16;
+static constexpr float CSM_MAX_DIST = 600.f, CSM_LAMBDA = 0.75f;
+static constexpr VkFormat FMT_HDR = VK_FORMAT_R16G16B16A16_SFLOAT;
+// lit colour, motion-blur and bloom targets: packed HDR float (half the memory of RGBA16F, no clamping before ACES)
+static constexpr VkFormat FMT_HDR_COLOR = VK_FORMAT_B10G11R11_UFLOAT_PACK32;
+
+struct FrameUBO {
+    glm::mat4 viewProj, prevViewProj, invViewProj, lightViewProj;
+    glm::vec4 camPos, sunDir, sunColor, skyZenith, skyHorizon, fogColor, fogParams, screen, oceanParams, oceanDeep,
+        oceanSSS, mbParams;
+    glm::ivec4 counts;
+    glm::vec4 lightPos[MAX_LIGHTS];
+    glm::vec4 lightColor[MAX_LIGHTS];
+    glm::vec4 volA[MAX_VOLUMES], volB[MAX_VOLUMES], volC[MAX_VOLUMES], volD[MAX_VOLUMES], volE[MAX_VOLUMES];
+    glm::vec4 hdriParams, rimDir, rimColor, keyDir;
+    glm::mat4 csm[CSM_CASCADES];   // light view-projection per cascade (atlas tile mapping applied in the shader)
+    glm::vec4 csmSplits;           // far distance of cascades 0..2, max shadow distance
+    glm::vec4 csmParams;           // tiles per row, tile size (px), blend band (fraction), -
+    glm::vec4 wakeA[MAX_WAKES], wakeB[MAX_WAKES];
+    glm::ivec4 wakeCount;
+    glm::vec4 postParams;
+};
+
+struct InstanceGPU {
+    glm::mat4 model, prevModel;
+};
+
+struct ParticleGPU {
+    glm::vec4 pos, vel, rot, ang;
+};
+
+static float halfToFloat(uint16_t h) {
+    uint32_t s = (h & 0x8000u) << 16, e = (h >> 10) & 0x1f, m = h & 0x3ff, out;
+    if (e == 0) {
+        if (m == 0) out = s;
+        else {
+            e = 127 - 15 + 1;
+            while (!(m & 0x400)) { m <<= 1; --e; }
+            m &= 0x3ff;
+            out = s | (e << 23) | (m << 13);
+        }
+    } else if (e == 31) out = s | 0x7f800000u | (m << 13);
+    else out = s | ((e + 127 - 15) << 23) | (m << 13);
+    float f;
+    std::memcpy(&f, &out, 4);
+    return f;
+}
+
+static uint16_t floatToHalf(float f) {
+    uint32_t x;
+    std::memcpy(&x, &f, 4);
+    uint32_t s = (x >> 16) & 0x8000u;
+    int e = (int)((x >> 23) & 0xff) - 127 + 15;
+    uint32_t m = x & 0x7fffff;
+    if (e <= 0) return (uint16_t)s;
+    if (e >= 31) return (uint16_t)(s | 0x7c00u);
+    return (uint16_t)(s | ((uint32_t)e << 10) | (m >> 13));
+}
+
+static void fullBarrier(VkCommandBuffer cb) {
+    VkCore::memoryBarrier(cb, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_WRITE_BIT,
+                          VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT);
+}
+
+static uint32_t groups(uint32_t n, uint32_t g) { return (n + g - 1) / g; }
+
+// ======================================================================================= setup
+Renderer::Renderer(VkCore& vk_, const SceneDesc& scene_, const RenderOptions& opt_) : vk(vk_), scene(scene_), opt(opt_) {
+    W = std::max(64u, (uint32_t)std::lround(scene.width * opt.scale)) & ~1u;
+    H = std::max(64u, (uint32_t)std::lround(scene.height * opt.scale)) & ~1u;
+    for (auto& s : scene.shots)
+        if (s.ocean.enabled) { oceanN = s.ocean.resolution; break; }
+    if (oceanN != 64 && oceanN != 128 && oceanN != 256 && oceanN != 512) oceanN = 256;
+    createTargets();
+    loadAssets();
+    createPipelines();
+    loadGeometryScaling();
+}
+
+Renderer::~Renderer() {
+    if (pendingWrite.valid()) pendingWrite.wait();
+    vkDeviceWaitIdle(vk.device);
+    for (ComputePass* p : {&lighting, &volume, &mbTile, &mbGather, &bloomDown, &bloomBlur, &composite, &oceanSpectrum,
+                           &oceanFFT, &oceanFinalize, &debris})
+        p->destroy(vk);
+    clusterCull.destroy(vk);
+    for (VkPipeline p : {gbufferPipe, oceanPipe, shadowPipe, impostorPipe, impostorShadowPipe, meshletPipe})
+        if (p) vkDestroyPipeline(vk.device, p, nullptr);
+    vkDestroyPipelineLayout(vk.device, gfxLayout, nullptr);
+    if (impostorLayout) vkDestroyPipelineLayout(vk.device, impostorLayout, nullptr);
+    impostors.destroy(vk);
+    ibl.destroy(vk);
+    smoke.destroy(vk);
+    for (auto& h : heroes) {
+        MeshletManager::destroy(vk, h.gpu);
+        vk.destroyBuffer(h.plain.vbo);
+        vk.destroyBuffer(h.plain.ibo);
+        vk.destroyBuffer(h.drawsCamera);
+        vk.destroyBuffer(h.drawsShadow);
+    }
+    vk.destroyBuffer(cullStats);
+    if (atlasSampler) vkDestroySampler(vk.device, atlasSampler, nullptr);
+    for (auto l : {frameLayout, materialLayout, instanceLayout}) vkDestroyDescriptorSetLayout(vk.device, l, nullptr);
+    for (auto& [k, m] : meshes) { vk.destroyBuffer(m.vbo); vk.destroyBuffer(m.ibo); }
+    vk.destroyBuffer(oceanGrid.vbo);
+    vk.destroyBuffer(oceanGrid.ibo);
+    for (auto& [k, t] : textures) vk.destroyImage(t);
+    for (Image* i : {&texWhite, &texFlatNormal, &texDefaultORM, &volumeTex, &volumeDummy, &gAlbedo, &gNormal, &gEmissive,
+                     &gMotion, &gDepth, &shadowMap, &hdrA, &hdrB, &tileMax, &ldr, &oceanDisp, &oceanNormal, &rippleTex})
+        vk.destroyImage(*i);
+    for (auto& b : bloomMip) vk.destroyImage(b);
+    for (Buffer* b : {&ubo, &instances, &particles, &ldrReadback, &hdrReadback, &oceanH0, &oceanFields, &oceanReadback})
+        vk.destroyBuffer(*b);
+    for (VkSampler s : {linearRepeat, linearClamp, nearestClamp, shadowSampler}) vkDestroySampler(vk.device, s, nullptr);
+}
+
+void Renderer::createTargets() {
+    const VkImageUsageFlags rt = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+    const VkImageUsageFlags st = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+                                 VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+    VkExtent3D full{W, H, 1}, half{std::max(1u, W / 2), std::max(1u, H / 2), 1};
+    gAlbedo = vk.createImage(full, VK_FORMAT_R8G8B8A8_UNORM, rt);
+    gNormal = vk.createImage(full, FMT_HDR, rt);
+    gEmissive = vk.createImage(full, FMT_HDR, rt);
+    gMotion = vk.createImage(full, FMT_HDR, rt);
+    gDepth = vk.createImage(full, VK_FORMAT_D32_SFLOAT, VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT);
+    uint32_t sm = (uint32_t)scene.shadowMapSize;
+    shadowMap = vk.createImage({sm, sm, 1}, VK_FORMAT_D32_SFLOAT,
+                               VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT);
+    hdrA = vk.createImage(full, FMT_HDR_COLOR, st);
+    hdrB = vk.createImage(full, FMT_HDR_COLOR, st);
+    tileMax = vk.createImage({groups(W, 16), groups(H, 16), 1}, VK_FORMAT_R16G16_SFLOAT, st);
+    for (int i = 0; i < BLOOM_LEVELS; ++i)
+        bloomMip[i] = vk.createImage({std::max(1u, W >> (i + 1)), std::max(1u, H >> (i + 1)), 1}, FMT_HDR_COLOR, st);
+    (void)half;
+    ldr = vk.createImage(full, VK_FORMAT_R8G8B8A8_UNORM, st);
+    uint32_t N = (uint32_t)oceanN;
+    oceanDisp = vk.createImage({N, N, 1}, FMT_HDR, st);
+    oceanNormal = vk.createImage({N, N, 1}, FMT_HDR, st);
+
+    // everything lives in GENERAL for the whole run (offline renderer: simplicity over micro-perf)
+    VkCommandBuffer cb = vk.beginOneShot();
+    std::vector<Image*> all = {&gAlbedo, &gNormal, &gEmissive, &gMotion, &gDepth, &shadowMap, &hdrA, &hdrB, &tileMax,
+                               &ldr, &oceanDisp, &oceanNormal};
+    for (auto& b : bloomMip) all.push_back(&b);
+    for (Image* i : all)
+        VkCore::imageBarrier(cb, i->image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_NONE, 0,
+                             VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT,
+                             i->aspect);
+    VkClearColorValue zero{};
+    VkImageSubresourceRange rng{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    vkCmdClearColorImage(cb, oceanDisp.image, VK_IMAGE_LAYOUT_GENERAL, &zero, 1, &rng);
+    vkCmdClearColorImage(cb, oceanNormal.image, VK_IMAGE_LAYOUT_GENERAL, &zero, 1, &rng);
+    vk.endOneShot(cb);
+
+    ubo = vk.createBuffer(sizeof(FrameUBO), VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, true);
+    ldrReadback = vk.createBuffer((VkDeviceSize)W * H * 4, VK_BUFFER_USAGE_TRANSFER_DST_BIT, true);
+    hdrReadback = vk.createBuffer((VkDeviceSize)W * H * 8, VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT, true);
+    oceanH0 = vk.createBuffer((VkDeviceSize)N * N * 16, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, true);
+    oceanFields = vk.createBuffer((VkDeviceSize)N * N * 8 * 3, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, false);
+    oceanReadback = vk.createBuffer((VkDeviceSize)N * N * 8, VK_BUFFER_USAGE_TRANSFER_DST_BIT, true);
+
+    size_t maxInst = 1, maxParticles = 1;
+    for (auto& s : scene.shots) {
+        size_t n = 0;
+        for (auto& d : s.draws) n += d.instances.size();
+        if (s.debris.enabled) n += (size_t)s.debris.count;
+        maxInst = std::max(maxInst, n);
+        if (s.debris.enabled) maxParticles = std::max(maxParticles, (size_t)s.debris.count);
+    }
+    heroInstanceBase = (uint32_t)maxInst;
+    size_t heroInst = 0;
+    for (auto& h : scene.heroMeshes) heroInst += h.instances.size();
+    instances = vk.createBuffer((maxInst + heroInst) * sizeof(InstanceGPU), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, true);
+    particles = vk.createBuffer(maxParticles * sizeof(ParticleGPU), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, true);
+
+    linearRepeat = vk.createSampler(VK_FILTER_LINEAR, VK_SAMPLER_ADDRESS_MODE_REPEAT, false, 16.f);
+    linearClamp = vk.createSampler(VK_FILTER_LINEAR, VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE);
+    nearestClamp = vk.createSampler(VK_FILTER_NEAREST, VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE);
+    shadowSampler = vk.createSampler(VK_FILTER_LINEAR, VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER, true);
+
+    auto solid = [&](uint8_t r, uint8_t g, uint8_t b, VkFormat f) {
+        Image i = vk.createImage({1, 1, 1}, f, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT);
+        uint8_t px[4] = {r, g, b, 255};
+        vk.uploadImage(i, px, 4, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+        return i;
+    };
+    texWhite = solid(255, 255, 255, VK_FORMAT_R8G8B8A8_SRGB);
+    texFlatNormal = solid(128, 128, 255, VK_FORMAT_R8G8B8A8_UNORM);
+    texDefaultORM = solid(200, 0, 255, VK_FORMAT_R8G8B8A8_UNORM);
+    volumeDummy = vk.createImage({1, 1, 1}, VK_FORMAT_R8_UNORM, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+                                 VK_IMAGE_TYPE_3D);
+    uint8_t z = 0;
+    vk.uploadImage(volumeDummy, &z, 1, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    pixels.resize((size_t)W * H * 4);
+}
+
+Image& Renderer::texture(const std::string& path, bool srgb, Image& fallback) {
+    if (path.empty()) return fallback;
+    std::string key = path + (srgb ? "#s" : "#l");
+    auto it = textures.find(key);
+    if (it != textures.end()) return it->second;
+    fs::path p = fs::path(path).is_absolute() ? fs::path(path) : fs::path(opt.root) / path;
+    if (p.extension() == ".ktx2") {   // BC7 KTX2 (colour space comes from the file's vkFormat)
+        try {
+            return textures[key] = uploadKtx2(vk, p.string(), "material_textures");
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "[engine] warning: %s, using default\n", e.what());
+            return fallback;
+        }
+    }
+    int w, h, c;
+    stbi_uc* data = stbi_load(p.string().c_str(), &w, &h, &c, 4);
+    if (!data) {
+        std::fprintf(stderr, "[engine] warning: cannot load texture %s, using default\n", p.string().c_str());
+        return fallback;
+    }
+    uint32_t mips = (uint32_t)std::floor(std::log2((double)std::max(w, h))) + 1;
+    Image img = vk.createImage({(uint32_t)w, (uint32_t)h, 1}, srgb ? VK_FORMAT_R8G8B8A8_SRGB : VK_FORMAT_R8G8B8A8_UNORM,
+                               VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
+                               VK_IMAGE_TYPE_2D, mips);
+    vk.uploadImage(img, data, (size_t)w * h * 4, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    stbi_image_free(data);
+    return textures[key] = img;
+}
+
+static GpuMesh uploadMesh(VkCore& vk, const MeshData& m) {
+    GpuMesh g;
+    g.vbo = vk.createBuffer(m.vertices.size() * sizeof(Vertex), VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, false);
+    g.ibo = vk.createBuffer(m.indices.size() * 4, VK_BUFFER_USAGE_INDEX_BUFFER_BIT, false);
+    vk.upload(g.vbo, m.vertices.data(), m.vertices.size() * sizeof(Vertex));
+    vk.upload(g.ibo, m.indices.data(), m.indices.size() * 4);
+    g.indexCount = (uint32_t)m.indices.size();
+    g.bmin = m.bmin;
+    g.bmax = m.bmax;
+    return g;
+}
+
+// Capillary ripples: tileable 512^2 normal map (sum of short periodic waves on an integer lattice), BC7 + mips.
+void Renderer::bakeRipples() {
+    const uint32_t N = 512;
+    std::vector<float> h((size_t)N * N, 0.f);
+    std::mt19937 rng(1234);
+    std::uniform_real_distribution<float> U(0.f, 1.f);
+    struct Wave { int kx, ky; float amp, phase; };
+    std::vector<Wave> waves;
+    for (int i = 0; i < 96; ++i) {
+        float ang = U(rng) * 6.2831853f, k = 6.f + std::pow(U(rng), 1.5f) * 58.f;   // cycles per tile
+        int kx = (int)std::lround(std::cos(ang) * k), ky = (int)std::lround(std::sin(ang) * k);
+        if (!kx && !ky) continue;
+        waves.push_back({kx, ky, 1.f / std::sqrt((float)(kx * kx + ky * ky)), U(rng) * 6.2831853f});
+    }
+    for (uint32_t y = 0; y < N; ++y)
+        for (uint32_t x = 0; x < N; ++x) {
+            float s = 0.f, u = (float)x / N, v = (float)y / N;
+            for (auto& w : waves) s += w.amp * std::sin(6.2831853f * (w.kx * u + w.ky * v) + w.phase);
+            h[(size_t)y * N + x] = s;
+        }
+    RGBA8Level base;
+    base.width = base.height = N;
+    base.pixels.resize((size_t)N * N * 4);
+    for (uint32_t y = 0; y < N; ++y)
+        for (uint32_t x = 0; x < N; ++x) {
+            auto H = [&](int xx, int yy) { return h[(size_t)((yy + N) % N) * N + (xx + N) % N]; };
+            float dx = (H(x + 1, y) - H(x - 1, y)) * 0.5f, dy = (H(x, y + 1) - H(x, y - 1)) * 0.5f;
+            glm::vec3 n = glm::normalize(glm::vec3(-dx * 2.f, 1.f, -dy * 2.f));
+            uint8_t* p = &base.pixels[((size_t)y * N + x) * 4];
+            p[0] = (uint8_t)std::lround((n.x * 0.5f + 0.5f) * 255.f);
+            p[1] = (uint8_t)std::lround((n.y * 0.5f + 0.5f) * 255.f);
+            p[2] = (uint8_t)std::lround((n.z * 0.5f + 0.5f) * 255.f);
+            p[3] = 255;
+        }
+    std::vector<std::vector<uint8_t>> levels;
+    RGBA8Level cur = base;
+    for (;;) {
+        levels.push_back(encodeBC7(cur, false));
+        if (cur.width <= 4) break;
+        RGBA8Level nx;
+        nx.width = nx.height = cur.width / 2;
+        nx.pixels.resize((size_t)nx.width * nx.height * 4);
+        for (uint32_t y = 0; y < nx.height; ++y)
+            for (uint32_t x = 0; x < nx.width; ++x)
+                for (int c = 0; c < 4; ++c) {
+                    int a = 0;
+                    for (int dy = 0; dy < 2; ++dy)
+                        for (int dx = 0; dx < 2; ++dx) a += cur.pixels[(((size_t)y * 2 + dy) * cur.width + x * 2 + dx) * 4 + c];
+                    nx.pixels[((size_t)y * nx.width + x) * 4 + c] = (uint8_t)((a + 2) / 4);
+                }
+        cur = std::move(nx);
+    }
+    rippleTex = vk.createImage({N, N, 1}, VK_FORMAT_BC7_UNORM_BLOCK, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+                               VK_IMAGE_TYPE_2D, (uint32_t)levels.size(), "material_textures");
+    vk.uploadImageLevels(rippleTex, levels, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+}
+
+void Renderer::loadAssets() {
+    // Only assets referenced by the manifest are loaded: the script decides the GPU budget.
+    for (auto& [name, path] : scene.meshes) {
+        fs::path p = fs::path(path).is_absolute() ? fs::path(path) : fs::path(opt.root) / path;
+        auto ext = p.extension().string();
+        if (ext == ".glb" || ext == ".gltf") {
+            GltfModel model = loadGltf(p.string(), false);
+            MeshData merged;
+            std::vector<MeshPart> parts;
+            for (auto& prim : model.primitives) {   // primitives in material order -> one draw range each
+                MeshPart part{(uint32_t)merged.indices.size(), (uint32_t)prim.mesh.indices.size()};
+                uint32_t base = (uint32_t)merged.vertices.size();
+                merged.vertices.insert(merged.vertices.end(), prim.mesh.vertices.begin(), prim.mesh.vertices.end());
+                for (uint32_t i : prim.mesh.indices) merged.indices.push_back(base + i);
+                merged.bmin = glm::min(merged.bmin, prim.mesh.bmin);
+                merged.bmax = glm::max(merged.bmax, prim.mesh.bmax);
+                parts.push_back(part);
+            }
+            meshes[name] = uploadMesh(vk, merged);
+            meshes[name].parts = parts;
+            std::printf("[engine] mesh %-14s %7u tris  (glb, %zu parts)\n", name.c_str(), meshes[name].indexCount / 3,
+                        parts.size());
+        } else {
+            meshes[name] = uploadMesh(vk, loadObj(p.string()));
+            std::printf("[engine] mesh %-14s %7u tris\n", name.c_str(), meshes[name].indexCount / 3);
+        }
+    }
+    int grid = 384;
+    float extent = 1400.f;
+    for (auto& s : scene.shots)
+        if (s.ocean.enabled) { grid = s.ocean.grid; extent = s.ocean.extent; break; }
+    oceanGrid = uploadMesh(vk, makeGrid(grid, extent));
+    std::string hdri;
+    if (!scene.hdri.empty()) hdri = (fs::path(scene.hdri).is_absolute() ? fs::path(scene.hdri) : fs::path(opt.root) / scene.hdri).string();
+    ibl.init(vk, hdri, scene.hdriRange, 0.f, opt.shaderDir);   // per-shot rotation is applied at lookup
+}
+
+VkPipeline Renderer::createGraphicsPipeline(const std::string& vsName, const std::string& fsName, bool depthOnly,
+                                            int vertexMode, VkPipelineLayout layoutOverride) {
+    VkShaderModule vs = vk.loadShader(opt.shaderDir + "/" + vsName);
+    VkShaderModule fsm = fsName.empty() ? VK_NULL_HANDLE : vk.loadShader(opt.shaderDir + "/" + fsName);
+    VkPipelineShaderStageCreateInfo stages[2] = {
+        {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_VERTEX_BIT, vs, "main"},
+        {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_FRAGMENT_BIT, fsm, "main"}};
+    VkVertexInputBindingDescription bind{0, sizeof(Vertex), VK_VERTEX_INPUT_RATE_VERTEX};
+    VkVertexInputAttributeDescription attrs[4] = {
+        {0, 0, VK_FORMAT_R32G32B32_SFLOAT, offsetof(Vertex, pos)},
+        {1, 0, VK_FORMAT_R32G32B32_SFLOAT, offsetof(Vertex, normal)},
+        {2, 0, VK_FORMAT_R32G32_SFLOAT, offsetof(Vertex, uv)},
+        {3, 0, VK_FORMAT_R32G32B32A32_SFLOAT, offsetof(Vertex, tangent)}};
+    VkPipelineVertexInputStateCreateInfo vi{VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
+    vi.vertexBindingDescriptionCount = vertexMode ? 1 : 0;
+    vi.pVertexBindingDescriptions = &bind;
+    vi.vertexAttributeDescriptionCount = vertexMode == 2 ? 4 : vertexMode == 1 ? 1 : 0;
+    vi.pVertexAttributeDescriptions = attrs;
+    VkPipelineInputAssemblyStateCreateInfo ia{VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO};
+    ia.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+    VkPipelineViewportStateCreateInfo vp{VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO};
+    vp.viewportCount = 1;
+    vp.scissorCount = 1;
+    VkPipelineRasterizationStateCreateInfo rs{VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO};
+    rs.polygonMode = VK_POLYGON_MODE_FILL;
+    rs.cullMode = VK_CULL_MODE_NONE;
+    rs.frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE;
+    rs.lineWidth = 1.f;
+    if (depthOnly) {
+        rs.depthBiasEnable = VK_TRUE;
+        rs.depthBiasConstantFactor = 1.5f;
+        rs.depthBiasSlopeFactor = 2.0f;
+    }
+    VkPipelineMultisampleStateCreateInfo ms{VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO};
+    ms.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
+    VkPipelineDepthStencilStateCreateInfo ds{VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO};
+    ds.depthTestEnable = VK_TRUE;
+    ds.depthWriteEnable = VK_TRUE;
+    ds.depthCompareOp = VK_COMPARE_OP_LESS_OR_EQUAL;
+    VkPipelineColorBlendAttachmentState cba[4]{};
+    for (auto& c : cba) c.colorWriteMask = 0xF;
+    VkPipelineColorBlendStateCreateInfo cb{VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO};
+    cb.attachmentCount = depthOnly ? 0 : 4;
+    cb.pAttachments = cba;
+    VkDynamicState dyn[] = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR};
+    VkPipelineDynamicStateCreateInfo dy{VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO};
+    dy.dynamicStateCount = 2;
+    dy.pDynamicStates = dyn;
+    VkFormat colorFormats[4] = {gAlbedo.format, gNormal.format, gEmissive.format, gMotion.format};
+    VkPipelineRenderingCreateInfo ri{VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO};
+    ri.colorAttachmentCount = depthOnly ? 0 : 4;
+    ri.pColorAttachmentFormats = colorFormats;
+    ri.depthAttachmentFormat = VK_FORMAT_D32_SFLOAT;
+    VkGraphicsPipelineCreateInfo pi{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO};
+    pi.pNext = &ri;
+    pi.stageCount = fsm ? 2 : 1;
+    pi.pStages = stages;
+    pi.pVertexInputState = &vi;
+    pi.pInputAssemblyState = &ia;
+    pi.pViewportState = &vp;
+    pi.pRasterizationState = &rs;
+    pi.pMultisampleState = &ms;
+    pi.pDepthStencilState = &ds;
+    pi.pColorBlendState = &cb;
+    pi.pDynamicState = &dy;
+    pi.layout = layoutOverride ? layoutOverride : gfxLayout;
+    VkPipeline p;
+    VK_CHECK(vkCreateGraphicsPipelines(vk.device, VK_NULL_HANDLE, 1, &pi, nullptr, &p));
+    vkDestroyShaderModule(vk.device, vs, nullptr);
+    if (fsm) vkDestroyShaderModule(vk.device, fsm, nullptr);
+    return p;
+}
+
+void Renderer::createPipelines() {
+    auto layout = [&](std::vector<VkDescriptorType> types, VkShaderStageFlags stages) {
+        std::vector<VkDescriptorSetLayoutBinding> b(types.size());
+        for (size_t i = 0; i < types.size(); ++i) b[i] = {(uint32_t)i, types[i], 1, stages, nullptr};
+        VkDescriptorSetLayoutCreateInfo li{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
+        li.bindingCount = (uint32_t)b.size();
+        li.pBindings = b.data();
+        VkDescriptorSetLayout l;
+        VK_CHECK(vkCreateDescriptorSetLayout(vk.device, &li, nullptr, &l));
+        return l;
+    };
+    const auto VF = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT;
+    const auto CIS = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, SI = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
+               UB = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, SB = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+    frameLayout = layout({UB}, VF);
+    materialLayout = layout({CIS, CIS, CIS}, VF);
+    instanceLayout = layout({SB}, VK_SHADER_STAGE_VERTEX_BIT);
+    VkDescriptorSetLayout sets[3] = {frameLayout, materialLayout, instanceLayout};
+    VkPushConstantRange pr{VK_SHADER_STAGE_FRAGMENT_BIT, 0, 32};
+    VkPipelineLayoutCreateInfo pli{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+    pli.setLayoutCount = 3;
+    pli.pSetLayouts = sets;
+    pli.pushConstantRangeCount = 1;
+    pli.pPushConstantRanges = &pr;
+    VK_CHECK(vkCreatePipelineLayout(vk.device, &pli, nullptr, &gfxLayout));
+    gbufferPipe = createGraphicsPipeline("gbuffer.vert.spv", "gbuffer.frag.spv", false, 2);
+    oceanPipe = createGraphicsPipeline("ocean.vert.spv", "ocean.frag.spv", false, 1);
+    shadowPipe = createGraphicsPipeline("shadow.vert.spv", "", true, 1);
+
+    auto alloc = [&](VkDescriptorSetLayout l) {
+        VkDescriptorSetAllocateInfo ai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+        ai.descriptorPool = vk.descPool;
+        ai.descriptorSetCount = 1;
+        ai.pSetLayouts = &l;
+        VkDescriptorSet s;
+        VK_CHECK(vkAllocateDescriptorSets(vk.device, &ai, &s));
+        return s;
+    };
+    frameSet = alloc(frameLayout);
+    writeDescriptors(vk, frameSet, {{UB, 0, 0, {}, ubo.buffer}});
+    instanceSet = alloc(instanceLayout);
+    writeDescriptors(vk, instanceSet, {{SB, 0, 0, {}, instances.buffer}});
+    const auto RO = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, G = VK_IMAGE_LAYOUT_GENERAL;
+    for (auto& [name, m] : scene.materials) {
+        VkDescriptorSet s = alloc(materialLayout);
+        writeDescriptors(vk, s, {{CIS, texture(m.albedo, true, texWhite).view, linearRepeat, RO},
+                                 {CIS, texture(m.normal, false, texFlatNormal).view, linearRepeat, RO},
+                                 {CIS, texture(m.orm, false, texDefaultORM).view, linearRepeat, RO}});
+        materialSets[name] = s;
+    }
+    oceanSet = alloc(materialLayout);
+    bakeRipples();
+    writeDescriptors(vk, oceanSet, {{CIS, oceanDisp.view, linearRepeat, G},
+                                    {CIS, oceanNormal.view, linearRepeat, G},
+                                    {CIS, rippleTex.view, linearRepeat, RO}});
+
+    const std::string d = opt.shaderDir + "/";
+    lighting.create(vk, d + "lighting.comp.spv", {UB, CIS, CIS, CIS, CIS, CIS, CIS, SI, CIS, CIS, CIS, CIS});
+    lighting.addSet(vk, {{UB, 0, 0, {}, ubo.buffer}, {CIS, gAlbedo.view, nearestClamp}, {CIS, gNormal.view, nearestClamp},
+                         {CIS, gEmissive.view, nearestClamp}, {CIS, gMotion.view, nearestClamp},
+                         {CIS, gDepth.view, nearestClamp}, {CIS, shadowMap.view, shadowSampler}, {SI, hdrA.view},
+                         {CIS, ibl.hdri.view, ibl.hdriSampler, RO}, {CIS, ibl.irradiance.img.view, ibl.cubeSampler, G},
+                         {CIS, ibl.prefiltered.img.view, ibl.cubeSampler, G}, {CIS, ibl.brdfLut.view, ibl.lutSampler, G}});
+    volume.create(vk, d + "volume.comp.spv", {UB, CIS, CIS, SI});
+    volume.addSet(vk, {{UB, 0, 0, {}, ubo.buffer}, {CIS, volumeDummy.view, linearClamp, RO},
+                       {CIS, gDepth.view, nearestClamp}, {SI, hdrA.view}});
+    mbTile.create(vk, d + "mb_tile.comp.spv", {UB, CIS, SI});
+    mbTile.addSet(vk, {{UB, 0, 0, {}, ubo.buffer}, {CIS, gMotion.view, nearestClamp}, {SI, tileMax.view}});
+    mbGather.create(vk, d + "mb_gather.comp.spv", {UB, CIS, CIS, CIS, CIS, SI});
+    mbGather.addSet(vk, {{UB, 0, 0, {}, ubo.buffer}, {CIS, hdrA.view, linearClamp}, {CIS, gMotion.view, nearestClamp},
+                         {CIS, gDepth.view, nearestClamp}, {CIS, tileMax.view, nearestClamp}, {SI, hdrB.view}});
+    // dual-Kawase bloom: down chain hdrB -> mip0 (bright pass) -> ... -> mip4, then up chain mip4 -> ... -> mip0
+    bloomDown.create(vk, d + "kawase_down.comp.spv", {UB, CIS, SI}, 16);
+    for (int i = 0; i < BLOOM_LEVELS; ++i)
+        bloomDown.addSet(vk, {{UB, 0, 0, {}, ubo.buffer}, {CIS, i == 0 ? hdrB.view : bloomMip[i - 1].view, linearClamp},
+                              {SI, bloomMip[i].view}});
+    bloomBlur.create(vk, d + "kawase_up.comp.spv", {UB, CIS, SI});
+    for (int i = 0; i < BLOOM_LEVELS - 1; ++i)   // set i: mip[i+1] -> mip[i]
+        bloomBlur.addSet(vk, {{UB, 0, 0, {}, ubo.buffer}, {CIS, bloomMip[i + 1].view, linearClamp}, {SI, bloomMip[i].view}});
+    composite.create(vk, d + "composite.comp.spv", {UB, CIS, CIS, SI});
+    composite.addSet(vk, {{UB, 0, 0, {}, ubo.buffer}, {CIS, hdrB.view, nearestClamp}, {CIS, bloomMip[0].view, linearClamp},
+                          {SI, ldr.view}});
+    oceanSpectrum.create(vk, d + "ocean_spectrum.comp.spv", {SB, SB}, 16);
+    oceanSpectrum.addSet(vk, {{SB, 0, 0, {}, oceanH0.buffer}, {SB, 0, 0, {}, oceanFields.buffer}});
+    oceanFFT.create(vk, d + "ocean_fft.comp.spv", {SB}, 16);
+    oceanFFT.addSet(vk, {{SB, 0, 0, {}, oceanFields.buffer}});
+    oceanFinalize.create(vk, d + "ocean_finalize.comp.spv", {SB, SI, SI}, 24);
+    oceanFinalize.addSet(vk, {{SB, 0, 0, {}, oceanFields.buffer}, {SI, oceanDisp.view}, {SI, oceanNormal.view}});
+    debris.create(vk, d + "debris.comp.spv", {SB, SB, CIS}, 32);
+    debris.addSet(vk, {{SB, 0, 0, {}, particles.buffer}, {SB, 0, 0, {}, instances.buffer},
+                       {CIS, oceanDisp.view, linearRepeat, G}});
+    smoke.init(vk, opt.root, scene.flipbooks, opt.shaderDir,
+               {&gDepth, &hdrA, &ibl.irradiance.img, nearestClamp, linearClamp, ibl.cubeSampler, ubo.buffer, frameLayout,
+                frameSet, W, H});
+}
+
+// ============================================================================ geometry scaling
+void Renderer::loadGeometryScaling() {
+    const auto SB = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+    const std::string d = opt.shaderDir + "/";
+    if (!scene.impostors.empty()) {
+        VkDescriptorSetLayout sets[3] = {frameLayout, materialLayout, instanceLayout};
+        VkPushConstantRange pr{VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(ImpostorPC)};
+        VkPipelineLayoutCreateInfo pli{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+        pli.setLayoutCount = 3;
+        pli.pSetLayouts = sets;
+        pli.pushConstantRangeCount = 1;
+        pli.pPushConstantRanges = &pr;
+        VK_CHECK(vkCreatePipelineLayout(vk.device, &pli, nullptr, &impostorLayout));
+        impostorPipe = createGraphicsPipeline("octahedral_impostor.vert.spv", "octahedral_impostor.frag.spv", false, 0, impostorLayout);
+        impostorShadowPipe =
+            createGraphicsPipeline("octahedral_impostor.vert.spv", "octahedral_impostor_shadow.frag.spv", true, 0, impostorLayout);
+        atlasSampler = vk.createSampler(VK_FILTER_LINEAR, VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE, false, 16.f);
+        impostors.load(vk, scene.impostors, opt.root, materialLayout, instanceLayout, atlasSampler);
+    }
+    if (scene.heroMeshes.empty()) return;
+    meshletPipe = createGraphicsPipeline("meshlet.vert.spv", "gbuffer.frag.spv", false, 2);
+    cullStats = vk.createBuffer(64 * sizeof(uint32_t), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, true);
+    clusterCull.create(vk, d + "cluster_cull.comp.spv", {SB, SB, SB, SB, SB}, 128);
+    auto* inst = (InstanceGPU*)instances.mapped;
+    uint32_t base = heroInstanceBase;
+    heroes.reserve(scene.heroMeshes.size());
+    for (const HeroMeshDesc& hd : scene.heroMeshes) {
+        HeroRuntime h;
+        h.desc = &hd;
+        h.instanceBase = base;
+        h.instanceCount = (uint32_t)hd.instances.size();
+        for (uint32_t i = 0; i < h.instanceCount; ++i) inst[base + i] = {hd.instances[i], hd.instances[i]};
+        base += h.instanceCount;
+        fs::path glb = fs::path(hd.glb).is_absolute() ? fs::path(hd.glb) : fs::path(opt.root) / hd.glb;
+        std::string cache = hd.meshletCache.empty() ? "" :
+            (fs::path(hd.meshletCache).is_absolute() ? fs::path(hd.meshletCache) : fs::path(opt.root) / hd.meshletCache).string();
+        MeshletMesh mm;
+        MeshData plain;
+        h.meshlet = MeshletManager::loadOrBuild(glb.string(), cache, mm, plain);
+        if (h.meshlet) {
+            h.gpu = MeshletManager::upload(vk, std::move(mm));
+            size_t slots = (size_t)h.gpu.slots * h.instanceCount;
+            const VkBufferUsageFlags u = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT;
+            h.drawsCamera = vk.createBuffer(slots * sizeof(VkDrawIndexedIndirectCommand), u, false, "meshlet_indirect");
+            h.drawsShadow = vk.createBuffer(slots * sizeof(VkDrawIndexedIndirectCommand), u, false, "meshlet_indirect");
+            h.cullSetCamera = clusterCull.sets.size();
+            clusterCull.addSet(vk, {{SB, 0, 0, {}, h.gpu.meshlets.buffer}, {SB, 0, 0, {}, h.gpu.tiers.buffer},
+                                    {SB, 0, 0, {}, instances.buffer}, {SB, 0, 0, {}, h.drawsCamera.buffer},
+                                    {SB, 0, 0, {}, cullStats.buffer}});
+            h.cullSetShadow = clusterCull.sets.size();
+            clusterCull.addSet(vk, {{SB, 0, 0, {}, h.gpu.meshlets.buffer}, {SB, 0, 0, {}, h.gpu.tiers.buffer},
+                                    {SB, 0, 0, {}, instances.buffer}, {SB, 0, 0, {}, h.drawsShadow.buffer},
+                                    {SB, 0, 0, {}, cullStats.buffer}});
+            std::printf("[engine] hero %-14s meshlet LOD: %zu source tris, %zu meshlets, %u slots x %u instances\n",
+                        hd.id.c_str(), h.gpu.cpu.sourceTriangles, h.gpu.cpu.meshlets.size(), h.gpu.slots, h.instanceCount);
+        } else {
+            h.plain = uploadMesh(vk, plain);
+            std::printf("[engine] hero %-14s %u tris (<= %zu): plain mesh path\n", hd.id.c_str(), h.plain.indexCount / 3,
+                        MESHLET_MIN_TRIANGLES);
+        }
+        heroes.push_back(std::move(h));
+    }
+}
+
+void Renderer::writeReports() {
+    fs::path dir = opt.reportDir.empty() ? fs::path(opt.outDir).parent_path() : fs::path(opt.reportDir);
+    fs::create_directories(dir);
+    VramTracker::get().printSummary();
+    VramTracker::get().writeReport((dir / "vram_report.json").string(), vk.props.deviceName, vk.enabledExtensions);
+    if (heroes.empty() && impostors.empty()) return;
+    std::ofstream f(dir / "cull_stats.json");
+    f << "{\n  \"tiers\": " << MESHLET_TIERS << ",\n  \"heroes\": [";
+    for (size_t i = 0; i < heroes.size(); ++i) {
+        const HeroRuntime& h = heroes[i];
+        f << (i ? ", " : "") << "{\"id\": \"" << h.desc->id << "\", \"meshlet\": " << (h.meshlet ? "true" : "false");
+        if (h.meshlet) {
+            f << ", \"source_triangles\": " << h.gpu.cpu.sourceTriangles << ", \"meshlets\": " << h.gpu.cpu.meshlets.size()
+              << ", \"tier_triangles\": [";
+            for (size_t t = 0; t < h.gpu.cpu.tiers.size(); ++t) f << (t ? ", " : "") << h.gpu.cpu.tiers[t].triangles;
+            f << "], \"tier_meshlets\": [";
+            for (size_t t = 0; t < h.gpu.cpu.tiers.size(); ++t) f << (t ? ", " : "") << h.gpu.cpu.tiers[t].meshletCount;
+            f << "], \"tier_error\": [";
+            for (size_t t = 0; t < h.gpu.cpu.tiers.size(); ++t) f << (t ? ", " : "") << h.gpu.cpu.tiers[t].error;
+            f << "]";
+        }
+        f << "}";
+    }
+    f << "],\n  \"impostor_instances\": " << impostors.totalInstances() << ",\n  \"frames\": [\n";
+    for (size_t i = 0; i < stats.size(); ++i) {
+        const FrameCullStats& s = stats[i];
+        auto arr = [&](const uint32_t* a) {
+            std::string o = "[";
+            for (uint32_t t = 0; t < MESHLET_TIERS; ++t) o += (t ? ", " : "") + std::to_string(a[t]);
+            return o + "]";
+        };
+        f << "    {\"frame\": " << s.frame << ", \"meshlets_per_tier\": " << arr(s.meshlets) << ", \"triangles_per_tier\": "
+          << arr(s.triangles) << ", \"shadow_meshlets_per_tier\": " << arr(s.shadowMeshlets)
+          << ", \"impostors_drawn\": " << s.impostorsVisible << ", \"impostors_total\": " << s.impostorsTotal
+          << ", \"ms\": " << (int)s.ms << "}" << (i + 1 < stats.size() ? "," : "") << "\n";
+    }
+    f << "  ]\n}\n";
+}
+
+// ===================================================================================== per shot
+void Renderer::initOcean(const OceanDesc& o) {
+    const int N = oceanN;
+    std::mt19937 rng((uint32_t)o.seed);
+    std::normal_distribution<float> g(0.f, 1.f);
+    const float L = o.windSpeed * o.windSpeed / 9.81f;
+    const float l = L * 0.0008f;
+    std::vector<glm::vec2> h0((size_t)N * N);
+    double var = 0;
+    for (int y = 0; y < N; ++y)
+        for (int x = 0; x < N; ++x) {
+            glm::vec2 k = 6.2831853f * glm::vec2(x - N / 2, y - N / 2) / o.patchSize;
+            float kl = glm::length(k);
+            float P = 0.f;
+            if (kl > 1e-6f) {
+                float kd = glm::dot(k / kl, o.windDir);
+                P = std::exp(-1.f / (kl * L * kl * L)) / (kl * kl * kl * kl) * kd * kd * std::exp(-kl * kl * l * l);
+                if (kd < 0) P *= 0.07f;  // waves mostly travel with the wind
+            }
+            glm::vec2 h = glm::vec2(g(rng), g(rng)) * std::sqrt(P * 0.5f);
+            h0[(size_t)y * N + x] = h;
+            var += glm::dot(h, h);
+        }
+    float scale = (float)(o.amplitude * 0.4 / std::sqrt(std::max(2.0 * var, 1e-20)));
+    std::vector<glm::vec4> packed((size_t)N * N);
+    for (int y = 0; y < N; ++y)
+        for (int x = 0; x < N; ++x) {
+            glm::vec2 a = h0[(size_t)y * N + x] * scale;
+            int mx = (N - x) % N, my = (N - y) % N;
+            glm::vec2 b = h0[(size_t)my * N + mx] * scale;
+            packed[(size_t)y * N + x] = glm::vec4(a, b.x, -b.y);
+        }
+    vk.upload(oceanH0, packed.data(), packed.size() * sizeof(glm::vec4));
+}
+
+void Renderer::initDebris(const DebrisDesc& d, uint32_t offset) {
+    std::mt19937 rng((uint32_t)d.seed);
+    std::uniform_real_distribution<float> u(0.f, 1.f);
+    std::vector<ParticleGPU> p;
+    p.reserve((size_t)d.count);
+    for (const DebrisEmitter& e : d.emitters)
+        for (int n = 0; n < e.count; ++n) {
+            ParticleGPU q;
+            glm::vec3 dir = glm::normalize(glm::vec3(u(rng) * 2 - 1, u(rng) * 0.9f + 0.25f, u(rng) * 2 - 1));
+            float sc = d.scale * (0.35f + std::pow(u(rng), 3.f) * 2.2f);
+            if (d.explode) {
+                q.pos = glm::vec4(e.origin + glm::vec3(u(rng) - 0.5f, u(rng), u(rng) - 0.5f) * 3.f, sc);
+                q.vel = glm::vec4(dir * e.speed * (0.25f + u(rng) * 0.9f) / std::sqrt(sc), e.startTime + u(rng) * 0.08f);
+            } else {
+                float a = u(rng) * 6.2831853f, r = 6.f + std::sqrt(u(rng)) * d.spread;
+                q.pos = glm::vec4(e.origin.x + std::cos(a) * r, -0.2f, e.origin.z + std::sin(a) * r, sc * 1.4f);
+                q.vel = glm::vec4(0, 0, 0, e.startTime);
+            }
+            glm::vec3 ax = glm::normalize(glm::vec3(u(rng) - 0.5f, u(rng) - 0.5f, u(rng) - 0.5f) + 1e-4f);
+            float ang = u(rng) * 6.28f;
+            q.rot = glm::vec4(ax * std::sin(ang * 0.5f), std::cos(ang * 0.5f));
+            q.ang = glm::vec4(glm::normalize(glm::vec3(u(rng) - 0.5f, u(rng) - 0.5f, u(rng) - 0.5f) + 1e-4f) *
+                                  (d.explode ? 4.f + u(rng) * 10.f : 0.3f),
+                              u(rng));
+            p.push_back(q);
+        }
+    vk.upload(particles, p.data(), p.size() * sizeof(ParticleGPU));
+    std::memset((char*)instances.mapped + offset * sizeof(InstanceGPU), 0, (size_t)d.count * sizeof(InstanceGPU));
+}
+
+void Renderer::loadVolume(const std::string& name) {
+    if (name == loadedVolume) return;
+    auto it = scene.volumes.find(name);
+    if (it == scene.volumes.end()) return;
+    fs::path p = fs::path(it->second).is_absolute() ? fs::path(it->second) : fs::path(opt.root) / it->second;
+    int nx, ny, nz;
+    std::vector<float> data = loadVol(p.string(), nx, ny, nz);
+    std::vector<uint8_t> bytes(data.size());
+    float mx = 1e-6f;
+    for (float v : data) mx = std::max(mx, v);
+    for (size_t i = 0; i < data.size(); ++i) bytes[i] = (uint8_t)std::lround(glm::clamp(data[i] / mx, 0.f, 1.f) * 255.f);
+    vk.destroyImage(volumeTex);
+    volumeTex = vk.createImage({(uint32_t)nx, (uint32_t)ny, (uint32_t)nz}, VK_FORMAT_R8_UNORM,
+                               VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, VK_IMAGE_TYPE_3D);
+    vk.uploadImage(volumeTex, bytes.data(), bytes.size(), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    writeDescriptors(vk, volume.sets[0], {{VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 0, 0, {}, ubo.buffer},
+                                          {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, volumeTex.view, linearClamp,
+                                           VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
+                                          {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, gDepth.view, nearestClamp},
+                                          {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, hdrA.view}});
+    loadedVolume = name;
+    std::printf("[engine] volume %s %dx%dx%d\n", name.c_str(), nx, ny, nz);
+}
+
+void Renderer::setupShot(const ShotDesc& shot, std::vector<DrawRuntime>& draws, uint32_t& debrisOffset) {
+    draws.clear();
+    uint32_t off = 0;
+    auto* inst = (InstanceGPU*)instances.mapped;
+    for (auto& d : shot.draws) {
+        if (!meshes.count(d.mesh)) {
+            std::fprintf(stderr, "[engine] warning: mesh '%s' not in manifest, skipped\n", d.mesh.c_str());
+            continue;
+        }
+        DrawRuntime r{&d, off, d.instances, d.instances};
+        for (size_t i = 0; i < d.instances.size(); ++i) inst[off + i] = {d.instances[i], d.instances[i]};
+        off += (uint32_t)d.instances.size();
+        draws.push_back(std::move(r));
+    }
+    debrisOffset = off;
+    if (shot.ocean.enabled) initOcean(shot.ocean);
+    if (shot.debris.enabled) {
+        initDebris(shot.debris, off);   // zeroes the debris instance range
+        glm::vec3 lo(-0.5f), hi(0.5f);
+        if (meshes.count(shot.debris.mesh)) lo = meshes.at(shot.debris.mesh).bmin, hi = meshes.at(shot.debris.mesh).bmax;
+        physics.reset(shot.debris, lo, hi, hullColliders(draws, 0.f).size());
+    }
+    for (auto& v : shot.volumes)
+        if (v.kind == 0 && !v.grid.empty()) { loadVolume(v.grid); break; }
+}
+
+std::vector<HullCollider> Renderer::hullColliders(const std::vector<DrawRuntime>& draws, float t) const {
+    std::vector<HullCollider> out;
+    auto* inst = (const InstanceGPU*)instances.mapped;
+    for (auto& r : draws) {
+        if (!r.desc->floatOnOcean || t < r.desc->visibleFrom || t >= r.desc->visibleUntil) continue;
+        const GpuMesh& m = meshes.at(r.desc->mesh);
+        if (m.bmax.z - m.bmin.z < 15.f) continue;
+        for (size_t i = 0; i < r.base.size(); ++i) out.push_back({inst[r.firstInstance + i].model, m.bmin, m.bmax});
+    }
+    return out;
+}
+
+float Renderer::sampleOceanHeight(float x, float z) const {
+    const int N = oceanN;
+    float L = 140.f;
+    for (auto& s : scene.shots)
+        if (s.ocean.enabled) { L = s.ocean.patchSize; break; }
+    float fx = x / L * N - 0.5f, fz = z / L * N - 0.5f;
+    int x0 = (int)std::floor(fx), z0 = (int)std::floor(fz);
+    float tx = fx - x0, tz = fz - z0;
+    auto at = [&](int xi, int zi) {
+        xi = ((xi % N) + N) % N;
+        zi = ((zi % N) + N) % N;
+        const uint16_t* p = (const uint16_t*)oceanReadback.mapped + ((size_t)zi * N + xi) * 4;
+        return halfToFloat(p[1]);
+    };
+    return glm::mix(glm::mix(at(x0, z0), at(x0 + 1, z0), tx), glm::mix(at(x0, z0 + 1), at(x0 + 1, z0 + 1), tx), tz);
+}
+
+void Renderer::floatOnOcean(const ShotDesc& shot, std::vector<DrawRuntime>& draws, float t) {
+    auto* inst = (InstanceGPU*)instances.mapped;
+    for (auto& r : draws) {
+        if (!r.desc->floatOnOcean) continue;
+        for (size_t i = 0; i < r.base.size(); ++i) {
+            glm::mat4 M = r.base[i];
+            glm::vec3 p = glm::vec3(M[3]) + r.desc->velocity * t;   // under way
+            float h = shot.ocean.enabled ? sampleOceanHeight(p.x, p.z) : 0.f;
+            float e = r.desc->floatSpan;
+            float hx = shot.ocean.enabled ? sampleOceanHeight(p.x + e, p.z) - sampleOceanHeight(p.x - e, p.z) : 0.f;
+            float hz = shot.ocean.enabled ? sampleOceanHeight(p.x, p.z + e) - sampleOceanHeight(p.x, p.z - e) : 0.f;
+            glm::vec3 n = glm::normalize(glm::vec3(-hx, 2 * e, -hz));
+            glm::vec3 axis = glm::cross(glm::vec3(0, 1, 0), n);
+            float ang = std::asin(glm::clamp(glm::length(axis), 0.f, 1.f)) * 0.8f;
+            glm::mat4 tilt = glm::length(axis) > 1e-5f ? glm::rotate(glm::mat4(1), ang, glm::normalize(axis)) : glm::mat4(1);
+            glm::mat4 T = glm::translate(glm::mat4(1), glm::vec3(p.x, p.y + h, p.z));
+            glm::mat4 local = M;
+            local[3] = glm::vec4(0, 0, 0, 1);
+            glm::mat4 cur = T * tilt * local;
+            inst[r.firstInstance + i] = {cur, r.prev[i]};
+            r.prev[i] = cur;
+        }
+    }
+}
+
+// ===================================================================================== frames
+void Renderer::renderAll() {
+    fs::path outDir = opt.outDir.empty() ? fs::path(opt.root) / scene.framesDir : fs::path(opt.outDir);
+    fs::create_directories(outDir);
+    opt.outDir = outDir.string();
+    int last = opt.lastFrame < 0 ? scene.totalFrames - 1 : std::min(opt.lastFrame, scene.totalFrames - 1);
+    auto t0 = std::chrono::steady_clock::now();
+    int rendered = 0;
+    for (auto& shot : scene.shots) {
+        int s0 = shot.startFrame, s1 = shot.startFrame + shot.frameCount - 1;
+        if (s1 < opt.firstFrame || s0 > last) continue;
+        std::vector<DrawRuntime> draws;
+        uint32_t debrisOffset = 0;
+        setupShot(shot, draws, debrisOffset);
+        std::printf("[engine] shot %s: frames %d-%d, %zu draws, debris=%d, ocean=%d, volume=%d\n", shot.id.c_str(), s0, s1,
+                    draws.size(), shot.debris.enabled ? shot.debris.count : 0, (int)shot.ocean.enabled,
+                    (int)shot.volumes.size());
+        // simulation must run from the start of the shot even if rendering starts later
+        for (int f = s0; f <= std::min(s1, last); ++f) {
+            bool output = f >= opt.firstFrame;
+            auto ft = std::chrono::steady_clock::now();
+            VramTracker::get().sampleBudget(f);
+            renderFrame(shot, f, draws, debrisOffset);
+            if (output && (!heroes.empty() || !impostors.empty())) {
+                stats.back().ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ft).count();
+            }
+            if (output) {
+                writeFrame(f);
+                ++rendered;
+                double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ft).count();
+                if (f % 12 == 0 || f == last) std::printf("[engine] frame %4d/%d  %.0f ms\n", f, last, ms);
+            }
+        }
+    }
+    if (pendingWrite.valid()) pendingWrite.wait();
+    double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    std::printf("[engine] rendered %d frames in %.1f s (%.0f ms/frame) -> %s\n", rendered, sec,
+                rendered ? sec * 1000 / rendered : 0.0, opt.outDir.c_str());
+    writeReports();
+}
+
+void Renderer::renderFrame(const ShotDesc& shot, int frame, std::vector<DrawRuntime>& draws, uint32_t debrisOffset) {
+    const float dt = 1.f / (float)scene.fps;
+    const int local = frame - shot.startFrame;
+    const float t = local * dt;
+    const float tg = frame * dt;
+    const bool first = local == 0;
+
+    // ---------------------------------------------------------------- ocean simulation (compute)
+    if (shot.ocean.enabled) {
+        VkCommandBuffer cb = vk.beginOneShot();
+        const int N = oceanN;
+        int logN = 0;
+        while ((1 << logN) < N) ++logN;
+        struct { float time, patch; int n, pad; } sp{tg, shot.ocean.patchSize, N, 0};
+        oceanSpectrum.bind(cb);
+        vkCmdPushConstants(cb, oceanSpectrum.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, 16, &sp);
+        vkCmdDispatch(cb, groups(N, 16), groups(N, 16), 1);
+        fullBarrier(cb);
+        oceanFFT.bind(cb);
+        for (int dir = 0; dir < 2; ++dir) {
+            int pc[4] = {dir, N, logN, 0};
+            vkCmdPushConstants(cb, oceanFFT.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, 16, pc);
+            vkCmdDispatch(cb, (uint32_t)N, 3, 1);
+            fullBarrier(cb);
+        }
+        struct { float choppy, scale; int n; float foam, patch, dt; } fp{shot.ocean.choppiness, 1.f, N, shot.ocean.foam,
+                                                                          shot.ocean.patchSize, dt};
+        oceanFinalize.bind(cb);
+        vkCmdPushConstants(cb, oceanFinalize.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, 24, &fp);
+        vkCmdDispatch(cb, groups(N, 16), groups(N, 16), 1);
+        fullBarrier(cb);
+        VkBufferImageCopy c{};
+        c.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        c.imageExtent = {(uint32_t)N, (uint32_t)N, 1};
+        vkCmdCopyImageToBuffer(cb, oceanDisp.image, VK_IMAGE_LAYOUT_GENERAL, oceanReadback.buffer, 1, &c);
+        VkCore::memoryBarrier(cb, VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_2_HOST_BIT,
+                              VK_ACCESS_2_HOST_READ_BIT);
+        vk.endOneShot(cb);
+    }
+    if (first) {
+        for (auto& r : draws) r.prev = r.base;
+    }
+    floatOnOcean(shot, draws, t);
+    if (shot.debris.enabled) {   // Jolt step: debris vs hulls, buoyancy on the current ocean surface
+        auto water = [&](float x, float z) { return shot.ocean.enabled ? sampleOceanHeight(x, z) : 0.f; };
+        physics.step(t, dt, hullColliders(draws, t), water);
+        physics.write(&((InstanceGPU*)instances.mapped)[debrisOffset].model);
+        if (std::getenv("DEBRIS_DEBUG") && frame % 6 == 0) {
+            auto* in = (InstanceGPU*)instances.mapped + debrisOffset;
+            int air = 0, water = 0, n = 0;
+            double ym = 0;
+            for (size_t i = 0; i < physics.count(); ++i) {
+                if (in[i].model[3][3] == 0.f) continue;
+                ++n;
+                float y = in[i].model[3][1];
+                ym += y;
+                (y > 1.5f ? air : water)++;
+            }
+            std::printf("[debris] t=%.2f active=%d air=%d water=%d meanY=%.2f\n", t, n, air, water, n ? ym / n : 0.0);
+            for (size_t i = 0; i < physics.count(); i += 700)
+                if (in[i].model[3][3] != 0.f) {
+                    const glm::mat4& M = in[i].model;
+                    std::printf("   [%zu] pos %.1f %.1f %.1f  col0 %.2f %.2f %.2f  w %.2f\n", i, M[3][0], M[3][1], M[3][2], M[0][0], M[0][1], M[0][2], M[3][3]);
+                }
+        }
+    }
+
+    // ---------------------------------------------------------------- frame constants
+    CameraState cam = evalCamera(shot, t);
+    if (shot.ocean.enabled) {  // keep a low camera riding above the swell instead of dipping under it
+        float h = sampleOceanHeight(cam.pos.x, cam.pos.z);
+        float minY = h + 1.6f;
+        if (cam.pos.y < minY) {
+            cam.target.y += (minY - cam.pos.y) * 0.6f;
+            cam.pos.y = minY;
+        }
+    }
+    glm::mat4 view = glm::lookAt(cam.pos, cam.target, glm::vec3(0, 1, 0));
+    glm::mat4 proj = glm::perspective(glm::radians(cam.fov), (float)W / (float)H, 0.1f, 3000.f);
+    proj[1][1] *= -1.f;
+    glm::mat4 vpm = proj * view;
+    if (first) prevViewProj = vpm;
+
+    const LightingDesc& L = shot.lighting;
+    glm::vec3 keyDir = L.rim ? L.rimDir : L.sunDir;   // shadows follow the key light (rim backlight when present)
+    glm::vec3 up = std::fabs(keyDir.y) > 0.95f ? glm::vec3(0, 0, 1) : glm::vec3(0, 1, 0);
+    // ---- cascaded shadow maps: 3 cascades, practical split scheme, bounding-sphere fit + texel snapping
+    const float nearP = 0.1f, tanH = std::tan(glm::radians(cam.fov) * 0.5f), aspect = (float)W / (float)H;
+    const uint32_t tilesPerRow = 2, tile = (uint32_t)scene.shadowMapSize / tilesPerRow;
+    glm::vec3 fwd = glm::normalize(cam.target - cam.pos);
+    glm::vec3 right = glm::normalize(glm::cross(fwd, glm::vec3(0, 1, 0))), camUp = glm::cross(right, fwd);
+    float splits[CSM_CASCADES + 1];
+    splits[0] = nearP;
+    for (int i = 1; i <= CSM_CASCADES; ++i) {
+        float f = (float)i / CSM_CASCADES;
+        splits[i] = CSM_LAMBDA * nearP * std::pow(CSM_MAX_DIST / nearP, f) + (1.f - CSM_LAMBDA) * (nearP + (CSM_MAX_DIST - nearP) * f);
+    }
+    auto fitCascade = [&](float d0, float d1, uint32_t res) {
+        glm::vec3 c[8];
+        int k = 0;
+        for (float d : {d0, d1})
+            for (int sy : {-1, 1})
+                for (int sx : {-1, 1})
+                    c[k++] = cam.pos + fwd * d + right * (sx * d * tanH * aspect) + camUp * (sy * d * tanH);
+        glm::vec3 center(0.f);
+        for (auto& p : c) center += p / 8.f;
+        float r = 0.f;
+        for (auto& p : c) r = std::max(r, glm::length(p - center));
+        r = std::ceil(r * 8.f) / 8.f;                       // fixed size per slice: no shimmering
+        glm::mat4 lview = glm::lookAt(center + keyDir * (r + 500.f), center, up);
+        float texel = 2.f * r / (float)res;
+        glm::vec4 o = lview * glm::vec4(center, 1.f);
+        lview = glm::translate(glm::mat4(1), glm::vec3(-std::fmod(o.x, texel), -std::fmod(o.y, texel), 0.f)) * lview;
+        return glm::ortho(-r, r, -r, r, 1.f, 2.f * r + 1000.f) * lview;
+    };
+    glm::mat4 csm[CSM_CASCADES];
+    for (int i = 0; i < CSM_CASCADES; ++i) csm[i] = fitCascade(splits[i], splits[i + 1], tile);
+    glm::mat4 lvp = fitCascade(nearP, CSM_MAX_DIST, tile);   // union of all cascades: meshlet shadow culling
+
+    FrameUBO u{};
+    u.viewProj = vpm;
+    u.prevViewProj = prevViewProj;
+    u.invViewProj = glm::inverse(vpm);
+    u.lightViewProj = lvp;
+    float flash = lightningFlash(L, t) * L.lightningIntensity * 0.15f;
+    u.camPos = glm::vec4(cam.pos, tg);
+    u.sunDir = glm::vec4(L.sunDir, L.sunIntensity);
+    u.sunColor = glm::vec4(L.sunColor, flash);
+    u.hdriParams = glm::vec4(L.hdriRotation, L.hdriIntensity, ibl.enabled ? 1.f : 0.f, (float)ibl.prefilterMips);
+    u.rimDir = glm::vec4(L.rimDir, L.rim ? L.rimIntensity : 0.f);
+    u.rimColor = glm::vec4(L.rimColor, ibl.range);
+    u.keyDir = glm::vec4(keyDir, 0.f);
+    u.postParams = glm::vec4(scene.vignette, scene.grain, (float)BLOOM_LEVELS, 0.f);
+    for (int i = 0; i < CSM_CASCADES; ++i) u.csm[i] = csm[i];
+    u.csmSplits = glm::vec4(splits[1], splits[2], splits[3], CSM_MAX_DIST);
+    u.csmParams = glm::vec4((float)tilesPerRow, (float)tile, 0.1f, 0.f);
+    u.skyZenith = glm::vec4(L.skyZenith, L.cloudiness);
+    u.skyHorizon = glm::vec4(L.skyHorizon, L.rain);
+    u.fogColor = glm::vec4(L.fogColor, L.fogDensity);
+    u.fogParams = glm::vec4(L.fogFalloff, L.exposure, L.bloomStrength, L.bloomThreshold);
+    u.screen = glm::vec4((float)W, (float)H, 1.f / W, 1.f / H);
+    u.oceanParams = glm::vec4(shot.ocean.patchSize, shot.ocean.enabled ? 1.f : 0.f, shot.ocean.foam, shot.ocean.choppiness);
+    u.oceanDeep = glm::vec4(shot.ocean.deep, shot.ocean.amplitude);
+    u.oceanSSS = glm::vec4(shot.ocean.sss, 0.f);
+    {
+        std::vector<const VolumeDesc*> vols;
+        for (auto& v : shot.volumes)
+            if (t >= v.startTime && (v.kind != 0 || loadedVolume == v.grid) && !(v.kind == 1 && smoke.enabled()))
+                vols.push_back(&v);
+        std::sort(vols.begin(), vols.end(), [&](const VolumeDesc* a, const VolumeDesc* b) {
+            return glm::length((a->bmin + a->bmax) * 0.5f - cam.pos) > glm::length((b->bmin + b->bmax) * 0.5f - cam.pos);
+        });
+        if (vols.size() > (size_t)MAX_VOLUMES) vols.erase(vols.begin(), vols.end() - MAX_VOLUMES);  // keep nearest
+        for (size_t i = 0; i < vols.size(); ++i) {
+            const VolumeDesc& V = *vols[i];
+            u.volA[i] = glm::vec4(V.bmin, V.density);
+            u.volB[i] = glm::vec4(V.bmax, (float)V.kind);
+            u.volC[i] = glm::vec4(V.albedo, V.emissionStrength);
+            u.volD[i] = glm::vec4(V.emission, t - V.startTime);
+            u.volE[i] = glm::vec4(V.seed, V.riseSpeed, 0, 0);
+        }
+        u.counts.z = (int)vols.size();
+    }
+    u.mbParams = glm::vec4(shot.mbStrength, (float)shot.mbSamples, shot.motionBlur && !first ? 1.f : 0.f, dt);
+    int nl = 0;
+    for (size_t i = 0; i < L.lights.size() && nl < MAX_LIGHTS; ++i) {
+        const PointLight& p = L.lights[i];
+        if (t < p.startTime) continue;
+        float k = 1.f + p.flicker * (std::sin(tg * 17.3f + i * 3.1f) * 0.5f + std::sin(tg * 31.7f + i) * 0.35f +
+                                     std::sin(tg * 7.1f + i * 1.7f) * 0.4f);
+        if (p.decay > 0.f) {
+            k = std::exp(-(t - p.startTime) * p.decay) * (1.f + p.flicker * std::sin(tg * 43.f + i));
+            if (k < 0.01f) continue;
+        } else if (p.startTime > 0.f) k *= 1.f + 3.f * std::exp(-(t - p.startTime) * 4.f);
+        if (p.beacon) k *= 0.85f + 0.15f * std::sin(tg * 2.0f);
+        u.lightPos[nl] = glm::vec4(p.pos, p.radius);
+        u.lightColor[nl] = glm::vec4(p.color * p.intensity * std::max(k, 0.f), p.beacon ? 1.f : 0.f);
+        ++nl;
+    }
+    u.counts.x = nl;
+    {   // ships on the water drive hull foam + a Kelvin wake in the ocean shader
+        auto* inst = (InstanceGPU*)instances.mapped;
+        int nw = 0;
+        for (auto& r : draws) {
+            if (!r.desc->floatOnOcean || t < r.desc->visibleFrom || t >= r.desc->visibleUntil ||
+                glm::length(r.desc->velocity) < 0.1f)
+                continue;
+            const GpuMesh& m = meshes.at(r.desc->mesh);
+            glm::vec3 ext = m.bmax - m.bmin;
+            if (ext.z < 15.f) continue;
+            for (size_t i = 0; i < r.base.size() && nw < MAX_WAKES; ++i) {
+                const glm::mat4& M = inst[r.firstInstance + i].model;
+                glm::vec3 p = glm::vec3(M * glm::vec4((m.bmin.x + m.bmax.x) * 0.5f, 0.f, (m.bmin.z + m.bmax.z) * 0.5f, 1.f));
+                glm::vec3 h = glm::vec3(M * glm::vec4(0, 0, 1, 0));
+                glm::vec2 hd = glm::normalize(glm::vec2(h.x, h.z));
+                float s = glm::length(glm::vec3(M[2]));
+                // wake strength and length follow the ship's actual speed through the water
+                u.wakeA[nw] = glm::vec4(p.x, p.z, hd.x, hd.y);
+                u.wakeB[nw] = glm::vec4(ext.z * 0.5f * s, ext.x * 0.5f * s * 0.62f, glm::length(r.desc->velocity), 0.f);
+                ++nw;
+            }
+        }
+        u.wakeCount = glm::ivec4(nw, 0, 0, 0);
+    }
+    u.counts.y = frame;
+    std::memcpy(ubo.mapped, &u, sizeof(u));
+    smoke.update(shot, t, cam.pos);
+
+    // ---------------------------------------------------------------- record frame
+    VkCommandBuffer cb = vk.beginOneShot();
+    if (false) {   // former GPU debris integrator (debris.comp), superseded by Jolt Physics
+        struct {
+            float dt, t, start, gravity, patch, oceanOn;
+            uint32_t count, offset;
+        } pc{dt, t, shot.debris.startTime, shot.debris.gravity, shot.ocean.patchSize, shot.ocean.enabled ? 1.f : 0.f,
+             (uint32_t)shot.debris.count, debrisOffset};
+        debris.bind(cb);
+        vkCmdPushConstants(cb, debris.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, 32, &pc);
+        vkCmdDispatch(cb, groups((uint32_t)shot.debris.count, 64), 1, 1);
+        fullBarrier(cb);
+    }
+
+    // ---------------------------------------------------------------- meshlet culling + LOD (compute)
+    const float tanHalf = std::tan(glm::radians(cam.fov) * 0.5f);
+    if (!heroes.empty()) {
+        vkCmdFillBuffer(cb, cullStats.buffer, 0, VK_WHOLE_SIZE, 0);
+        VkCore::memoryBarrier(cb, VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                              VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT);
+        struct CullPC {
+            glm::mat4 viewProj;
+            glm::vec4 camPos, params;
+            glm::uvec4 ids;
+            glm::vec4 meshSphere;
+        };
+        vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, clusterCull.pipeline);
+        for (auto& h : heroes) {
+            if (!h.meshlet) continue;
+            uint32_t total = h.gpu.slots * h.instanceCount;
+            for (int pass = 0; pass < 2; ++pass) {
+                CullPC pc{pass == 0 ? vpm : lvp, glm::vec4(cam.pos, pass == 0 ? 1.f : 0.f),
+                          glm::vec4((float)H / (2.f * tanHalf), scene.lodErrorPixels, (float)h.gpu.slots, (float)h.instanceCount),
+                          glm::uvec4(h.instanceBase, (uint32_t)h.gpu.cpu.tiers.size(), pass == 0 ? 0u : 16u, 0u),
+                          h.gpu.cpu.sphere};
+                VkDescriptorSet set = clusterCull.sets[pass == 0 ? h.cullSetCamera : h.cullSetShadow];
+                vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, clusterCull.layout, 0, 1, &set, 0, nullptr);
+                vkCmdPushConstants(cb, clusterCull.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
+                vkCmdDispatch(cb, groups(total, 64), 1, 1);
+            }
+        }
+        VkCore::memoryBarrier(cb, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_WRITE_BIT,
+                              VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT | VK_PIPELINE_STAGE_2_HOST_BIT,
+                              VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT | VK_ACCESS_2_HOST_READ_BIT);
+    }
+
+    auto drawScene = [&](bool shadowPass) {
+        VkDescriptorSet sets[3] = {frameSet, VK_NULL_HANDLE, instanceSet};
+        VkDeviceSize zero = 0;
+        auto bindMaterial = [&](const std::string& material) {
+            auto it = materialSets.find(material);
+            VkDescriptorSet ms = it != materialSets.end() ? it->second : materialSets.begin()->second;
+            vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, gfxLayout, 1, 1, &ms, 0, nullptr);
+            auto mi = scene.materials.find(material);
+            glm::vec4 pc[2] = {glm::vec4(mi != scene.materials.end() ? mi->second.tint : glm::vec3(1), 0.f),
+                               glm::vec4(mi != scene.materials.end() ? mi->second.emissive : glm::vec3(0), 0.f)};
+            vkCmdPushConstants(cb, gfxLayout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, 32, pc);
+        };
+        auto drawMesh = [&](const GpuMesh& m, const std::string& material, uint32_t first, uint32_t count) {
+            if (!count) return;
+            vkCmdBindVertexBuffers(cb, 0, 1, &m.vbo.buffer, &zero);
+            vkCmdBindIndexBuffer(cb, m.ibo.buffer, 0, VK_INDEX_TYPE_UINT32);
+            if (shadowPass || m.parts.empty()) {
+                if (!shadowPass) bindMaterial(material);
+                vkCmdDrawIndexed(cb, m.indexCount, count, 0, 0, first);
+                return;
+            }
+            // .glb: one draw per glTF material, material key "<material>#<part>"
+            for (size_t p = 0; p < m.parts.size(); ++p) {
+                std::string key = material + "#" + std::to_string(p);
+                bindMaterial(scene.materials.count(key) ? key : material);
+                vkCmdDrawIndexed(cb, m.parts[p].indexCount, count, m.parts[p].firstIndex, 0, first);
+            }
+        };
+        vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, shadowPass ? shadowPipe : gbufferPipe);
+        sets[1] = materialSets.empty() ? oceanSet : materialSets.begin()->second;
+        vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, gfxLayout, 0, 3, sets, 0, nullptr);
+        for (auto& r : draws) {
+            if (t < r.desc->visibleFrom || t >= r.desc->visibleUntil) continue;
+            drawMesh(meshes.at(r.desc->mesh), r.desc->material, r.firstInstance, (uint32_t)r.base.size());
+        }
+        if (shot.debris.enabled && meshes.count(shot.debris.mesh))
+            drawMesh(meshes.at(shot.debris.mesh), shot.debris.material, debrisOffset, (uint32_t)shot.debris.count);
+        // hero meshes: GPU-culled meshlet LOD through vkCmdDrawIndexedIndirect (plain mesh when small)
+        for (auto& h : heroes) {
+            if (!h.meshlet) {
+                drawMesh(h.plain, h.desc->material, h.instanceBase, h.instanceCount);
+                continue;
+            }
+            vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, shadowPass ? shadowPipe : meshletPipe);
+            if (!shadowPass) {
+                auto it = materialSets.find(h.desc->material);
+                VkDescriptorSet ms = it != materialSets.end() ? it->second : materialSets.begin()->second;
+                vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, gfxLayout, 1, 1, &ms, 0, nullptr);
+                auto mi = scene.materials.find(h.desc->material);
+                glm::vec4 pc[2] = {glm::vec4((mi != scene.materials.end() ? mi->second.tint : glm::vec3(1)) * h.desc->tint, 0.f),
+                                   glm::vec4(mi != scene.materials.end() ? mi->second.emissive : glm::vec3(0), 0.f)};
+                vkCmdPushConstants(cb, gfxLayout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, 32, pc);
+            }
+            vkCmdBindVertexBuffers(cb, 0, 1, &h.gpu.vbo.buffer, &zero);
+            vkCmdBindIndexBuffer(cb, h.gpu.ibo.buffer, 0, VK_INDEX_TYPE_UINT32);
+            vkCmdDrawIndexedIndirect(cb, (shadowPass ? h.drawsShadow : h.drawsCamera).buffer, 0, h.gpu.slots * h.instanceCount,
+                                     sizeof(VkDrawIndexedIndirectCommand));
+        }
+        if (!shadowPass && shot.ocean.enabled) {
+            vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, oceanPipe);
+            vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, gfxLayout, 1, 1, &oceanSet, 0, nullptr);
+            vkCmdBindVertexBuffers(cb, 0, 1, &oceanGrid.vbo.buffer, &zero);
+            vkCmdBindIndexBuffer(cb, oceanGrid.ibo.buffer, 0, VK_INDEX_TYPE_UINT32);
+            vkCmdDrawIndexed(cb, oceanGrid.indexCount, 1, 0, 0, 0);
+        }
+        // octahedral impostors last: their pipeline layout differs, so set 0 is rebound here
+        if (!impostors.empty()) {
+            vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, shadowPass ? impostorShadowPipe : impostorPipe);
+            vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, impostorLayout, 0, 1, &frameSet, 0, nullptr);
+            impostors.record(cb, impostorLayout, shadowPass, 2.f * tanHalf / (float)H);
+        }
+    };
+
+    // cascaded shadow atlas: each cascade renders into its own tile; the shadow shaders read F.lightViewProj, which
+    // is switched to the cascade's matrix with an in-stream buffer update between the tiles
+    for (int c = 0; c < CSM_CASCADES; ++c) {
+        VkCore::memoryBarrier(cb, VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+                              VK_ACCESS_2_UNIFORM_READ_BIT, VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
+        vkCmdUpdateBuffer(cb, ubo.buffer, offsetof(FrameUBO, lightViewProj), sizeof(glm::mat4), &csm[c]);
+        VkCore::memoryBarrier(cb, VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                              VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+                              VK_ACCESS_2_UNIFORM_READ_BIT);
+        VkRenderingAttachmentInfo da{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
+        da.imageView = shadowMap.view;
+        da.imageLayout = VK_IMAGE_LAYOUT_GENERAL;
+        da.loadOp = c == 0 ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_LOAD;
+        da.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+        da.clearValue.depthStencil = {1.f, 0};
+        VkRenderingInfo ri{VK_STRUCTURE_TYPE_RENDERING_INFO};
+        ri.renderArea = {{0, 0}, {shadowMap.extent.width, shadowMap.extent.height}};
+        ri.layerCount = 1;
+        ri.pDepthAttachment = &da;
+        vkCmdBeginRendering(cb, &ri);
+        int32_t tx = (int32_t)((c % tilesPerRow) * tile), ty = (int32_t)((c / tilesPerRow) * tile);
+        VkViewport vp{(float)tx, (float)ty, (float)tile, (float)tile, 0, 1};
+        VkRect2D sc{{tx, ty}, {tile, tile}};
+        vkCmdSetViewport(cb, 0, 1, &vp);
+        vkCmdSetScissor(cb, 0, 1, &sc);
+        drawScene(true);
+        vkCmdEndRendering(cb);
+        VkCore::memoryBarrier(cb, VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT, VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+                              VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT, VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT |
+                              VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT);
+    }
+    // G-buffer
+    {
+        VkRenderingAttachmentInfo ca[4]{};
+        Image* targets[4] = {&gAlbedo, &gNormal, &gEmissive, &gMotion};
+        for (int i = 0; i < 4; ++i) {
+            ca[i] = {VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
+            ca[i].imageView = targets[i]->view;
+            ca[i].imageLayout = VK_IMAGE_LAYOUT_GENERAL;
+            ca[i].loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+            ca[i].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+        }
+        VkRenderingAttachmentInfo da{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
+        da.imageView = gDepth.view;
+        da.imageLayout = VK_IMAGE_LAYOUT_GENERAL;
+        da.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+        da.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+        da.clearValue.depthStencil = {1.f, 0};
+        VkRenderingInfo ri{VK_STRUCTURE_TYPE_RENDERING_INFO};
+        ri.renderArea = {{0, 0}, {W, H}};
+        ri.layerCount = 1;
+        ri.colorAttachmentCount = 4;
+        ri.pColorAttachments = ca;
+        ri.pDepthAttachment = &da;
+        fullBarrier(cb);
+        vkCmdBeginRendering(cb, &ri);
+        VkViewport vp{0, 0, (float)W, (float)H, 0, 1};
+        VkRect2D sc{{0, 0}, {W, H}};
+        vkCmdSetViewport(cb, 0, 1, &vp);
+        vkCmdSetScissor(cb, 0, 1, &sc);
+        drawScene(false);
+        vkCmdEndRendering(cb);
+    }
+    fullBarrier(cb);
+    lighting.bind(cb);
+    vkCmdDispatch(cb, groups(W, 8), groups(H, 8), 1);
+    fullBarrier(cb);
+    if (u.counts.z > 0) {
+        volume.bind(cb);
+        vkCmdDispatch(cb, groups(W, 8), groups(H, 8), 1);
+        fullBarrier(cb);
+    }
+    smoke.record(cb);
+    fullBarrier(cb);
+    mbTile.bind(cb);
+    vkCmdDispatch(cb, groups(W, 16), groups(H, 16), 1);
+    fullBarrier(cb);
+    mbGather.bind(cb);
+    vkCmdDispatch(cb, groups(W, 8), groups(H, 8), 1);
+    fullBarrier(cb);
+
+#ifdef ENGINE_WITH_OIDN
+    if (opt.denoise) {
+        VkBufferImageCopy c{};
+        c.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        c.imageExtent = {W, H, 1};
+        vkCmdCopyImageToBuffer(cb, hdrB.image, VK_IMAGE_LAYOUT_GENERAL, hdrReadback.buffer, 1, &c);
+        VkCore::memoryBarrier(cb, VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_2_HOST_BIT,
+                              VK_ACCESS_2_HOST_READ_BIT);
+        vk.endOneShot(cb);
+        static OIDNDevice dev = [] { OIDNDevice d = oidnNewDevice(OIDN_DEVICE_TYPE_DEFAULT); oidnCommitDevice(d); return d; }();
+        std::vector<float> rgb((size_t)W * H * 3);
+        const uint16_t* hp = (const uint16_t*)hdrReadback.mapped;
+        for (size_t i = 0; i < (size_t)W * H; ++i)
+            for (int k = 0; k < 3; ++k) rgb[i * 3 + k] = halfToFloat(hp[i * 4 + k]);
+        OIDNBuffer buf = oidnNewBuffer(dev, rgb.size() * 4);
+        std::memcpy(oidnGetBufferData(buf), rgb.data(), rgb.size() * 4);
+        OIDNFilter flt = oidnNewFilter(dev, "RT");
+        oidnSetFilterImage(flt, "color", buf, OIDN_FORMAT_FLOAT3, W, H, 0, 0, 0);
+        oidnSetFilterImage(flt, "output", buf, OIDN_FORMAT_FLOAT3, W, H, 0, 0, 0);
+        oidnSetFilterBool(flt, "hdr", true);
+        oidnCommitFilter(flt);
+        oidnExecuteFilter(flt);
+        const char* err;
+        if (oidnGetDeviceError(dev, &err) != OIDN_ERROR_NONE) std::fprintf(stderr, "[oidn] %s\n", err);
+        std::memcpy(rgb.data(), oidnGetBufferData(buf), rgb.size() * 4);
+        oidnReleaseFilter(flt);
+        oidnReleaseBuffer(buf);
+        uint16_t* wp = (uint16_t*)hdrReadback.mapped;
+        for (size_t i = 0; i < (size_t)W * H; ++i) {
+            for (int k = 0; k < 3; ++k) wp[i * 4 + k] = floatToHalf(rgb[i * 3 + k]);
+            wp[i * 4 + 3] = floatToHalf(1.f);
+        }
+        cb = vk.beginOneShot();
+        vkCmdCopyBufferToImage(cb, hdrReadback.buffer, hdrB.image, VK_IMAGE_LAYOUT_GENERAL, 1, &c);
+        fullBarrier(cb);
+    }
+#else
+    (void)floatToHalf;
+#endif
+
+    for (int i = 0; i < BLOOM_LEVELS; ++i) {
+        glm::vec4 pc(i == 0 ? 1.f : 0.f, 0.f, 0.f, 0.f);
+        bloomDown.bind(cb, (size_t)i);
+        vkCmdPushConstants(cb, bloomDown.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, 16, &pc);
+        vkCmdDispatch(cb, groups(bloomMip[i].extent.width, 8), groups(bloomMip[i].extent.height, 8), 1);
+        fullBarrier(cb);
+    }
+    for (int i = BLOOM_LEVELS - 2; i >= 0; --i) {
+        bloomBlur.bind(cb, (size_t)i);
+        vkCmdDispatch(cb, groups(bloomMip[i].extent.width, 8), groups(bloomMip[i].extent.height, 8), 1);
+        fullBarrier(cb);
+    }
+    composite.bind(cb);
+    vkCmdDispatch(cb, groups(W, 8), groups(H, 8), 1);
+    fullBarrier(cb);
+    VkBufferImageCopy c{};
+    c.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    c.imageExtent = {W, H, 1};
+    vkCmdCopyImageToBuffer(cb, ldr.image, VK_IMAGE_LAYOUT_GENERAL, ldrReadback.buffer, 1, &c);
+    VkCore::memoryBarrier(cb, VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_2_HOST_BIT,
+                          VK_ACCESS_2_HOST_READ_BIT);
+    vk.endOneShot(cb);
+    prevViewProj = vpm;
+    if (!heroes.empty() || !impostors.empty()) {
+        FrameCullStats fs_{};
+        fs_.frame = frame;
+        if (!heroes.empty()) {
+            const uint32_t* st = (const uint32_t*)cullStats.mapped;
+            for (uint32_t t = 0; t < MESHLET_TIERS; ++t) {
+                fs_.meshlets[t] = st[t * 2];
+                fs_.triangles[t] = st[t * 2 + 1];
+                fs_.shadowMeshlets[t] = st[16 + t * 2];
+            }
+        }
+        fs_.impostorsVisible = impostors.countVisible(vpm);
+        fs_.impostorsTotal = impostors.totalInstances();
+        stats.push_back(fs_);
+    }
+}
+
+void Renderer::writeFrame(int frame) {
+    if (pendingWrite.valid()) pendingWrite.wait();
+    std::memcpy(pixels.data(), ldrReadback.mapped, pixels.size());
+    char name[64];
+    std::snprintf(name, sizeof(name), "frame_%05d.png", frame);
+    std::string path = (fs::path(opt.outDir) / name).string();
+    uint32_t w = W, h = H;
+    pendingWrite = std::async(std::launch::async, [this, path, w, h] {
+        stbi_write_png_compression_level = 3;
+        if (!stbi_write_png(path.c_str(), (int)w, (int)h, 4, pixels.data(), (int)w * 4))
+            std::fprintf(stderr, "[engine] failed to write %s\n", path.c_str());
+    });
+}

@@ -1,0 +1,8 @@
+engine_core/build/
+output/
+assets/meshes/
+assets/textures/
+assets/volumes/
+assets/downloads/
+assets/.cache.json
+__pycache__/

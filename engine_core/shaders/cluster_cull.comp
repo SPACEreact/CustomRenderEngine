@@ -1,0 +1,74 @@
+#version 450
+// GPU meshlet culling + LOD selection. One thread per (instance, meshlet slot).
+//  1. LOD: the instance's projected screen-space error is evaluated per tier and the coarsest tier
+//     under the pixel threshold is used for the whole instance (no mixed tiers -> no cracks).
+//  2. Cull: meshlet bounding sphere vs the 6 frustum planes, then the normal cone (camera pass only).
+//  3. Emit: a VkDrawIndexedIndirectCommand per slot; culled / unused slots get instanceCount = 0.
+layout(local_size_x = 64) in;
+
+struct Meshlet { vec4 sphere; vec4 cone; vec4 apex; uvec4 range; };
+struct Instance { mat4 model; mat4 prevModel; };
+struct DrawCmd { uint indexCount; uint instanceCount; uint firstIndex; int vertexOffset; uint firstInstance; };
+
+layout(set = 0, binding = 0, std430) readonly buffer Meshlets { Meshlet meshlets[]; };
+layout(set = 0, binding = 1, std430) readonly buffer Tiers { vec4 tiers[]; };      // first, count, error, triangles
+layout(set = 0, binding = 2, std430) readonly buffer Instances { Instance inst[]; };
+layout(set = 0, binding = 3, std430) writeonly buffer Draws { DrawCmd cmds[]; };
+layout(set = 0, binding = 4, std430) buffer Stats { uint stats[]; };              // [statsBase + tier*2] meshlets, +1 tris
+
+layout(push_constant) uniform PC {
+    mat4 viewProj;       // frustum used for culling (camera or sun)
+    vec4 camPos;         // xyz: LOD reference (always the camera), w: 1 = cone culling on
+    vec4 params;         // x: pixel scale (H / (2 tan(fov/2))), y: error threshold px, z: slots per instance, w: instances
+    uvec4 ids;           // x: first instance in the instance buffer, y: tier count, z: stats base, w: mesh sphere index
+    vec4 meshSphere;     // object-space bounding sphere of the whole mesh
+} pc;
+
+bool sphereInFrustum(vec3 c, float r) {
+    mat4 m = transpose(pc.viewProj);   // rows of viewProj
+    vec4 planes[6] = vec4[6](m[3] + m[0], m[3] - m[0], m[3] + m[1], m[3] - m[1], m[2], m[3] - m[2]);
+    for (int i = 0; i < 6; ++i) {
+        float len = length(planes[i].xyz);
+        if (dot(planes[i].xyz, c) + planes[i].w < -r * len) return false;
+    }
+    return true;
+}
+
+void main() {
+    uint slots = uint(pc.params.z), instances = uint(pc.params.w);
+    uint gid = gl_GlobalInvocationID.x;
+    if (gid >= slots * instances) return;
+    uint instance = gid / slots, slot = gid % slots;
+    mat4 M = inst[pc.ids.x + instance].model;
+    float s = max(length(M[0].xyz), max(length(M[1].xyz), length(M[2].xyz)));
+
+    // --- 1. tier selection for the whole instance
+    vec3 wc = (M * vec4(pc.meshSphere.xyz, 1.0)).xyz;
+    float dist = max(length(wc - pc.camPos.xyz) - pc.meshSphere.w * s, 0.01);
+    uint tierCount = pc.ids.y, tier = 0;
+    for (int t = int(tierCount) - 1; t > 0; --t) {
+        float px = tiers[t].z * s / dist * pc.params.x;
+        if (px <= pc.params.y) { tier = uint(t); break; }
+    }
+
+    DrawCmd cmd = DrawCmd(0u, 0u, 0u, 0, pc.ids.x + instance);
+    uint count = uint(tiers[tier].y);
+    if (slot < count) {
+        Meshlet m = meshlets[uint(tiers[tier].x) + slot];
+        vec3 c = (M * vec4(m.sphere.xyz, 1.0)).xyz;
+        bool visible = sphereInFrustum(c, m.sphere.w * s);
+        if (visible && pc.camPos.w > 0.5 && m.cone.w < 1.0) {
+            vec3 apex = (M * vec4(m.apex.xyz, 1.0)).xyz;
+            vec3 axis = normalize(mat3(M) * m.cone.xyz);
+            if (dot(normalize(apex - pc.camPos.xyz), axis) >= m.cone.w) visible = false;
+        }
+        if (visible) {
+            cmd.indexCount = m.range.y;
+            cmd.instanceCount = 1u;
+            cmd.firstIndex = m.range.x;
+            atomicAdd(stats[pc.ids.z + tier * 2u], 1u);
+            atomicAdd(stats[pc.ids.z + tier * 2u + 1u], m.range.w);
+        }
+    }
+    cmds[gid] = cmd;
+}

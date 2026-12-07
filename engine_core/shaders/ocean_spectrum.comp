@@ -1,0 +1,27 @@
+#version 450
+// Tessendorf FFT ocean, step 1: evolve the Phillips spectrum h0(k) to time t and build the
+// frequency-domain height and horizontal-displacement fields.
+layout(local_size_x = 16, local_size_y = 16) in;
+layout(set = 0, binding = 0, std430) readonly buffer H0 { vec4 h0[]; };       // h0(k).xy, conj(h0(-k)).zw
+layout(set = 0, binding = 1, std430) writeonly buffer Fields { vec2 fld[]; }; // [3][N*N]: h, dx, dz
+layout(push_constant) uniform PC { float time; float patchSize; int N; int pad; } pc;
+
+vec2 cmul(vec2 a, vec2 b) { return vec2(a.x * b.x - a.y * b.y, a.x * b.y + a.y * b.x); }
+
+void main() {
+    ivec2 id = ivec2(gl_GlobalInvocationID.xy);
+    int N = pc.N;
+    if (id.x >= N || id.y >= N) return;
+    int idx = id.y * N + id.x;
+    vec2 k = 6.28318530718 * vec2(id - N / 2) / pc.patchSize;
+    float kl = max(length(k), 1e-5);
+    float w = sqrt(9.81 * kl);
+    float c = cos(w * pc.time), s = sin(w * pc.time);
+    vec4 h = h0[idx];
+    vec2 ht = cmul(h.xy, vec2(c, s)) + cmul(h.zw, vec2(c, -s));
+    vec2 dx = cmul(vec2(0.0, -k.x / kl), ht);
+    vec2 dz = cmul(vec2(0.0, -k.y / kl), ht);
+    fld[idx] = ht;
+    fld[N * N + idx] = dx;
+    fld[2 * N * N + idx] = dz;
+}

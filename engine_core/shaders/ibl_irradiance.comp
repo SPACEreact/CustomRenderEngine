@@ -1,0 +1,32 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "ibl_common.glsl"
+// Diffuse irradiance cube (cosine-weighted hemisphere integral of the HDRI sky).
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+layout(set = 0, binding = 0) uniform sampler2D hdri;
+layout(set = 0, binding = 1, rgba16f) uniform writeonly image2DArray outCube;
+layout(push_constant) uniform PC { vec4 p; } pc;   // rotation, range, source lod, -
+
+void main() {
+    ivec3 id = ivec3(gl_GlobalInvocationID);
+    int size = imageSize(outCube).x;
+    if (id.x >= size || id.y >= size) return;
+    vec3 N = cubeDir(id.z, (vec2(id.xy) + 0.5) / float(size));
+    vec3 up = abs(N.y) < 0.999 ? vec3(0, 1, 0) : vec3(1, 0, 0);
+    vec3 T = normalize(cross(up, N)), B = cross(N, T);
+    vec3 acc = vec3(0.0);
+    float w = 0.0;
+    const int NP = 48, NT = 16;
+    for (int i = 0; i < NP; ++i) {
+        float phi = 2.0 * IBL_PI * (float(i) + 0.5) / float(NP);
+        for (int j = 0; j < NT; ++j) {
+            float theta = 0.5 * IBL_PI * (float(j) + 0.5) / float(NT);
+            vec3 d = sin(theta) * (cos(phi) * T + sin(phi) * B) + cos(theta) * N;
+            vec3 c = decodeRGBM(textureLod(hdri, equirectUV(d, pc.p.x), pc.p.z), pc.p.y);
+            float s = cos(theta) * sin(theta);
+            acc += c * s;
+            w += s;
+        }
+    }
+    imageStore(outCube, id, vec4(acc / w, 1.0));   // = E / PI: multiply by albedo directly
+}

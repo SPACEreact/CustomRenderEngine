@@ -1,0 +1,54 @@
+#version 450
+// GPU debris simulation: rigid splinters thrown by an explosion (or adrift), with gravity, drag,
+// buoyancy against the FFT ocean surface and quaternion spin. Writes current + previous model
+// matrices straight into the instance buffer consumed by a single instanced draw call.
+layout(local_size_x = 64) in;
+struct Particle { vec4 pos; vec4 vel; vec4 rot; vec4 ang; };   // pos.w scale, vel.w start time, ang.w seed
+struct Instance { mat4 model; mat4 prevModel; };
+layout(set = 0, binding = 0, std430) buffer Particles { Particle P[]; };
+layout(set = 0, binding = 1, std430) buffer Instances { Instance inst[]; };
+layout(set = 0, binding = 2) uniform sampler2D dispTex;
+layout(push_constant) uniform PC {
+    float dt; float t; float startTime; float gravity;
+    float patchSize; float oceanOn; uint count; uint instOffset;
+} pc;
+
+vec4 qmul(vec4 a, vec4 b) { return vec4(a.w * b.xyz + b.w * a.xyz + cross(a.xyz, b.xyz), a.w * b.w - dot(a.xyz, b.xyz)); }
+mat3 qmat(vec4 q) {
+    float x = q.x, y = q.y, z = q.z, w = q.w;
+    return mat3(1 - 2 * (y * y + z * z), 2 * (x * y + w * z), 2 * (x * z - w * y),
+                2 * (x * y - w * z), 1 - 2 * (x * x + z * z), 2 * (y * z + w * x),
+                2 * (x * z + w * y), 2 * (y * z - w * x), 1 - 2 * (x * x + y * y));
+}
+float waterHeight(vec2 xz) { return pc.oceanOn > 0.5 ? textureLod(dispTex, xz / pc.patchSize, 0.0).y : 0.0; }
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= pc.count) return;
+    Particle p = P[i];
+    uint ii = pc.instOffset + i;
+    mat4 prev = inst[ii].model;
+    float dt = pc.dt;
+    bool alive = pc.t >= p.vel.w;
+    if (alive) {
+        p.vel.xyz += vec3(0.0, pc.gravity, 0.0) * dt;
+        p.vel.xyz *= exp(-0.12 * dt);
+        p.pos.xyz += p.vel.xyz * dt;
+        float wh = waterHeight(p.pos.xz);
+        if (p.pos.y < wh) {
+            float sub = wh - p.pos.y;
+            p.vel.y += min(sub, 1.0) * 30.0 * dt;
+            p.vel.xyz *= exp(-2.5 * dt);
+            p.ang.xyz *= exp(-1.5 * dt);
+            if (pc.oceanOn < 0.5 && p.pos.y < 0.0) { p.pos.y = 0.0; p.vel.y = abs(p.vel.y) * 0.3; p.vel.xz *= 0.7; }
+        }
+        vec4 dq = vec4(p.ang.xyz * 0.5 * dt, 0.0);
+        p.rot = normalize(p.rot + qmul(dq, p.rot));
+        P[i] = p;
+    }
+    float s = alive ? p.pos.w : 0.0;
+    mat3 R = qmat(p.rot) * s;
+    mat4 M = mat4(vec4(R[0], 0.0), vec4(R[1], 0.0), vec4(R[2], 0.0), vec4(p.pos.xyz, 1.0));
+    inst[ii].prevModel = (prev[3][3] == 0.0 || !alive) ? M : prev;
+    inst[ii].model = M;
+}
