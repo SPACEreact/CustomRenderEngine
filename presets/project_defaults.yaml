@@ -1,0 +1,20 @@
+# Persistent studio pipeline defaults for CustomRenderEngine.
+# Settings here apply automatically to every future video unless overridden by CLI flags or --config.
+render:
+  vram_limit: 3.0                # Peak VRAM ceiling in GB (strictly < 3.2 GB on Quadro P1000 WDDM)
+  workers: 1                     # 1, N, or "auto" (VRAM-governed parallel GPU workers)
+  writer_threads: 0              # 0 = auto (clamp(cpu_threads / 2, 2, 6))
+  readback_slots: 4              # HOST_CACHED staging ring slots (auto-clamped to 2 at 4K)
+  png_level: 3                   # PNG zlib compression 0..9 (1 = fast preview, 3 = balanced)
+  device: null                   # Optional explicit Vulkan GPU index
+  device_name: ""                # Optional GPU substring match (e.g. "Quadro P1000")
+  validation: false
+  fail_on_validation_error: false
+
+look:
+  preset: ""                     # Default look preset name/path ("" = scene/mood default)
+  overrides: []                  # Persistent list of "section.key=value" tweaks
+
+pipeline:
+  overlap_audio: true            # Synthesize soundtrack.wav concurrently with GPU rendering
+  cpu_asset_workers: 0           # 0 = auto for parallel CPU asset prep helpers

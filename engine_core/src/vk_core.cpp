@@ -1,19 +1,139 @@
 #include "vk_core.hpp"
 #include "VramTracker.hpp"
 
-#include <cstdio>
-#include <cstring>
 #include <algorithm>
+#include <cctype>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
 #include <fstream>
+
+namespace {
+std::string toLowerCopy(const std::string& s) {
+    std::string out = s;
+    for (char& c : out) c = (char)std::tolower((unsigned char)c);
+    return out;
+}
+
+const char* deviceTypeName(VkPhysicalDeviceType t) {
+    switch (t) {
+        case VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU: return "DISCRETE_GPU";
+        case VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU: return "INTEGRATED_GPU";
+        case VK_PHYSICAL_DEVICE_TYPE_VIRTUAL_GPU: return "VIRTUAL_GPU";
+        case VK_PHYSICAL_DEVICE_TYPE_CPU: return "CPU";
+        default: return "OTHER";
+    }
+}
+
+uint64_t deviceLocalHeapBytes(VkPhysicalDevice pd) {
+    VkPhysicalDeviceMemoryProperties mp{};
+    vkGetPhysicalDeviceMemoryProperties(pd, &mp);
+    uint64_t best = 0;
+    for (uint32_t h = 0; h < mp.memoryHeapCount; ++h)
+        if (mp.memoryHeaps[h].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) best = std::max(best, mp.memoryHeaps[h].size);
+    return best;
+}
+
+bool deviceSupportsExt(VkPhysicalDevice pd, const char* name) {
+    uint32_t ne = 0;
+    vkEnumerateDeviceExtensionProperties(pd, nullptr, &ne, nullptr);
+    std::vector<VkExtensionProperties> ep(ne);
+    vkEnumerateDeviceExtensionProperties(pd, nullptr, &ne, ep.data());
+    for (auto& e : ep)
+        if (!std::strcmp(e.extensionName, name)) return true;
+    return false;
+}
+
+uint64_t deviceLocalBudgetBytes(VkPhysicalDevice pd) {
+    if (!deviceSupportsExt(pd, VK_EXT_MEMORY_BUDGET_EXTENSION_NAME)) return 0;
+    VkPhysicalDeviceMemoryBudgetPropertiesEXT b{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT};
+    VkPhysicalDeviceMemoryProperties2 p{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2};
+    p.pNext = &b;
+    vkGetPhysicalDeviceMemoryProperties2(pd, &p);
+    uint64_t bestSize = 0, bestBudget = 0;
+    for (uint32_t h = 0; h < p.memoryProperties.memoryHeapCount; ++h) {
+        if ((p.memoryProperties.memoryHeaps[h].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) &&
+            p.memoryProperties.memoryHeaps[h].size > bestSize) {
+            bestSize = p.memoryProperties.memoryHeaps[h].size;
+            bestBudget = b.heapBudget[h];
+        }
+    }
+    return bestBudget;
+}
+
+int scorePhysicalDevice(VkPhysicalDevice pd, uint32_t idx, int forcedIndex, const std::string& nameFilterLower) {
+    VkPhysicalDeviceProperties p{};
+    vkGetPhysicalDeviceProperties(pd, &p);
+    if (p.apiVersion < VK_API_VERSION_1_3) return -1;
+    VkPhysicalDeviceVulkan13Features f13{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES};
+    VkPhysicalDeviceFeatures2 f2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
+    f2.pNext = &f13;
+    vkGetPhysicalDeviceFeatures2(pd, &f2);
+    if (!f13.dynamicRendering || !f13.synchronization2 || !f2.features.multiDrawIndirect ||
+        !f2.features.drawIndirectFirstInstance)
+        return -1;
+    int score = p.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU ? 400
+              : p.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU ? 300
+              : p.deviceType == VK_PHYSICAL_DEVICE_TYPE_VIRTUAL_GPU ? 200 : 100;
+    uint64_t vramGB = deviceLocalHeapBytes(pd) / (1024ull * 1024ull * 1024ull);
+    score += (int)std::min<uint64_t>(vramGB, 50ull);
+    if (forcedIndex == (int)idx) score += 10000;
+    if (!nameFilterLower.empty() && toLowerCopy(p.deviceName).find(nameFilterLower) != std::string::npos) score += 5000;
+    return score;
+}
+}  // namespace
 
 static VKAPI_ATTR VkBool32 VKAPI_CALL debugCb(VkDebugUtilsMessageSeverityFlagBitsEXT sev,
                                               VkDebugUtilsMessageTypeFlagsEXT,
-                                              const VkDebugUtilsMessengerCallbackDataEXT* data, void*) {
+                                              const VkDebugUtilsMessengerCallbackDataEXT* data, void* userData) {
+    auto* vk = static_cast<VkCore*>(userData);
+    if (vk) {
+        if (sev & VK_DEBUG_UTILS_MESSAGE_SEVERITY_ERROR_BIT_EXT) vk->validationErrors.fetch_add(1, std::memory_order_relaxed);
+        else if (sev & VK_DEBUG_UTILS_MESSAGE_SEVERITY_WARNING_BIT_EXT)
+            vk->validationWarnings.fetch_add(1, std::memory_order_relaxed);
+    }
     if (sev >= VK_DEBUG_UTILS_MESSAGE_SEVERITY_WARNING_BIT_EXT) std::fprintf(stderr, "[vk] %s\n", data->pMessage);
     return VK_FALSE;
 }
 
-void VkCore::init(bool validation, int deviceIndex) {
+void VkCore::listDevices() {
+    VkApplicationInfo app{VK_STRUCTURE_TYPE_APPLICATION_INFO};
+    app.pApplicationName = "engine_core";
+    app.pEngineName = "engine_core";
+    app.apiVersion = VK_API_VERSION_1_3;
+    VkInstanceCreateInfo ici{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
+    ici.pApplicationInfo = &app;
+    VkInstance inst = VK_NULL_HANDLE;
+    VK_CHECK(vkCreateInstance(&ici, nullptr, &inst));
+    uint32_t n = 0;
+    vkEnumeratePhysicalDevices(inst, &n, nullptr);
+    std::vector<VkPhysicalDevice> devs(n);
+    if (n) vkEnumeratePhysicalDevices(inst, &n, devs.data());
+    int best = -1, bestScore = -1;
+    for (uint32_t i = 0; i < n; ++i) {
+        int s = scorePhysicalDevice(devs[i], i, -1, "");
+        if (s > bestScore) { bestScore = s; best = (int)i; }
+    }
+    std::printf("[engine] Vulkan physical devices (%u found):\n", n);
+    for (uint32_t i = 0; i < n; ++i) {
+        VkPhysicalDeviceProperties p{};
+        vkGetPhysicalDeviceProperties(devs[i], &p);
+        double vramMB = deviceLocalHeapBytes(devs[i]) / 1048576.0;
+        double budgetMB = deviceLocalBudgetBytes(devs[i]) / 1048576.0;
+        int s = scorePhysicalDevice(devs[i], i, -1, "");
+        std::printf("  [%u]%s %-28s %-14s Vulkan %u.%u.%u  VRAM %.0f MB", i, (int)i == best ? "*" : " ",
+                    p.deviceName, deviceTypeName(p.deviceType), VK_API_VERSION_MAJOR(p.apiVersion),
+                    VK_API_VERSION_MINOR(p.apiVersion), VK_API_VERSION_PATCH(p.apiVersion), vramMB);
+        if (budgetMB > 0.0) std::printf(" (budget %.0f MB)", budgetMB);
+        if (s < 0) std::printf(" [incompatible]");
+        std::printf("\n");
+    }
+    vkDestroyInstance(inst, nullptr);
+}
+
+void VkCore::init(bool validation, int deviceIndex, const std::string& deviceNameFilter) {
+    validationErrors.store(0, std::memory_order_relaxed);
+    validationWarnings.store(0, std::memory_order_relaxed);
     VkApplicationInfo app{VK_STRUCTURE_TYPE_APPLICATION_INFO};
     app.pApplicationName = "engine_core";
     app.pEngineName = "engine_core";
@@ -42,6 +162,7 @@ void VkCore::init(bool validation, int deviceIndex) {
         dci.messageSeverity = VK_DEBUG_UTILS_MESSAGE_SEVERITY_WARNING_BIT_EXT | VK_DEBUG_UTILS_MESSAGE_SEVERITY_ERROR_BIT_EXT;
         dci.messageType = VK_DEBUG_UTILS_MESSAGE_TYPE_VALIDATION_BIT_EXT | VK_DEBUG_UTILS_MESSAGE_TYPE_PERFORMANCE_BIT_EXT;
         dci.pfnUserCallback = debugCb;
+        dci.pUserData = this;
         auto fn = (PFN_vkCreateDebugUtilsMessengerEXT)vkGetInstanceProcAddr(instance, "vkCreateDebugUtilsMessengerEXT");
         if (fn) fn(instance, &dci, nullptr, &messenger);
     }
@@ -51,23 +172,35 @@ void VkCore::init(bool validation, int deviceIndex) {
     if (!n) throw std::runtime_error("no Vulkan devices");
     std::vector<VkPhysicalDevice> devs(n);
     vkEnumeratePhysicalDevices(instance, &n, devs.data());
-    // prefer discrete > integrated > others (CPU last), unless an index was forced
+    std::string filter = deviceNameFilter;
+    if (filter.empty() && deviceIndex < 0)
+        if (const char* envGpu = std::getenv("ENGINE_GPU")) filter = envGpu;
+    std::string filterLower = toLowerCopy(filter);
+    // prefer discrete > integrated > virtual > CPU, tie-breaking by VRAM, unless forced by index/name
     int best = -1, bestScore = -1;
     for (uint32_t i = 0; i < n; ++i) {
-        VkPhysicalDeviceProperties p;
-        vkGetPhysicalDeviceProperties(devs[i], &p);
-        if (p.apiVersion < VK_API_VERSION_1_3) continue;
-        int score = p.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU ? 4
-                  : p.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU ? 3
-                  : p.deviceType == VK_PHYSICAL_DEVICE_TYPE_VIRTUAL_GPU ? 2 : 1;
-        if (deviceIndex == (int)i) score = 100;
+        int score = scorePhysicalDevice(devs[i], i, deviceIndex, filterLower);
         if (score > bestScore) { bestScore = score; best = (int)i; }
     }
-    if (best < 0) throw std::runtime_error("no Vulkan 1.3 capable device");
+    if (best < 0) throw std::runtime_error("no Vulkan 1.3 capable device with dynamicRendering + multiDrawIndirect");
+    if (deviceIndex >= 0 && best != deviceIndex)
+        std::fprintf(stderr, "[engine] warning: requested --device %d is unavailable or incompatible; using device %d\n",
+                     deviceIndex, best);
+    if (!filterLower.empty()) {
+        VkPhysicalDeviceProperties chosen{};
+        vkGetPhysicalDeviceProperties(devs[best], &chosen);
+        if (toLowerCopy(chosen.deviceName).find(filterLower) == std::string::npos)
+            std::fprintf(stderr, "[engine] warning: no compatible GPU matched '%s'; using %s\n", filter.c_str(),
+                         chosen.deviceName);
+    }
     phys = devs[best];
     vkGetPhysicalDeviceProperties(phys, &props);
-    std::printf("[engine] device: %s (Vulkan %u.%u)\n", props.deviceName, VK_API_VERSION_MAJOR(props.apiVersion),
-                VK_API_VERSION_MINOR(props.apiVersion));
+    double vramMB = deviceLocalHeapBytes(phys) / 1048576.0;
+    double budgetMB = deviceLocalBudgetBytes(phys) / 1048576.0;
+    std::printf("[engine] device [%d]: %s (Vulkan %u.%u, %.0f MB VRAM", best, props.deviceName,
+                VK_API_VERSION_MAJOR(props.apiVersion), VK_API_VERSION_MINOR(props.apiVersion), vramMB);
+    if (budgetMB > 0.0) std::printf(", %.0f MB budget", budgetMB);
+    std::printf(")\n");
 
     vkGetPhysicalDeviceQueueFamilyProperties(phys, &n, nullptr);
     std::vector<VkQueueFamilyProperties> qf(n);
@@ -86,39 +219,40 @@ void VkCore::init(bool validation, int deviceIndex) {
     // Device extensions: only VK_EXT_memory_budget (VRAM reporting). Ray tracing extensions are never
     // requested: everything runs on standard rasterization + compute.
     std::vector<const char*> devExts;
-    {
-        uint32_t ne = 0;
-        vkEnumerateDeviceExtensionProperties(phys, nullptr, &ne, nullptr);
-        std::vector<VkExtensionProperties> ep(ne);
-        vkEnumerateDeviceExtensionProperties(phys, nullptr, &ne, ep.data());
-        for (auto& e : ep)
-            if (!std::strcmp(e.extensionName, VK_EXT_MEMORY_BUDGET_EXTENSION_NAME)) hasMemoryBudget = true;
-        if (hasMemoryBudget) devExts.push_back(VK_EXT_MEMORY_BUDGET_EXTENSION_NAME);
-    }
+    hasMemoryBudget = deviceSupportsExt(phys, VK_EXT_MEMORY_BUDGET_EXTENSION_NAME);
+    if (hasMemoryBudget) devExts.push_back(VK_EXT_MEMORY_BUDGET_EXTENSION_NAME);
     for (const char* e : devExts) {
         if (std::strstr(e, "ray_tracing") || std::strstr(e, "acceleration_structure") || std::strstr(e, "ray_query"))
             throw std::runtime_error("ray tracing extensions are not allowed");
         enabledExtensions.push_back(e);
     }
 
+    VkPhysicalDeviceVulkan13Features avail13{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES};
+    VkPhysicalDeviceVulkan12Features avail12{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES};
+    avail12.pNext = &avail13;
+    VkPhysicalDeviceFeatures2 avail2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
+    avail2.pNext = &avail12;
+    vkGetPhysicalDeviceFeatures2(phys, &avail2);
+
     VkPhysicalDeviceVulkan13Features f13{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES};
     f13.dynamicRendering = VK_TRUE;
     f13.synchronization2 = VK_TRUE;
+    // Required by SPIR-V 1.6 / Vulkan 1.3 shaders using discard (OpDemoteToHelperInvocation)
+    f13.shaderDemoteToHelperInvocation = avail13.shaderDemoteToHelperInvocation;
+    hasDemoteToHelper = avail13.shaderDemoteToHelperInvocation == VK_TRUE;
     VkPhysicalDeviceVulkan12Features f12{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES};
     f12.pNext = &f13;
     VkPhysicalDeviceFeatures2 f2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
     f2.pNext = &f12;
-    f2.features.shaderStorageImageExtendedFormats = VK_TRUE;
-    VkPhysicalDeviceFeatures avail{};
-    vkGetPhysicalDeviceFeatures(phys, &avail);
-    f2.features.samplerAnisotropy = avail.samplerAnisotropy;
-    f2.features.shaderStorageImageExtendedFormats = avail.shaderStorageImageExtendedFormats;
-    if (!avail.multiDrawIndirect || !avail.drawIndirectFirstInstance)
+    f2.features.samplerAnisotropy = avail2.features.samplerAnisotropy;
+    hasAnisotropy = avail2.features.samplerAnisotropy == VK_TRUE;
+    f2.features.shaderStorageImageExtendedFormats = avail2.features.shaderStorageImageExtendedFormats;
+    if (!avail2.features.multiDrawIndirect || !avail2.features.drawIndirectFirstInstance)
         throw std::runtime_error("device lacks multiDrawIndirect / drawIndirectFirstInstance (needed for meshlet LOD)");
     f2.features.multiDrawIndirect = VK_TRUE;
     f2.features.drawIndirectFirstInstance = VK_TRUE;
-    f2.features.textureCompressionBC = avail.textureCompressionBC;
-    hasBC = avail.textureCompressionBC;
+    f2.features.textureCompressionBC = avail2.features.textureCompressionBC;
+    hasBC = avail2.features.textureCompressionBC == VK_TRUE;
     if (!hasBC) std::fprintf(stderr, "[engine] warning: device has no BC texture support; impostors disabled\n");
 
     VkDeviceCreateInfo dci{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};
@@ -140,10 +274,10 @@ void VkCore::init(bool validation, int deviceIndex) {
     VK_CHECK(vkCreateCommandPool(device, &cpi, nullptr, &cmdPool));
 
     VkDescriptorPoolSize sizes[] = {
-        {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 256}, {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1024},
-        {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 256}, {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 256}};
+        {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 512}, {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 2048},
+        {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 512}, {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 512}};
     VkDescriptorPoolCreateInfo dpi{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
-    dpi.maxSets = 512;
+    dpi.maxSets = 1024;
     dpi.poolSizeCount = 4;
     dpi.pPoolSizes = sizes;
     VK_CHECK(vkCreateDescriptorPool(device, &dpi, nullptr, &descPool));
@@ -163,15 +297,25 @@ void VkCore::destroy() {
     device = VK_NULL_HANDLE;
 }
 
-uint32_t VkCore::memoryType(uint32_t bits, VkMemoryPropertyFlags flags) const {
+uint32_t VkCore::findMemoryType(uint32_t bits, VkMemoryPropertyFlags flags, bool required) const {
     VkPhysicalDeviceMemoryProperties mp;
     vkGetPhysicalDeviceMemoryProperties(phys, &mp);
     for (uint32_t i = 0; i < mp.memoryTypeCount; ++i)
         if ((bits & (1u << i)) && (mp.memoryTypes[i].propertyFlags & flags) == flags) return i;
-    throw std::runtime_error("no suitable memory type");
+    if (required) throw std::runtime_error("no suitable memory type");
+    return UINT32_MAX;
+}
+
+uint32_t VkCore::memoryType(uint32_t bits, VkMemoryPropertyFlags flags) const {
+    return findMemoryType(bits, flags, true);
 }
 
 Buffer VkCore::createBuffer(VkDeviceSize size, VkBufferUsageFlags usage, bool hostVisible, const char* tag) {
+    return createBuffer(size, usage, hostVisible ? BufferMem::HostUpload : BufferMem::DeviceLocal, tag);
+}
+
+Buffer VkCore::createBuffer(VkDeviceSize size, VkBufferUsageFlags usage, BufferMem mem, const char* tag) {
+    const bool hostVisible = (mem != BufferMem::DeviceLocal);
     Buffer b;
     b.size = size;
     VkBufferCreateInfo bi{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
@@ -182,9 +326,20 @@ Buffer VkCore::createBuffer(VkDeviceSize size, VkBufferUsageFlags usage, bool ho
     vkGetBufferMemoryRequirements(device, b.buffer, &req);
     VkMemoryAllocateInfo ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
     ai.allocationSize = req.size;
-    ai.memoryTypeIndex = memoryType(req.memoryTypeBits, hostVisible
-                                                            ? VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT
-                                                            : VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+    if (mem == BufferMem::DeviceLocal) {
+        ai.memoryTypeIndex = memoryType(req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+    } else if (mem == BufferMem::HostReadback) {
+        uint32_t idx = findMemoryType(req.memoryTypeBits,
+                                      VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT |
+                                          VK_MEMORY_PROPERTY_HOST_CACHED_BIT,
+                                      false);
+        if (idx == UINT32_MAX)
+            idx = memoryType(req.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+        ai.memoryTypeIndex = idx;
+    } else {
+        ai.memoryTypeIndex = memoryType(req.memoryTypeBits,
+                                        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+    }
     VK_CHECK(VramTracker::get().allocate(device, &ai, &b.memory, hostVisible ? "host_visible" : tag));
     VK_CHECK(vkBindBufferMemory(device, b.buffer, b.memory, 0));
     if (hostVisible) VK_CHECK(vkMapMemory(device, b.memory, 0, VK_WHOLE_SIZE, 0, &b.mapped));
@@ -345,13 +500,20 @@ void VkCore::uploadImageLevels(Image& img, const std::vector<std::vector<uint8_t
     destroyBuffer(staging);
 }
 
-VkSampler VkCore::createSampler(VkFilter filter, VkSamplerAddressMode mode, bool compare, float maxLod) {
+VkSampler VkCore::createSampler(VkFilter filter, VkSamplerAddressMode mode, bool compare, float maxLod,
+                                VkSamplerAddressMode modeV) {
     VkSamplerCreateInfo si{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
     si.magFilter = si.minFilter = filter;
     si.mipmapMode = filter == VK_FILTER_LINEAR ? VK_SAMPLER_MIPMAP_MODE_LINEAR : VK_SAMPLER_MIPMAP_MODE_NEAREST;
-    si.addressModeU = si.addressModeV = si.addressModeW = mode;
+    si.addressModeU = mode;
+    si.addressModeV = (modeV == VK_SAMPLER_ADDRESS_MODE_MAX_ENUM) ? mode : modeV;
+    si.addressModeW = mode;
     si.maxLod = maxLod;
     si.borderColor = VK_BORDER_COLOR_FLOAT_OPAQUE_WHITE;
+    if (filter == VK_FILTER_LINEAR && !compare && hasAnisotropy) {
+        si.anisotropyEnable = VK_TRUE;
+        si.maxAnisotropy = std::min(8.f, props.limits.maxSamplerAnisotropy);
+    }
     if (compare) {
         si.compareEnable = VK_TRUE;
         si.compareOp = VK_COMPARE_OP_LESS_OR_EQUAL;
@@ -361,13 +523,54 @@ VkSampler VkCore::createSampler(VkFilter filter, VkSamplerAddressMode mode, bool
     return s;
 }
 
-VkCommandBuffer VkCore::beginOneShot() {
+VkCommandBuffer VkCore::allocateCommandBuffer() {
     VkCommandBufferAllocateInfo ai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
     ai.commandPool = cmdPool;
     ai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
     ai.commandBufferCount = 1;
-    VkCommandBuffer cb;
+    VkCommandBuffer cb = VK_NULL_HANDLE;
     VK_CHECK(vkAllocateCommandBuffers(device, &ai, &cb));
+    return cb;
+}
+
+void VkCore::freeCommandBuffer(VkCommandBuffer cb) {
+    if (cb) vkFreeCommandBuffers(device, cmdPool, 1, &cb);
+}
+
+VkFence VkCore::createFence(bool signaled) {
+    VkFenceCreateInfo fi{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+    if (signaled) fi.flags = VK_FENCE_CREATE_SIGNALED_BIT;
+    VkFence fence = VK_NULL_HANDLE;
+    VK_CHECK(vkCreateFence(device, &fi, nullptr, &fence));
+    return fence;
+}
+
+void VkCore::destroyFence(VkFence fence) {
+    if (fence) vkDestroyFence(device, fence, nullptr);
+}
+
+void VkCore::beginCommandBuffer(VkCommandBuffer cb, bool oneTime) {
+    VK_CHECK(vkResetCommandBuffer(cb, 0));
+    VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+    if (oneTime) bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    VK_CHECK(vkBeginCommandBuffer(cb, &bi));
+}
+
+void VkCore::submitWithFence(VkCommandBuffer cb, VkFence fence) {
+    VK_CHECK(vkEndCommandBuffer(cb));
+    VK_CHECK(vkResetFences(device, 1, &fence));
+    VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+    si.commandBufferCount = 1;
+    si.pCommandBuffers = &cb;
+    VK_CHECK(vkQueueSubmit(queue, 1, &si, fence));
+}
+
+void VkCore::waitFence(VkFence fence) {
+    VK_CHECK(vkWaitForFences(device, 1, &fence, VK_TRUE, UINT64_MAX));
+}
+
+VkCommandBuffer VkCore::beginOneShot() {
+    VkCommandBuffer cb = allocateCommandBuffer();
     VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
     bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
     VK_CHECK(vkBeginCommandBuffer(cb, &bi));

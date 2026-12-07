@@ -1,6 +1,7 @@
 // Offline deferred renderer: shadow -> G-buffer (instanced) -> compute lighting -> volumetrics ->
 // motion blur -> bloom -> ACES composite -> PNG frames. Ocean (FFT) and debris run as compute.
 #pragma once
+#include "FrameWriter.hpp"
 #include "Ibl.hpp"
 #include "ImpostorRenderer.hpp"
 #include "MeshletManager.hpp"
@@ -9,7 +10,6 @@
 #include "scene.hpp"
 #include "vk_core.hpp"
 
-#include <future>
 #include <map>
 #include <string>
 
@@ -58,6 +58,9 @@ struct RenderOptions {
     int firstFrame = 0, lastFrame = -1;
     float scale = 1.f;                // resolution scale for previews
     bool denoise = false;
+    int writerThreads = 0;            // 0 = auto (clamp(hw/2, 2, 6))
+    int readbackSlots = 4;            // HOST_CACHED ring buffer slots (auto-clamped to 2 at 4K)
+    int pngLevel = 3;                 // stbi_write_png_compression_level (0..9)
     std::string reportDir;            // vram_report.json / cull_stats.json (default: parent of frames dir)
 };
 
@@ -74,7 +77,10 @@ private:
     uint32_t W, H;
 
     // shared resources
-    Buffer ubo, instances, particles, ldrReadback, hdrReadback, oceanH0, oceanFields, oceanReadback;
+    Buffer ubo, instances, particles, hdrReadback, oceanH0, oceanFields, oceanReadback;
+    FrameWriter frameWriter;
+    VkCommandBuffer oceanCb = VK_NULL_HANDLE, simCb = VK_NULL_HANDLE;
+    VkFence oceanFence = VK_NULL_HANDLE, simFence = VK_NULL_HANDLE;
     VkSampler linearRepeat, linearClamp, nearestClamp, shadowSampler;
     Image texWhite, texFlatNormal, texDefaultORM, volumeTex, volumeDummy;
     Image gAlbedo, gNormal, gEmissive, gMotion, gDepth, shadowMap;
@@ -111,9 +117,7 @@ private:
     void loadGeometryScaling();
     void writeReports();
 
-    std::future<void> pendingWrite;
     glm::mat4 prevViewProj{1.f};
-    std::vector<uint8_t> pixels;
 
     void createTargets();
     void createPipelines();
@@ -127,9 +131,8 @@ private:
     void initOcean(const OceanDesc& o);
     void initDebris(const DebrisDesc& d, uint32_t offset);
     void loadVolume(const std::string& name);
-    void renderFrame(const ShotDesc& shot, int frame, std::vector<DrawRuntime>& draws, uint32_t debrisOffset);
+    void renderFrame(const ShotDesc& shot, int frame, std::vector<DrawRuntime>& draws, uint32_t debrisOffset, bool outputFrame);
     void floatOnOcean(const ShotDesc& shot, std::vector<DrawRuntime>& draws, float t);
     std::vector<HullCollider> hullColliders(const std::vector<DrawRuntime>& draws, float t) const;
     float sampleOceanHeight(float x, float z) const;
-    void writeFrame(int frame);
 };

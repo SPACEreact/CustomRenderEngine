@@ -2,6 +2,7 @@
 #pragma once
 #include <vulkan/vulkan.h>
 
+#include <atomic>
 #include <cstdint>
 #include <stdexcept>
 #include <string>
@@ -14,6 +15,12 @@
             throw std::runtime_error(std::string("Vulkan error ") + std::to_string(r_) +    \
                                      " at " __FILE__ ":" + std::to_string(__LINE__) + " " #x); \
     } while (0)
+
+enum class BufferMem {
+    DeviceLocal,
+    HostUpload,     // HOST_VISIBLE | HOST_COHERENT (CPU -> GPU writes)
+    HostReadback,   // HOST_VISIBLE | HOST_COHERENT | HOST_CACHED (fast GPU -> CPU reads)
+};
 
 struct Buffer {
     VkBuffer buffer = VK_NULL_HANDLE;
@@ -44,13 +51,18 @@ public:
     VkPhysicalDeviceProperties props{};
     VkDebugUtilsMessengerEXT messenger = VK_NULL_HANDLE;
     std::vector<std::string> enabledExtensions;   // device extensions actually enabled (logged + reported)
-    bool hasMemoryBudget = false, hasBC = false;
+    bool hasMemoryBudget = false, hasBC = false, hasAnisotropy = false, hasDemoteToHelper = false;
+    std::atomic<uint64_t> validationErrors{0};
+    std::atomic<uint64_t> validationWarnings{0};
 
-    void init(bool validation, int deviceIndex);
+    static void listDevices();
+    void init(bool validation, int deviceIndex, const std::string& deviceNameFilter = "");
     void destroy();
 
     uint32_t memoryType(uint32_t bits, VkMemoryPropertyFlags flags) const;
+    uint32_t findMemoryType(uint32_t bits, VkMemoryPropertyFlags flags, bool required = true) const;
     Buffer createBuffer(VkDeviceSize size, VkBufferUsageFlags usage, bool hostVisible, const char* tag = "buffers");
+    Buffer createBuffer(VkDeviceSize size, VkBufferUsageFlags usage, BufferMem mem, const char* tag = "buffers");
     void destroyBuffer(Buffer& b);
     void upload(Buffer& dst, const void* data, VkDeviceSize size, VkDeviceSize offset = 0);
 
@@ -60,7 +72,16 @@ public:
     void uploadImageLevels(Image& img, const std::vector<std::vector<uint8_t>>& levels, VkImageLayout finalLayout);
     void destroyImage(Image& img);
     void uploadImage(Image& img, const void* pixels, size_t bytes, VkImageLayout finalLayout);
-    VkSampler createSampler(VkFilter filter, VkSamplerAddressMode mode, bool compare = false, float maxLod = 0.f);
+    VkSampler createSampler(VkFilter filter, VkSamplerAddressMode mode, bool compare = false, float maxLod = 0.f,
+                            VkSamplerAddressMode modeV = VK_SAMPLER_ADDRESS_MODE_MAX_ENUM);
+
+    VkCommandBuffer allocateCommandBuffer();
+    void freeCommandBuffer(VkCommandBuffer cb);
+    VkFence createFence(bool signaled = false);
+    void destroyFence(VkFence fence);
+    void beginCommandBuffer(VkCommandBuffer cb, bool oneTime = true);
+    void submitWithFence(VkCommandBuffer cb, VkFence fence);
+    void waitFence(VkFence fence);
 
     VkCommandBuffer beginOneShot();
     void endOneShot(VkCommandBuffer cb);

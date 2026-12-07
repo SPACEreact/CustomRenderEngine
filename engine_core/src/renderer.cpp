@@ -8,7 +8,6 @@
 #include <glm/gtc/type_ptr.hpp>
 
 #include <stb_image.h>
-#include <stb_image_write.h>
 
 #ifdef ENGINE_WITH_OIDN
 #include <OpenImageDenoise/oidn.h>
@@ -109,8 +108,12 @@ Renderer::Renderer(VkCore& vk_, const SceneDesc& scene_, const RenderOptions& op
 }
 
 Renderer::~Renderer() {
-    if (pendingWrite.valid()) pendingWrite.wait();
+    frameWriter.destroy(vk);
     vkDeviceWaitIdle(vk.device);
+    vk.destroyFence(oceanFence);
+    vk.destroyFence(simFence);
+    vk.freeCommandBuffer(oceanCb);
+    vk.freeCommandBuffer(simCb);
     for (ComputePass* p : {&lighting, &volume, &mbTile, &mbGather, &bloomDown, &bloomBlur, &composite, &oceanSpectrum,
                            &oceanFFT, &oceanFinalize, &debris})
         p->destroy(vk);
@@ -140,7 +143,7 @@ Renderer::~Renderer() {
                      &gMotion, &gDepth, &shadowMap, &hdrA, &hdrB, &tileMax, &ldr, &oceanDisp, &oceanNormal, &rippleTex})
         vk.destroyImage(*i);
     for (auto& b : bloomMip) vk.destroyImage(b);
-    for (Buffer* b : {&ubo, &instances, &particles, &ldrReadback, &hdrReadback, &oceanH0, &oceanFields, &oceanReadback})
+    for (Buffer* b : {&ubo, &instances, &particles, &hdrReadback, &oceanH0, &oceanFields, &oceanReadback})
         vk.destroyBuffer(*b);
     for (VkSampler s : {linearRepeat, linearClamp, nearestClamp, shadowSampler}) vkDestroySampler(vk.device, s, nullptr);
 }
@@ -185,11 +188,19 @@ void Renderer::createTargets() {
     vk.endOneShot(cb);
 
     ubo = vk.createBuffer(sizeof(FrameUBO), VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, true);
-    ldrReadback = vk.createBuffer((VkDeviceSize)W * H * 4, VK_BUFFER_USAGE_TRANSFER_DST_BIT, true);
-    hdrReadback = vk.createBuffer((VkDeviceSize)W * H * 8, VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT, true);
+    frameWriter.init(vk, W, H, opt.readbackSlots, opt.writerThreads, opt.pngLevel);
+    oceanCb = vk.allocateCommandBuffer();
+    oceanFence = vk.createFence(false);
+    simCb = vk.allocateCommandBuffer();
+    simFence = vk.createFence(false);
+    if (opt.denoise)
+        hdrReadback = vk.createBuffer((VkDeviceSize)W * H * 8,
+                                      VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+                                      BufferMem::HostReadback, "host_visible");
     oceanH0 = vk.createBuffer((VkDeviceSize)N * N * 16, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, true);
     oceanFields = vk.createBuffer((VkDeviceSize)N * N * 8 * 3, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, false);
-    oceanReadback = vk.createBuffer((VkDeviceSize)N * N * 8, VK_BUFFER_USAGE_TRANSFER_DST_BIT, true);
+    oceanReadback = vk.createBuffer((VkDeviceSize)N * N * 8, VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                                    BufferMem::HostReadback, "host_visible");
 
     size_t maxInst = 1, maxParticles = 1;
     for (auto& s : scene.shots) {
@@ -223,7 +234,6 @@ void Renderer::createTargets() {
                                  VK_IMAGE_TYPE_3D);
     uint8_t z = 0;
     vk.uploadImage(volumeDummy, &z, 1, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
-    pixels.resize((size_t)W * H * 4);
 }
 
 Image& Renderer::texture(const std::string& path, bool srgb, Image& fallback) {
@@ -551,7 +561,8 @@ void Renderer::loadGeometryScaling() {
     }
     if (scene.heroMeshes.empty()) return;
     meshletPipe = createGraphicsPipeline("meshlet.vert.spv", "gbuffer.frag.spv", false, 2);
-    cullStats = vk.createBuffer(64 * sizeof(uint32_t), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, true);
+    cullStats = vk.createBuffer(64 * sizeof(uint32_t), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                                BufferMem::HostReadback, "host_visible");
     clusterCull.create(vk, d + "cluster_cull.comp.spv", {SB, SB, SB, SB, SB}, 128);
     auto* inst = (InstanceGPU*)instances.mapped;
     uint32_t base = heroInstanceBase;
@@ -598,7 +609,9 @@ void Renderer::writeReports() {
     fs::path dir = opt.reportDir.empty() ? fs::path(opt.outDir).parent_path() : fs::path(opt.reportDir);
     fs::create_directories(dir);
     VramTracker::get().printSummary();
-    VramTracker::get().writeReport((dir / "vram_report.json").string(), vk.props.deviceName, vk.enabledExtensions);
+    VramTracker::get().writeReport((dir / "vram_report.json").string(), vk.props.deviceName, vk.enabledExtensions,
+                                   vk.validationErrors.load(std::memory_order_relaxed),
+                                   vk.validationWarnings.load(std::memory_order_relaxed));
     if (heroes.empty() && impostors.empty()) return;
     std::ofstream f(dir / "cull_stats.json");
     f << "{\n  \"tiers\": " << MESHLET_TIERS << ",\n  \"heroes\": [";
@@ -824,26 +837,29 @@ void Renderer::renderAll() {
             bool output = f >= opt.firstFrame;
             auto ft = std::chrono::steady_clock::now();
             VramTracker::get().sampleBudget(f);
-            renderFrame(shot, f, draws, debrisOffset);
+            renderFrame(shot, f, draws, debrisOffset, output);
             if (output && (!heroes.empty() || !impostors.empty())) {
                 stats.back().ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ft).count();
             }
             if (output) {
-                writeFrame(f);
                 ++rendered;
                 double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ft).count();
                 if (f % 12 == 0 || f == last) std::printf("[engine] frame %4d/%d  %.0f ms\n", f, last, ms);
             }
         }
     }
-    if (pendingWrite.valid()) pendingWrite.wait();
+    frameWriter.flush();
     double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-    std::printf("[engine] rendered %d frames in %.1f s (%.0f ms/frame) -> %s\n", rendered, sec,
-                rendered ? sec * 1000 / rendered : 0.0, opt.outDir.c_str());
+    std::printf("[engine] rendered %d frames in %.1f s (%.0f ms/frame, avg PNG encode %.1f ms on %d threads) -> %s\n",
+                rendered, sec, rendered ? sec * 1000 / rendered : 0.0, frameWriter.avgEncodeMs(),
+                frameWriter.threadCount(), opt.outDir.c_str());
+    if (frameWriter.writeErrors() > 0)
+        throw std::runtime_error("PNG writer reported " + std::to_string(frameWriter.writeErrors()) + " write failure(s)");
     writeReports();
 }
 
-void Renderer::renderFrame(const ShotDesc& shot, int frame, std::vector<DrawRuntime>& draws, uint32_t debrisOffset) {
+void Renderer::renderFrame(const ShotDesc& shot, int frame, std::vector<DrawRuntime>& draws, uint32_t debrisOffset,
+                           bool outputFrame) {
     const float dt = 1.f / (float)scene.fps;
     const int local = frame - shot.startFrame;
     const float t = local * dt;
@@ -852,7 +868,8 @@ void Renderer::renderFrame(const ShotDesc& shot, int frame, std::vector<DrawRunt
 
     // ---------------------------------------------------------------- ocean simulation (compute)
     if (shot.ocean.enabled) {
-        VkCommandBuffer cb = vk.beginOneShot();
+        vk.beginCommandBuffer(oceanCb);
+        VkCommandBuffer cb = oceanCb;
         const int N = oceanN;
         int logN = 0;
         while ((1 << logN) < N) ++logN;
@@ -880,7 +897,8 @@ void Renderer::renderFrame(const ShotDesc& shot, int frame, std::vector<DrawRunt
         vkCmdCopyImageToBuffer(cb, oceanDisp.image, VK_IMAGE_LAYOUT_GENERAL, oceanReadback.buffer, 1, &c);
         VkCore::memoryBarrier(cb, VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_2_HOST_BIT,
                               VK_ACCESS_2_HOST_READ_BIT);
-        vk.endOneShot(cb);
+        vk.submitWithFence(oceanCb, oceanFence);
+        vk.waitFence(oceanFence);
     }
     if (first) {
         for (auto& r : draws) r.prev = r.base;
@@ -1052,7 +1070,10 @@ void Renderer::renderFrame(const ShotDesc& shot, int frame, std::vector<DrawRunt
     smoke.update(shot, t, cam.pos);
 
     // ---------------------------------------------------------------- record frame
-    VkCommandBuffer cb = vk.beginOneShot();
+    FrameWriter::Slot* outSlot = outputFrame ? &frameWriter.acquireSlot() : nullptr;
+    VkCommandBuffer cb = outSlot ? outSlot->cb : simCb;
+    VkFence fence = outSlot ? outSlot->fence : simFence;
+    vk.beginCommandBuffer(cb);
     if (false) {   // former GPU debris integrator (debris.comp), superseded by Jolt Physics
         struct {
             float dt, t, start, gravity, patch, oceanOn;
@@ -1259,7 +1280,8 @@ void Renderer::renderFrame(const ShotDesc& shot, int frame, std::vector<DrawRunt
         vkCmdCopyImageToBuffer(cb, hdrB.image, VK_IMAGE_LAYOUT_GENERAL, hdrReadback.buffer, 1, &c);
         VkCore::memoryBarrier(cb, VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_2_HOST_BIT,
                               VK_ACCESS_2_HOST_READ_BIT);
-        vk.endOneShot(cb);
+        vk.submitWithFence(cb, fence);
+        vk.waitFence(fence);
         static OIDNDevice dev = [] { OIDNDevice d = oidnNewDevice(OIDN_DEVICE_TYPE_DEFAULT); oidnCommitDevice(d); return d; }();
         std::vector<float> rgb((size_t)W * H * 3);
         const uint16_t* hp = (const uint16_t*)hdrReadback.mapped;
@@ -1283,12 +1305,12 @@ void Renderer::renderFrame(const ShotDesc& shot, int frame, std::vector<DrawRunt
             for (int k = 0; k < 3; ++k) wp[i * 4 + k] = floatToHalf(rgb[i * 3 + k]);
             wp[i * 4 + 3] = floatToHalf(1.f);
         }
-        cb = vk.beginOneShot();
+        vk.beginCommandBuffer(cb);
         vkCmdCopyBufferToImage(cb, hdrReadback.buffer, hdrB.image, VK_IMAGE_LAYOUT_GENERAL, 1, &c);
         fullBarrier(cb);
     }
 #else
-    (void)floatToHalf;
+    (void)&floatToHalf;
 #endif
 
     for (int i = 0; i < BLOOM_LEVELS; ++i) {
@@ -1306,13 +1328,23 @@ void Renderer::renderFrame(const ShotDesc& shot, int frame, std::vector<DrawRunt
     composite.bind(cb);
     vkCmdDispatch(cb, groups(W, 8), groups(H, 8), 1);
     fullBarrier(cb);
-    VkBufferImageCopy c{};
-    c.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-    c.imageExtent = {W, H, 1};
-    vkCmdCopyImageToBuffer(cb, ldr.image, VK_IMAGE_LAYOUT_GENERAL, ldrReadback.buffer, 1, &c);
-    VkCore::memoryBarrier(cb, VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_2_HOST_BIT,
-                          VK_ACCESS_2_HOST_READ_BIT);
-    vk.endOneShot(cb);
+    if (outSlot) {
+        VkBufferImageCopy c{};
+        c.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        c.imageExtent = {W, H, 1};
+        vkCmdCopyImageToBuffer(cb, ldr.image, VK_IMAGE_LAYOUT_GENERAL, outSlot->staging.buffer, 1, &c);
+        VkCore::memoryBarrier(cb, VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_2_HOST_BIT,
+                              VK_ACCESS_2_HOST_READ_BIT);
+    }
+    // Strictly wait frame N's fence before frame N+1 modifies shared UBO/instances/RTs (zero race,
+    // coherent cullStats), then dispatch the GPU-completed HOST_CACHED slot to the PNG thread pool.
+    vk.submitWithFence(cb, fence);
+    vk.waitFence(fence);
+    if (outSlot) {
+        char name[64];
+        std::snprintf(name, sizeof(name), "frame_%05d.png", frame);
+        frameWriter.enqueueEncode(outSlot->index, frame, (fs::path(opt.outDir) / name).string());
+    }
     prevViewProj = vpm;
     if (!heroes.empty() || !impostors.empty()) {
         FrameCullStats fs_{};
@@ -1329,18 +1361,4 @@ void Renderer::renderFrame(const ShotDesc& shot, int frame, std::vector<DrawRunt
         fs_.impostorsTotal = impostors.totalInstances();
         stats.push_back(fs_);
     }
-}
-
-void Renderer::writeFrame(int frame) {
-    if (pendingWrite.valid()) pendingWrite.wait();
-    std::memcpy(pixels.data(), ldrReadback.mapped, pixels.size());
-    char name[64];
-    std::snprintf(name, sizeof(name), "frame_%05d.png", frame);
-    std::string path = (fs::path(opt.outDir) / name).string();
-    uint32_t w = W, h = H;
-    pendingWrite = std::async(std::launch::async, [this, path, w, h] {
-        stbi_write_png_compression_level = 3;
-        if (!stbi_write_png(path.c_str(), (int)w, (int)h, 4, pixels.data(), (int)w * 4))
-            std::fprintf(stderr, "[engine] failed to write %s\n", path.c_str());
-    });
 }

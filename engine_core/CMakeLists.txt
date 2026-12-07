@@ -1,5 +1,8 @@
 cmake_minimum_required(VERSION 3.20)
 project(engine_core LANGUAGES C CXX)
+if(POLICY CMP0169)
+  cmake_policy(SET CMP0169 OLD)
+endif()
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -8,6 +11,22 @@ if(NOT CMAKE_BUILD_TYPE)
 endif()
 
 option(ENGINE_WITH_OIDN "Link Intel OpenImageDenoise for --denoise" ON)
+
+# Auto-hint local Windows Vulkan SDK if VULKAN_SDK is not already set in the environment
+set(_VK_SDK_HINTS)
+if(DEFINED ENV{VULKAN_SDK})
+  list(APPEND _VK_SDK_HINTS "$ENV{VULKAN_SDK}")
+endif()
+if(WIN32)
+  file(GLOB _WIN_VK_SDKS LIST_DIRECTORIES true "C:/VulkanSDK/*")
+  if(_WIN_VK_SDKS)
+    list(SORT _WIN_VK_SDKS ORDER DESCENDING)
+    list(APPEND _VK_SDK_HINTS ${_WIN_VK_SDKS})
+    if(NOT DEFINED ENV{VULKAN_SDK} AND NOT DEFINED Vulkan_ROOT)
+      list(GET _WIN_VK_SDKS 0 Vulkan_ROOT)
+    endif()
+  endif()
+endif()
 
 find_package(Vulkan REQUIRED)
 
@@ -22,6 +41,10 @@ endif()
 # ---- geometry-scaling dependencies (FetchContent into the build folder only; nothing installed)
 include(FetchContent)
 set(FETCHCONTENT_QUIET ON)
+# Avoid re-fetching / git network checks on incremental reconfigures when _deps is already populated
+if(EXISTS "${CMAKE_BINARY_DIR}/_deps/ktx-src/CMakeLists.txt" AND EXISTS "${CMAKE_BINARY_DIR}/_deps/joltphysics-src/Build/CMakeLists.txt")
+  set(FETCHCONTENT_UPDATES_DISCONNECTED ON CACHE BOOL "" FORCE)
+endif()
 # zeux/meshoptimizer (MIT): meshlets, LOD simplification, cluster bounds
 FetchContent_Declare(meshoptimizer GIT_REPOSITORY https://github.com/zeux/meshoptimizer.git GIT_TAG v0.22
                      GIT_SHALLOW TRUE)
@@ -51,6 +74,8 @@ set(USE_AVX512 OFF CACHE BOOL "" FORCE)
 set(ENABLE_ALL_WARNINGS OFF CACHE BOOL "" FORCE)
 set(CPP_RTTI_ENABLED ON CACHE BOOL "" FORCE)
 set(CPP_EXCEPTIONS_ENABLED ON CACHE BOOL "" FORCE)
+# Match CMake's default /MD dynamic runtime on MSVC (Jolt defaults to /MT -> LNK2038)
+set(USE_STATIC_MSVC_RUNTIME_LIBRARY OFF CACHE BOOL "" FORCE)
 FetchContent_Declare(JoltPhysics GIT_REPOSITORY https://github.com/jrouwe/JoltPhysics.git GIT_TAG v5.2.0 GIT_SHALLOW TRUE
                      SOURCE_SUBDIR Build)
 FetchContent_MakeAvailable(meshoptimizer fastgltf ktx JoltPhysics)
@@ -64,12 +89,14 @@ add_library(third_party_codecs STATIC
   ${bc7enc_rdo_SOURCE_DIR}/bc7enc.cpp ${bc7enc_rdo_SOURCE_DIR}/bc7decomp.cpp ${bc7enc_rdo_SOURCE_DIR}/rgbcx.cpp)
 target_include_directories(third_party_codecs PUBLIC ${bc7enc_rdo_SOURCE_DIR})
 set_target_properties(third_party_codecs PROPERTIES POSITION_INDEPENDENT_CODE ON)
-if(NOT MSVC)
+if(MSVC)
+  target_compile_options(third_party_codecs PRIVATE /O2 /w)
+else()
   target_compile_options(third_party_codecs PRIVATE -O2 -w)
 endif()
 
 add_executable(engine_core
-  src/main.cpp src/vk_core.cpp src/scene.cpp src/renderer.cpp src/stb_impl.cpp
+  src/main.cpp src/vk_core.cpp src/scene.cpp src/renderer.cpp src/stb_impl.cpp src/FrameWriter.cpp
   src/ImpostorBaker.cpp src/ImpostorRenderer.cpp src/MeshletManager.cpp src/GltfLoader.cpp src/Ktx2Texture.cpp
   src/VramTracker.cpp src/AssetTools.cpp src/Ibl.cpp src/SmokeParticles.cpp src/DebrisPhysics.cpp)
 target_include_directories(engine_core PRIVATE src third_party/stb third_party)
@@ -77,7 +104,7 @@ target_include_directories(engine_core PRIVATE src third_party/stb third_party)
 target_compile_definitions(engine_core PRIVATE GLM_FORCE_DEPTH_ZERO_TO_ONE)
 target_link_libraries(engine_core PRIVATE Vulkan::Vulkan glm::glm meshoptimizer fastgltf::fastgltf ktx ktx_read third_party_codecs Jolt)
 if(MSVC)
-  target_compile_options(engine_core PRIVATE /W3 /O2)
+  target_compile_options(engine_core PRIVATE /W3 /O2 /MP)
   target_compile_definitions(engine_core PRIVATE _CRT_SECURE_NO_WARNINGS NOMINMAX)
 else()
   target_compile_options(engine_core PRIVATE -Wall -Wno-missing-field-initializers -O2)
@@ -97,8 +124,12 @@ if(ENGINE_WITH_OIDN)
 endif()
 
 # ---- GLSL -> SPIR-V (glslc from the Vulkan SDK / shaderc, or glslangValidator)
-find_program(GLSLC glslc HINTS $ENV{VULKAN_SDK}/bin $ENV{VULKAN_SDK}/Bin)
-find_program(GLSLANG glslangValidator HINTS $ENV{VULKAN_SDK}/bin $ENV{VULKAN_SDK}/Bin)
+set(_GLSL_HINTS)
+foreach(_h ${_VK_SDK_HINTS})
+  list(APPEND _GLSL_HINTS "${_h}/bin" "${_h}/Bin")
+endforeach()
+find_program(GLSLC glslc HINTS ${_GLSL_HINTS})
+find_program(GLSLANG glslangValidator HINTS ${_GLSL_HINTS})
 file(GLOB SHADER_SOURCES ${CMAKE_CURRENT_SOURCE_DIR}/shaders/*.vert ${CMAKE_CURRENT_SOURCE_DIR}/shaders/*.frag
      ${CMAKE_CURRENT_SOURCE_DIR}/shaders/*.comp)
 file(GLOB SHADER_INCLUDES ${CMAKE_CURRENT_SOURCE_DIR}/shaders/*.glsl)

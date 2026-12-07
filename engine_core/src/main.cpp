@@ -20,7 +20,9 @@
 
 static void usage() {
     std::puts("usage: engine_core --scene render_scene.json [--root dir] [--shaders dir] [--out dir]\n"
-              "                   [--frames A:B] [--scale s] [--device N] [--validation] [--denoise]\n"
+              "                   [--frames A:B] [--scale s] [--device N] [--device-name substr] [--list-devices]\n"
+              "                   [--validation] [--fail-on-validation-error] [--denoise]\n"
+              "                   [--writer-threads N] [--readback-slots N] [--png-level 0..9]\n"
               "                   [--vram-limit GB] [--report-dir dir]\n"
               "       engine_core --bake-impostor in.glb --out dir [--grid 8] [--size 2048] [--roughness 0.8]\n"
               "       engine_core --normalize-glb in.gltf out.glb [--length m] [--max-tris 150000] [--rotate-y deg]\n"
@@ -28,12 +30,22 @@ static void usage() {
               "       engine_core --encode-hdri in.hdr out.ktx2 [--max 2048] [--range 64]");
 }
 
+static std::string resolveDefaultShaderDir(const char* argv0) {
+    std::filesystem::path exeDir = std::filesystem::path(argv0).parent_path();
+    std::filesystem::path direct = exeDir / "shaders";
+    if (std::filesystem::exists(direct)) return direct.string();
+    std::filesystem::path parent = exeDir.parent_path() / "shaders";
+    if (std::filesystem::exists(parent)) return parent.string();
+    return direct.string();
+}
+
 int main(int argc, char** argv) {
     std::string scenePath;
     RenderOptions opt;
-    opt.shaderDir = (std::filesystem::path(argv[0]).parent_path() / "shaders").string();
-    bool validation = false;
+    opt.shaderDir = resolveDefaultShaderDir(argv[0]);
+    bool validation = false, failOnValidationError = false, listDevices = false;
     int device = -1;
+    std::string deviceName;
     double vramLimitGB = 2.5;
     ImpostorBakeOptions bake;
     AssetToolOptions tool;
@@ -50,8 +62,14 @@ int main(int argc, char** argv) {
         else if (a == "--out") opt.outDir = next();
         else if (a == "--scale") opt.scale = std::stof(next());
         else if (a == "--device") device = std::stoi(next());
+        else if (a == "--device-name") deviceName = next();
+        else if (a == "--list-devices") listDevices = true;
         else if (a == "--validation") validation = true;
+        else if (a == "--fail-on-validation-error") failOnValidationError = true;
         else if (a == "--denoise") opt.denoise = true;
+        else if (a == "--writer-threads") opt.writerThreads = std::stoi(next());
+        else if (a == "--readback-slots") opt.readbackSlots = std::stoi(next());
+        else if (a == "--png-level") opt.pngLevel = std::stoi(next());
         else if (a == "--vram-limit") vramLimitGB = std::stod(next());
         else if (a == "--report-dir") opt.reportDir = next();
         else if (a == "--bake-impostor") bake.input = next();
@@ -85,6 +103,15 @@ int main(int argc, char** argv) {
         } else if (a == "-h" || a == "--help") { usage(); return 0; }
         else { std::fprintf(stderr, "unknown argument %s\n", a.c_str()); usage(); return 2; }
     }
+    if (listDevices) {
+        try {
+            VkCore::listDevices();
+            return 0;
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "[engine] fatal: %s\n", e.what());
+            return 1;
+        }
+    }
     VramTracker::get().setLimit(vramLimitGB * 1024.0 * 1024.0 * 1024.0);
     if (tool.mode == "bake-flipbook") tool.output = opt.outDir;
     if (!tool.mode.empty()) {
@@ -101,10 +128,16 @@ int main(int argc, char** argv) {
         if (opt.shaderDir != bake.shaderDir) bake.shaderDir = opt.shaderDir;
         try {
             VkCore vk;
-            vk.init(validation, device);
+            vk.init(validation, device, deviceName);
             bakeImpostor(vk, bake);
             VramTracker::get().printSummary();
+            uint64_t valErr = vk.validationErrors.load(std::memory_order_relaxed);
             vk.destroy();
+            if (failOnValidationError && valErr > 0) {
+                std::fprintf(stderr, "[engine] failing due to %llu Vulkan validation error(s)\n",
+                             (unsigned long long)valErr);
+                return 3;
+            }
         } catch (const std::exception& e) {
             std::fprintf(stderr, "[engine] fatal: %s\n", e.what());
             return 1;
@@ -120,12 +153,21 @@ int main(int argc, char** argv) {
         std::printf("[engine] scene: %dx%d @ %d fps, %d frames, %zu shots\n", scene.width, scene.height, scene.fps,
                     scene.totalFrames, scene.shots.size());
         VkCore vk;
-        vk.init(validation, device);
+        vk.init(validation, device, deviceName);
         {
             Renderer r(vk, scene, opt);
             r.renderAll();
         }
+        uint64_t valErr = vk.validationErrors.load(std::memory_order_relaxed);
+        uint64_t valWarn = vk.validationWarnings.load(std::memory_order_relaxed);
         vk.destroy();
+        if (validation)
+            std::printf("[vk] validation summary: %llu error(s), %llu warning(s)\n", (unsigned long long)valErr,
+                        (unsigned long long)valWarn);
+        if (failOnValidationError && valErr > 0) {
+            std::fprintf(stderr, "[engine] failing due to %llu Vulkan validation error(s)\n", (unsigned long long)valErr);
+            return 3;
+        }
     } catch (const std::exception& e) {
         std::fprintf(stderr, "[engine] fatal: %s\n", e.what());
         return 1;
