@@ -670,6 +670,24 @@ class AssetManager:
             "luccacerfz", "MIT License",
             r"orchestrator\char_sdf_kit.py, orchestrator\custom_char.py, engine_core\shaders\lighting.comp",
         )
+        # Preserve Film 01 Mixkit music & SFX attributions whenever local Mixkit files are present
+        mixkit_dir = self.assets / "audio" / "mixkit"
+        if mixkit_dir.exists():
+            try:
+                from ..film01_audio_mix import MIXKIT_TRACKS
+                for tr in MIXKIT_TRACKS:
+                    if (mixkit_dir / tr["filename"]).exists():
+                        self.credits.add(
+                            tr["asset_id"],
+                            f"Mixkit: {tr['asset_name']}",
+                            "Mixkit",
+                            tr["url"],
+                            tr["author"],
+                            tr["license"],
+                            f"assets\\audio\\mixkit\\{tr['filename']}",
+                        )
+            except Exception:  # noqa: BLE001
+                pass
         self.credits.save()
 
         index_path = self.assets / "asset_index.json"

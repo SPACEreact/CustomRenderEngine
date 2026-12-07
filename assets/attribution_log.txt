@@ -24,6 +24,72 @@ Dutch Ship Medium (dutch_ship_medium)
   source:  Poly Haven - https://polyhaven.com/a/dutch_ship_medium
   file:    overhaul_assets\ships\dutch_ship_medium
 
+Mixkit: Cinematic mystery heartbeat transition (mixkit_cinematic_mystery_heartbeat_transition_492)
+  author:  Mixkit Sound Effects
+  license: Mixkit Sound Effects Free License
+  source:  Mixkit - https://mixkit.co/free-sound-effects/cinematic/
+  file:    assets\audio\mixkit\mixkit-cinematic-mystery-heartbeat-transition-492.wav
+
+Mixkit: Cloth slide out (mixkit_cloth_slide_out_1898)
+  author:  Mixkit Sound Effects
+  license: Mixkit Sound Effects Free License
+  source:  Mixkit - https://mixkit.co/free-sound-effects/discover/cloth/
+  file:    assets\audio\mixkit\mixkit-cloth-slide-out-1898.wav
+
+Mixkit: Dry leaves rustling (mixkit_dry_leaves_rustling_2430)
+  author:  Mixkit Sound Effects
+  license: Mixkit Sound Effects Free License
+  source:  Mixkit - https://mixkit.co/free-sound-effects/discover/leaves/
+  file:    assets\audio\mixkit\mixkit-dry-leaves-rustling-2430.wav
+
+Mixkit: Epical Drums 05 (mixkit_epical_drums_05_680)
+  author:  Mixkit Stock Music
+  license: Mixkit Sound Effects / Stock Music Free License
+  source:  Mixkit - https://mixkit.co/free-stock-music/tag/cinematic/
+  file:    assets\audio\mixkit\mixkit-epical-drums-05-680.mp3
+
+Mixkit: Footsteps on tall grass (mixkit_footsteps_on_tall_grass_532)
+  author:  Mixkit Sound Effects
+  license: Mixkit Sound Effects Free License
+  source:  Mixkit - https://mixkit.co/free-sound-effects/footsteps/
+  file:    assets\audio\mixkit\mixkit-footsteps-on-tall-grass-532.wav
+
+Mixkit: Forest Mist Whispers (mixkit_forest_mist_whispers_148)
+  author:  Mixkit Stock Music
+  license: Mixkit Sound Effects / Stock Music Free License
+  source:  Mixkit - https://mixkit.co/free-stock-music/ambient/
+  file:    assets\audio\mixkit\mixkit-forest-mist-whispers-148.mp3
+
+Mixkit: Movie trailer whoosh hit (mixkit_movie_trailer_whoosh_hit_2919)
+  author:  Mixkit Sound Effects
+  license: Mixkit Sound Effects Free License
+  source:  Mixkit - https://mixkit.co/free-sound-effects/wind/
+  file:    assets\audio\mixkit\mixkit-movie-trailer-whoosh-hit-2919.wav
+
+Mixkit: Relaxing bell chime (mixkit_relaxing_bell_chime_3109)
+  author:  Mixkit Sound Effects
+  license: Mixkit Sound Effects Free License
+  source:  Mixkit - https://mixkit.co/free-sound-effects/chimes/
+  file:    assets\audio\mixkit\mixkit-relaxing-bell-chime-3109.wav
+
+Mixkit: Slow creaking floorboard (mixkit_slow_creaking_floorboard_178)
+  author:  Mixkit Sound Effects
+  license: Mixkit Sound Effects Free License
+  source:  Mixkit - https://mixkit.co/free-sound-effects/wood/
+  file:    assets\audio\mixkit\mixkit-slow-creaking-floorboard-178.wav
+
+Mixkit: Strong wild wind in a storm (mixkit_strong_wild_wind_in_a_storm_2407)
+  author:  Mixkit Sound Effects
+  license: Mixkit Sound Effects Free License
+  source:  Mixkit - https://mixkit.co/free-sound-effects/storm/
+  file:    assets\audio\mixkit\mixkit-strong-wild-wind-in-a-storm-2407.wav
+
+Mixkit: Wind blowing ambience (mixkit_wind_blowing_ambience_2658)
+  author:  Mixkit Sound Effects
+  license: Mixkit Sound Effects Free License
+  source:  Mixkit - https://mixkit.co/free-sound-effects/wind/
+  file:    assets\audio\mixkit\mixkit-wind-blowing-ambience-2658.wav
+
 NeuralSpecOcean (Coastal 512x256 FP16 Swash/Foam Solver, Boulder Deflection & Bio-Optical Shaders) (neuralspecocean)
   author:  bgbg108555 and NeuralSpecOcean Contributors
   license: MIT License
