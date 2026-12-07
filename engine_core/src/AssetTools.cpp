@@ -27,34 +27,52 @@ using json = nlohmann::json;
 static float srgbToLinear(float c) { return c <= 0.04045f ? c / 12.92f : std::pow((c + 0.055f) / 1.055f, 2.4f); }
 static float linearToSrgb(float c) { return c <= 0.0031308f ? c * 12.92f : 1.055f * std::pow(c, 1.f / 2.4f) - 0.055f; }
 
-// 2x2 box filter (gamma-correct for sRGB colour channels); odd sizes clamp.
-static RGBA8Level halve(const RGBA8Level& s, bool srgb) {
+// 2x2 box filter (gamma-correct for sRGB colour channels, unit-vector re-normalization for normal maps); odd sizes clamp.
+static RGBA8Level halve(const RGBA8Level& s, bool srgb, bool isNormal = false) {
     RGBA8Level d;
     d.width = std::max(1u, s.width / 2);
     d.height = std::max(1u, s.height / 2);
     d.pixels.resize((size_t)d.width * d.height * 4);
     for (uint32_t y = 0; y < d.height; ++y)
-        for (uint32_t x = 0; x < d.width; ++x)
-            for (int c = 0; c < 4; ++c) {
-                float acc = 0.f;
+        for (uint32_t x = 0; x < d.width; ++x) {
+            if (isNormal) {
+                glm::vec3 n(0.f);
                 for (uint32_t dy = 0; dy < 2; ++dy)
                     for (uint32_t dx = 0; dx < 2; ++dx) {
                         uint32_t sx = std::min(s.width - 1, x * 2 + dx), sy = std::min(s.height - 1, y * 2 + dy);
-                        float v = s.pixels[((size_t)sy * s.width + sx) * 4 + c] / 255.f;
-                        acc += (srgb && c < 3) ? srgbToLinear(v) : v;
+                        const uint8_t* p = &s.pixels[((size_t)sy * s.width + sx) * 4];
+                        n += glm::vec3(p[0] / 255.f * 2.f - 1.f, p[1] / 255.f * 2.f - 1.f, p[2] / 255.f * 2.f - 1.f);
                     }
-                acc *= 0.25f;
-                if (srgb && c < 3) acc = linearToSrgb(acc);
-                d.pixels[((size_t)y * d.width + x) * 4 + c] = (uint8_t)std::lround(std::clamp(acc, 0.f, 1.f) * 255.f);
+                float l = glm::length(n);
+                n = l > 1e-5f ? (n / l) : glm::vec3(0.f, 0.f, 1.f);
+                uint8_t* dst = &d.pixels[((size_t)y * d.width + x) * 4];
+                dst[0] = (uint8_t)std::lround(std::clamp(n.x * 0.5f + 0.5f, 0.f, 1.f) * 255.f);
+                dst[1] = (uint8_t)std::lround(std::clamp(n.y * 0.5f + 0.5f, 0.f, 1.f) * 255.f);
+                dst[2] = (uint8_t)std::lround(std::clamp(n.z * 0.5f + 0.5f, 0.f, 1.f) * 255.f);
+                dst[3] = 255;
+            } else {
+                for (int c = 0; c < 4; ++c) {
+                    float acc = 0.f;
+                    for (uint32_t dy = 0; dy < 2; ++dy)
+                        for (uint32_t dx = 0; dx < 2; ++dx) {
+                            uint32_t sx = std::min(s.width - 1, x * 2 + dx), sy = std::min(s.height - 1, y * 2 + dy);
+                            float v = s.pixels[((size_t)sy * s.width + sx) * 4 + c] / 255.f;
+                            acc += (srgb && c < 3) ? srgbToLinear(v) : v;
+                        }
+                    acc *= 0.25f;
+                    if (srgb && c < 3) acc = linearToSrgb(acc);
+                    d.pixels[((size_t)y * d.width + x) * 4 + c] = (uint8_t)std::lround(std::clamp(acc, 0.f, 1.f) * 255.f);
+                }
             }
+        }
     return d;
 }
 
-static std::vector<RGBA8Level> mipChain(RGBA8Level base, bool srgb, uint32_t maxSize) {
+static std::vector<RGBA8Level> mipChain(RGBA8Level base, bool srgb, uint32_t maxSize, bool isNormal = false) {
     maxSize = std::min<uint32_t>(maxSize, KTX2_MAX_ATLAS_SIZE);
-    while (base.width > maxSize || base.height > maxSize) base = halve(base, srgb);
+    while (base.width > maxSize || base.height > maxSize) base = halve(base, srgb, isNormal);
     std::vector<RGBA8Level> levels{std::move(base)};
-    while (levels.back().width > 4 && levels.back().height > 4) levels.push_back(halve(levels.back(), srgb));
+    while (levels.back().width > 4 && levels.back().height > 4) levels.push_back(halve(levels.back(), srgb, isNormal));
     return levels;
 }
 
@@ -67,6 +85,7 @@ static int encodeTexture(const AssetToolOptions& o) {
     base.height = (uint32_t)h;
     base.pixels.assign(px, px + (size_t)w * h * 4);
     stbi_image_free(px);
+    bool isNormal = false;
     if (o.swizzle == "arm2orm") {   // glTF/Poly Haven ARM (ao, rough, metal) -> engine ORM (rough, metal, ao)
         for (size_t i = 0; i < base.pixels.size(); i += 4) {
             uint8_t a = base.pixels[i], r = base.pixels[i + 1], m = base.pixels[i + 2];
@@ -83,14 +102,16 @@ static int encodeTexture(const AssetToolOptions& o) {
             base.pixels[i + 2] = 255;
             base.pixels[i + 3] = 255;
         }
+    } else if (o.swizzle == "normal") {
+        isNormal = true;
     } else if (!o.swizzle.empty()) {
         throw std::runtime_error("unknown --swizzle " + o.swizzle);
     }
-    auto levels = mipChain(std::move(base), o.srgb, (uint32_t)o.maxSize);
+    auto levels = mipChain(std::move(base), o.srgb, (uint32_t)o.maxSize, isNormal);
     fs::create_directories(fs::path(o.output).parent_path());
-    writeKtx2BC7(o.output, levels, o.srgb, o.srgb);
-    std::printf("[tools] %s -> %s (%ux%u, %zu mips, BC7 %s)\n", o.input.c_str(), o.output.c_str(), levels[0].width,
-                levels[0].height, levels.size(), o.srgb ? "sRGB" : "linear");
+    writeKtx2BC7(o.output, levels, o.srgb, o.srgb, 1);
+    std::printf("[tools] %s -> %s (%ux%u, %zu mips, BC7 %s%s, u1)\n", o.input.c_str(), o.output.c_str(), levels[0].width,
+                levels[0].height, levels.size(), o.srgb ? "sRGB" : "linear", isNormal ? " normal-renorm" : "");
     return 0;
 }
 

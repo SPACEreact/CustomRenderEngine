@@ -1,0 +1,62 @@
+name: default
+version: 1
+description: >-
+  Studio filmic baseline inherited by all presets and future videos: AgX Punchy
+  tone mapping, multi-scatter PBR IBL, blurred GTAO, contact shadows, volumetric
+  CSM god rays, waterline wetness, micro-detail, and SSR water reflections.
+lighting:
+  exposure_ev: 0.0
+  auto_exposure: 0.0
+  sun_intensity_mul: 1.0
+  rim_intensity_mul: 1.0
+  ibl_intensity_mul: 1.0
+  shadow_softness: 1.25
+  contact_shadow_strength: 0.85
+  contact_shadow_length: 0.9
+  gtao_strength: 1.0
+  gtao_radius: 1.8
+  shadow_map_size: null
+atmosphere:
+  fog_density_mul: 1.0
+  mie_g: 0.72
+  mie_intensity: 0.45
+  god_rays_strength: 0.50
+  god_rays_density: 1.0
+  halo_strength: 0.85
+materials:
+  micro_detail_strength: 0.50
+  micro_detail_scale: 12.0
+  waterline_wetness: 0.90
+  wet_clearcoat_strength: 0.85
+  specular_aa_strength: 1.0
+  subsurface_strength: 0.65
+ocean:
+  sss_strength: 0.65
+  foam_strength: 1.10
+  ssr_strength: 0.75
+  glint_sharpness: 1.0
+  deep_color_tint: [0.85, 0.95, 1.10]
+color:
+  tonemap: agx_punchy
+  lut_path: ""
+  lut_strength: 1.0
+  temperature: 0.0
+  tint: 0.0
+  contrast: 1.05
+  saturation: 1.04
+  vibrance: 0.10
+  lift: [0.0, 0.0, 0.0]
+  gamma: [1.0, 1.0, 1.0]
+  gain: [1.0, 1.0, 1.0]
+  shadow_tint: [1.0, 1.0, 1.0]
+  highlight_tint: [1.0, 1.0, 1.0]
+post:
+  bloom_strength_mul: 1.0
+  bloom_strength: null
+  bloom_threshold: null
+  bloom_knee: 0.5
+  halation_strength: 0.20
+  chromatic_aberration: 0.0012
+  vignette: null
+  grain: null
+  sharpen: 0.15

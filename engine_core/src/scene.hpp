@@ -22,6 +22,40 @@ struct MeshData {
 struct MaterialDesc {
     std::string albedo, normal, orm;
     glm::vec3 tint{1.f}, emissive{0.f};
+    float roughnessScale = 1.f;   // multiplied with texORM.r
+    float metallicScale = 1.f;    // multiplied with texORM.g
+    float normalStrength = 1.f;   // tangent-space normal XY scale
+    float subsurface = 0.f;       // [0..1] backlit transmission (sails/foliage)
+};
+
+struct LookDesc {
+    std::string name = "default";
+    // lighting
+    float exposureEv = 0.f, autoExposure = 0.f;
+    float sunIntensityMul = 1.f, rimIntensityMul = 1.f, iblIntensityMul = 1.f;
+    float shadowSoftness = 1.25f, contactShadowStrength = 0.85f, contactShadowLength = 0.9f;
+    float gtaoStrength = 1.f, gtaoRadius = 1.8f;
+    // atmosphere
+    float fogDensityMul = 1.f, mieG = 0.72f, mieIntensity = 0.45f;
+    float godRaysStrength = 0.5f, godRaysDensity = 1.f, haloStrength = 0.85f;
+    // materials
+    float microDetailStrength = 0.5f, microDetailScale = 12.f;
+    float waterlineWetness = 0.9f, wetClearcoatStrength = 0.85f;
+    float specularAaStrength = 1.f, subsurfaceStrength = 0.65f;
+    // ocean
+    float sssStrength = 1.2f, foamStrength = 1.1f, ssrStrength = 0.75f, glintSharpness = 1.f;
+    glm::vec3 deepColorTint{1.f, 1.f, 1.f};
+    // color
+    int tonemap = 1; // 0 = "aces", 1 = "agx_punchy" (default), 2 = "agx"
+    std::string lutPath;
+    float lutStrength = 1.f, temperature = 0.f, tint = 0.f;
+    float contrast = 1.05f, saturation = 1.04f, vibrance = 0.1f;
+    glm::vec3 lift{0.f}, gamma{1.f}, gain{1.f};
+    glm::vec3 shadowTint{1.f}, highlightTint{1.f};
+    // post (-1.f = inherit shot/scene value; >=0.f = explicit override)
+    float bloomStrengthMul = 1.f, bloomStrength = -1.f, bloomThreshold = -1.f, bloomKnee = 0.5f;
+    float halationStrength = 0.2f, chromaticAberration = 0.0012f;
+    float vignette = -1.f, grain = -1.f, sharpen = 0.15f;
 };
 
 struct CamKey {
@@ -44,6 +78,54 @@ struct DrawDesc {
     float floatSpan = 0.8f;
     glm::vec3 velocity{0.f};   // world-space drift (m/s): ships under sail
     float visibleFrom = 0.f, visibleUntil = 1e9f;
+    int deformGroup = -1;      // >=0: opt into GPU plastic deformation zones for this group
+    bool wake = false;         // true: emit ocean contact/shoreline foam even when speed == 0
+};
+
+struct FracturedAssetDesc {
+    std::string id, glb, chunksJson;
+    std::string exteriorMaterial, interiorMaterial, multiPartPrefix;
+    int chunkCount = 0;
+};
+
+struct DestructibleInstanceDesc {
+    std::string id, asset;
+    glm::mat4 transform{1.f};
+    bool floatOnOcean = false;
+    float floatSpan = 0.8f;
+    glm::vec3 velocity{0.f};
+    float bondStrength = 1.f;
+    float density = 650.f;
+    float buoyancy = 1.55f;
+    bool clusterIslands = true;
+    int deformGroup = -1;
+};
+
+struct FractureImpactDesc {
+    std::string targetId;
+    float time = 0.f;
+    std::string kind = "shatter"; // shatter | split | collapse | dismast | breach | crush
+    glm::vec3 localOrigin{0.f};
+    glm::vec3 localDir{0.f, -1.f, 0.f};
+    float radius = 6.f;
+    float impulse = 20.f;
+    float damage = 3.f;
+    int splinters = 250;
+};
+
+struct DeformationDesc {
+    int deformGroup = -1;
+    float time = 0.f;
+    float rampDuration = 0.12f;
+    glm::vec3 localCenter{0.f};
+    glm::vec3 localDir{0.f, -1.f, 0.f};
+    float radius = 4.f;
+    float depth = 0.7f;
+    float lipHeight = 0.16f;
+    float buckleFreq = 2.2f;
+    float charStrength = 0.85f;
+    float emberDecay = 1.8f;
+    int style = 0; // 0 = wood, 1 = metal, 2 = stone
 };
 
 struct OceanDesc {
@@ -103,6 +185,9 @@ struct ShotDesc {
     OceanDesc ocean;
     DebrisDesc debris;
     std::vector<VolumeDesc> volumes;
+    std::vector<DestructibleInstanceDesc> destructibles;
+    std::vector<FractureImpactDesc> fractureImpacts;
+    std::vector<DeformationDesc> deformations;
     bool motionBlur = true;
     float mbStrength = 0.5f;
     int mbSamples = 12;
@@ -136,6 +221,8 @@ struct SceneDesc {
     float hdriRange = 64.f;
     float vignette = 0.f, grain = 0.f;   // film look, applied in the composite pass after ACES
     std::map<std::string, std::string> flipbooks;   // "smoke"/"fire" -> baked flipbook dir (overhaul Task 5)
+    LookDesc look;
+    std::map<std::string, FracturedAssetDesc> fracturedAssets;
 };
 
 SceneDesc loadScene(const std::string& path);

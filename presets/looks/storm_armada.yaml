@@ -1,0 +1,46 @@
+name: storm_armada
+version: 1
+description: >-
+  High-drama North Atlantic naval battle look: deep slate-navy storm swells with
+  emerald backlit wave crests, warm backlit canvas sails, golden storm-break
+  god rays, wet hull clearcoat, punchy dark oak contrast, and warm cannonball halation.
+inherits: default
+lighting:
+  exposure_ev: 0.08
+  sun_intensity_mul: 1.12
+  rim_intensity_mul: 1.05
+  ibl_intensity_mul: 1.10
+  gtao_strength: 1.10
+  gtao_radius: 2.0
+atmosphere:
+  mie_g: 0.74
+  mie_intensity: 0.32
+  god_rays_strength: 0.45
+  halo_strength: 0.80
+materials:
+  micro_detail_strength: 0.58
+  waterline_wetness: 1.0
+  wet_clearcoat_strength: 0.95
+  subsurface_strength: 0.85
+ocean:
+  sss_strength: 1.15
+  foam_strength: 1.40
+  ssr_strength: 0.85
+  glint_sharpness: 1.15
+  deep_color_tint: [0.65, 0.88, 1.15]
+color:
+  tonemap: agx_punchy
+  temperature: -0.06
+  tint: 0.01
+  contrast: 1.12
+  saturation: 1.06
+  vibrance: 0.14
+  lift: [-0.015, -0.010, 0.004]
+  gain: [1.04, 1.01, 0.96]
+  shadow_tint: [0.88, 0.95, 1.06]
+  highlight_tint: [1.06, 1.00, 0.92]
+post:
+  bloom_strength_mul: 1.05
+  halation_strength: 0.28
+  chromatic_aberration: 0.0014
+  sharpen: 0.18

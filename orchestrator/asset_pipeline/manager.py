@@ -82,8 +82,11 @@ class AssetManager:
         self.shader_dir = root / "engine_core" / "build" / "shaders"
         self.library = self.assets / "library"
         self.sources = self.assets / "sources"
+        self.overhaul = self.root / "overhaul_assets"
         self.credits = fetch.Attribution(self.assets)
-        self.index = {"meshes": {}, "textures": {}, "hdris": {}, "flipbooks": {}}
+        self.index = {"meshes": {}, "textures": {}, "hdris": {}, "flipbooks": {}, "fractures": {}}
+        if (self.overhaul / "attribution.json").exists():
+            self.credits.import_sidecar(self.overhaul / "attribution.json", self.root)
         if (self.sources / "attribution.json").exists():
             self.credits.import_sidecar(self.sources / "attribution.json", self.root)
 
@@ -140,7 +143,7 @@ class AssetManager:
 
     # --------------------------------------------------------------- materials
     def material(self, mat_id: str, material: str, source: str = "procedural", prompt: str = "",
-                 size: int = 512) -> dict:
+                 size: int = 1024) -> dict:
         spec = {"t": "mat", "id": mat_id, "material": material, "source": source, "prompt": prompt, "size": size}
         if (hit := self._cached(spec)):
             return hit
@@ -160,10 +163,11 @@ class AssetManager:
         return self._store(spec, res)
 
     def material_ktx2(self, mat: dict) -> dict:
-        """The engine loads KTX2 only: BC7-encode a material's albedo (sRGB), normal and ORM maps."""
+        """The engine loads KTX2 only: BC7-encode a material's albedo (sRGB), normal (renorm mips) and ORM maps."""
         out = {k: mat[k] for k in mat if k not in ("albedo", "normal", "orm")}
         for k in ("albedo", "normal", "orm"):
-            out[k] = self.ktx2(self.root / mat[k], srgb=(k == "albedo")) if mat.get(k) else ""
+            sw = "normal" if k == "normal" else ""
+            out[k] = self.ktx2(self.root / mat[k], srgb=(k == "albedo"), swizzle=sw) if mat.get(k) else ""
         return out
 
     def ktx2(self, src: Path, srgb: bool, swizzle: str = "") -> str:
@@ -191,12 +195,16 @@ class AssetManager:
 
     # ------------------------------------------------------------- real assets
     def ships(self, length: float) -> list[dict]:
-        """Normalized CC0 ship variants: [{id, glb, parts: [{albedo, normal, orm, double_sided}], bounds}]."""
+        """Normalized CC0 ship variants: [{id, glb, parts: [{name, albedo, normal, orm, roughness, metallic, ...}], bounds}]."""
         out = []
         for spec in SHIP_LIBRARY:
             sid = spec["id"]
-            src_dir = self.sources / "ships" / sid
-            gltf = next(iter(sorted(src_dir.glob("*.gltf")) + sorted(src_dir.glob("*.glb"))), None)
+            gltf = None
+            for base_dir in (self.sources / "ships" / sid, self.overhaul / "ships" / sid):
+                if base_dir.exists():
+                    gltf = next(iter(sorted(base_dir.glob("*.gltf")) + sorted(base_dir.glob("*.glb"))), None)
+                    if gltf is not None:
+                        break
             if gltf is None:
                 try:
                     gltf = fetch.polyhaven_model(sid, self.sources / "ships", self.credits, self.root)
@@ -216,9 +224,12 @@ class AssetManager:
             parts = []
             for m in side["materials"]:
                 parts.append({"name": m["name"], "double_sided": m["double_sided"],
+                              "alpha_mask": bool(m.get("alpha_mask", False)),
+                              "roughness": float(m.get("roughness", 1.0)),
+                              "metallic": float(m.get("metallic", 0.0)),
                               "tint": [1, 1, 1] if m["albedo"] else m["base_color"],
                               "albedo": self.ktx2(self.root / m["albedo"], True) if m["albedo"] else "",
-                              "normal": self.ktx2(self.root / m["normal"], False) if m["normal"] else "",
+                              "normal": self.ktx2(self.root / m["normal"], False, "normal") if m["normal"] else "",
                               "orm": self.ktx2(self.root / m["orm"], False, "arm2orm") if m["orm"] else ""})
             self.index["meshes"][self._rel(glb)] = {"source": self._rel(gltf), "source_triangles": side["source_triangles"],
                                                     "triangles": side["triangles"], "materials": len(parts),
@@ -228,10 +239,21 @@ class AssetManager:
                         "bounds": {"min": side["bmin"], "max": side["bmax"]}})
         return out
 
-    def hdri(self) -> dict | None:
-        """Storm-break sky: 2K equirect, RGBM in BC7 KTX2 (range 64) under assets/library/hdris/."""
-        for hid in HDRI_LIBRARY:
-            src = next(iter(sorted((self.sources / "hdris").glob(f"{hid}_*.hdr"))), None)
+    def hdri(self, mood: str | None = None) -> dict | None:
+        """Mood-aware 2K equirect HDRI, RGBM in BC7 KTX2 (range 64) under assets/library/hdris/."""
+        if mood in ("golden_hour", "dusk"):
+            order = ["the_sky_is_on_fire", "umhlanga_sunrise", "storm_break_v2"]
+        elif mood == "dawn":
+            order = ["umhlanga_sunrise", "the_sky_is_on_fire", "storm_break_v2"]
+        else:
+            order = list(HDRI_LIBRARY)
+        for hid in order:
+            src = None
+            for hdir in (self.sources / "hdris", self.overhaul / "hdris"):
+                if hdir.exists():
+                    src = next(iter(sorted(hdir.glob(f"{hid}_*.hdr")) + sorted(hdir.glob(f"{hid}.hdr"))), None)
+                    if src is not None:
+                        break
             if src is None and hid.startswith("storm_break"):   # generated storm-break sky (no download needed)
                 self._need_engine()
                 src = self.sources / "hdris" / f"{hid}_generated.hdr"
@@ -256,6 +278,47 @@ class AssetManager:
             return {"id": hid, "ktx2": self._rel(out), "range": meta["range"], "peak": meta["peak"],
                     "mean": meta["mean"], "sun_uv": meta["sun_uv"]}
         return None
+
+    FRACTURE_VERSION = 1
+
+    def fracture(self, a: dict, source_mesh: str, style_override: str | None = None) -> dict:
+        """Pre-fracture any OBJ/GLB mesh into cached Voronoi/BSP rigid chunks under assets/library/fractures/."""
+        src = Path(source_mesh)
+        if not src.is_absolute():
+            src = self.root / src
+        pieces = max(4, min(int(a.get("fracture_pieces") or 28), 96))
+        style = style_override or a.get("fracture_style") or "auto"
+        seed = int(a.get("seed") or 1)
+        max_edge = float(a.get("max_edge") or 1.2)
+        key = hashlib.sha1(
+            f"{file_hash(src)}|{pieces}|{style}|{seed}|{max_edge:.2f}|v{self.FRACTURE_VERSION}".encode()
+        ).hexdigest()[:12]
+        out = self.library / "fractures" / f"{a['id']}_{key}"
+        glb = out / "chunks.glb"
+        cjs = out / "chunks.json"
+        cache_hit = glb.exists() and cjs.exists()
+        if not cache_hit:
+            if a.get("fracture_backend") == "blender":
+                blender_cli.fracture_mesh_blender(src, out, pieces=pieces, seed=seed)
+            else:
+                self._need_engine()
+                subprocess.run([str(self.engine), "--fracture-mesh", str(src), str(out),
+                                "--pieces", str(pieces), "--style", str(style),
+                                "--seed", str(seed), "--max-edge", f"{max_edge:.3f}"], check=True)
+        meta = json.loads(cjs.read_text())
+        self.index["fractures"][self._rel(out)] = {
+            "source": self._rel(src), "style": meta.get("style", style),
+            "chunks": int(meta["total_chunks"]), "bonds": int(meta["total_bonds"]),
+            "triangles": int(meta["total_triangles"]),
+        }
+        self.log(f"  {a['id']:12s} fracture {'cache hit' if cache_hit else 'baked'} "
+                 f"({meta['total_chunks']} chunks, {meta['total_bonds']} bonds, style={meta.get('style')}) -> {self._rel(out)}")
+        return {
+            "glb": self._rel(glb), "chunks_json": self._rel(cjs),
+            "chunk_count": int(meta["total_chunks"]), "total_bonds": int(meta["total_bonds"]),
+            "triangles": int(meta["total_triangles"]), "style": meta.get("style", style),
+            "bounds": {"min": meta["bmin"], "max": meta["bmax"]}, "cache_hit": cache_hit,
+        }
 
     FLIPBOOK_VERSION = 1
 

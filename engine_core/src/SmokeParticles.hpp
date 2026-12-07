@@ -15,7 +15,8 @@ public:
         const Image* gDepth;
         const Image* hdr;
         const Image* irradiance;
-        VkSampler nearestClamp, linearClamp, cubeSampler;
+        const Image* shadowMap;
+        VkSampler nearestClamp, linearClamp, cubeSampler, shadowSampler;
         VkBuffer ubo;
         VkDescriptorSetLayout frameLayout;
         VkDescriptorSet frameSet;

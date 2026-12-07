@@ -27,11 +27,12 @@ void main() {
     float Jzz = 1.0 + (u.z - d.z) / (2.0 * texel);
     float Jxz = (u.x - d.x) / (2.0 * texel);
     float J = Jxx * Jzz - Jxz * Jxz;
-    // whitecaps: Jacobian folding, sharpened and biased to the crests (height above the mean)
-    float crest = smoothstep(-0.2, 0.8, c.y / max(pc.scale, 1e-3) * 0.5);
-    float foamNew = clamp(pow(clamp((0.95 - J) * 3.0, 0.0, 1.0), 0.7) * pc.foamAmt * (0.25 + 0.6 * crest), 0.0, 1.0);
+    // Whitecaps: sharp Jacobian folding concentrated on high crests, with smooth temporal persistence
+    float crest = smoothstep(-0.10, 0.75, c.y / max(pc.scale, 1e-3) * 0.52);
+    float fold = clamp((0.93 - J) * 3.1, 0.0, 1.0);
+    float foamNew = clamp(pow(fold, 0.78) * pc.foamAmt * (0.24 + 0.86 * crest), 0.0, 1.0);
     float foamOld = imageLoad(normalImg, id).w;
-    float foam = max(foamNew, foamOld * exp(-pc.dt * 1.2));
+    float foam = max(foamNew, foamOld * exp(-pc.dt * 0.85));
     imageStore(dispImg, id, vec4(c, J));
     imageStore(normalImg, id, vec4(n, foam));
 }

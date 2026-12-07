@@ -18,9 +18,11 @@ void main() {
     vec4 cur = F.viewProj * vec4(h.worldPos, 1.0);
     vec4 prev = F.prevViewProj * vec4(h.worldPos, 1.0);   // impostor instances are static
     gl_FragDepth = clamp(cur.z / cur.w, 0.0, 1.0);
-    float wet = F.skyHorizon.w * smoothstep(0.2, 0.9, h.normal.y);
-    gAlbedo = vec4(h.albedo * mix(1.0, 0.55, wet), 1.0);
-    gNormal = vec4(h.normal, mix(pc.params.y, pc.params.y * 0.35, wet));
+    float wet = F.skyHorizon.w * smoothstep(0.15, 0.85, h.normal.y);
+    // Foliage impostors (roughness >= 0.75) receive backlit leaf subsurface transmission in gMotion.z
+    float foliageSSS = pc.params.y >= 0.72 ? 0.55 : 0.0;
+    gAlbedo = vec4(h.albedo * mix(1.0, 0.50, wet), 1.0);
+    gNormal = vec4(h.normal, mix(pc.params.y, min(pc.params.y, 0.16), wet * 0.85));
     gEmissive = vec4(0.0);
-    gMotion = vec4((cur.xy / cur.w - prev.xy / prev.w) * 0.5, 0.0, 0.0);
+    gMotion = vec4((cur.xy / cur.w - prev.xy / prev.w) * 0.5, foliageSSS, wet);
 }

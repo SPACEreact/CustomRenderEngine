@@ -77,13 +77,15 @@ private:
     uint32_t W, H;
 
     // shared resources
-    Buffer ubo, instances, particles, hdrReadback, oceanH0, oceanFields, oceanReadback;
+    Buffer ubo, instances, dummyDeformBuffer, exposureBuf, particles, hdrReadback, oceanH0, oceanFields, oceanReadback;
     FrameWriter frameWriter;
     VkCommandBuffer oceanCb = VK_NULL_HANDLE, simCb = VK_NULL_HANDLE;
     VkFence oceanFence = VK_NULL_HANDLE, simFence = VK_NULL_HANDLE;
     VkSampler linearRepeat, linearClamp, nearestClamp, shadowSampler;
-    Image texWhite, texFlatNormal, texDefaultORM, volumeTex, volumeDummy;
+    Image texWhite, texFlatNormal, texDefaultORM, texMicroDetail, volumeTex, volumeDummy, lutTex;
+    bool lutLoaded = false;
     Image gAlbedo, gNormal, gEmissive, gMotion, gDepth, shadowMap;
+    Image aoRaw, aoTemp, volFogA, volFogB, ssrRT;
     Image hdrA, hdrB, tileMax, ldr;
     Image bloomMip[BLOOM_LEVELS];   // dual-Kawase chain: 1/2 .. 1/32 resolution, R11G11B10_FLOAT
     Image oceanDisp, oceanNormal, rippleTex;
@@ -95,10 +97,12 @@ private:
     VkDescriptorSet oceanSet = VK_NULL_HANDLE, frameSet = VK_NULL_HANDLE, instanceSet = VK_NULL_HANDLE;
     std::string loadedVolume;
 
-    VkDescriptorSetLayout frameLayout = VK_NULL_HANDLE, materialLayout = VK_NULL_HANDLE, instanceLayout = VK_NULL_HANDLE;
+    VkDescriptorSetLayout frameLayout = VK_NULL_HANDLE, materialLayout = VK_NULL_HANDLE,
+                          instanceLayout = VK_NULL_HANDLE, gfxInstanceLayout = VK_NULL_HANDLE;
     VkPipelineLayout gfxLayout = VK_NULL_HANDLE;
     VkPipeline gbufferPipe = VK_NULL_HANDLE, oceanPipe = VK_NULL_HANDLE, shadowPipe = VK_NULL_HANDLE;
-    ComputePass lighting, volume, mbTile, mbGather, bloomDown, bloomBlur, composite;
+    ComputePass gtao, gtaoBlur, volFog, volFogBlur, lighting, volume, ssrWater, ssrBlend,
+                mbTile, mbGather, bloomDown, bloomBlur, autoExposure, composite;
     ComputePass oceanSpectrum, oceanFFT, oceanFinalize, debris;
 
     // geometry scaling: octahedral impostors (Task 1) + meshlet LOD heroes (Task 2)
@@ -123,6 +127,8 @@ private:
     void createPipelines();
     void loadAssets();
     void bakeRipples();
+    void bakeMicroDetail();
+    void loadColorLut();
     Image& texture(const std::string& path, bool srgb, Image& fallback);
     // vertexMode: 0 = no vertex buffer, 1 = position only, 2 = full Vertex
     VkPipeline createGraphicsPipeline(const std::string& vs, const std::string& fs, bool depthOnly, int vertexMode,

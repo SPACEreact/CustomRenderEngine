@@ -9,8 +9,9 @@ from __future__ import annotations
 import json
 import os
 
-from .scene_schema import (BEDS, CAMERA_MOVES, FRAMINGS, GRADES, LIGHT_MOODS, MUSIC_MOODS, PLACEMENTS,
-                           SCENE_SCHEMA, TAGS, normalize_scene)
+from .scene_schema import (BEDS, CAMERA_MOVES, DESTRUCTION_KINDS, DESTRUCTION_REGIONS, FRACTURE_STYLES,
+                           FRAMINGS, GRADES, LIGHT_MOODS, MUSIC_MOODS, PLACEMENTS, SCENE_SCHEMA, TAGS,
+                           normalize_scene)
 
 MODEL = os.environ.get("PIPELINE_LLM_MODEL", "claude-opus-5-5")
 
@@ -26,25 +27,28 @@ Rules:
   practical_lights are motivated lights (lamps, beacons, fires); color is a hex string, intensity 10..200,
   attach_to is the asset id it sits on (or "").
 - elements are placed props. asset is a short snake_case id. Prefer these built-in generators so they can be
-  built procedurally: galleon (multi-mast sailing warship with sails and rigging), lighthouse, ship (small boat),
-  rock, crate, pillar, tree, buoy, sphere, terrain, monument (large detailed stone hero mesh).
+  built procedurally: galleon (multi-mast sailing warship with sails and rigging), bridge (multi-span arched stone
+  bridge with piers), wall (fortified stone wall), lighthouse, ship (small boat), rock, crate, pillar, tree, buoy,
+  sphere, terrain, monument (large detailed stone hero mesh).
   placement is one of {PLACEMENTS}; use "center" for the single hero subject, "cluster" for rocks at the hero's
   base, "floating" for objects bobbing on water, "fleet" for several ships sailing in formation, "scatter" for crowds/foliage. count is the instance count.
-- Debris, splinters and wreckage are vfx.debris=true (GPU-instanced simulation), not elements.
-  vfx.ocean for open water, vfx.smoke / vfx.fire for volumetrics, storm_intensity 0..1.
-  vfx.battle=true for cannon fire / naval combat: the builder schedules timed explosions on the ships (fireballs,
-  thousands of wood splinters, smoke clouds, water spray, flash lights, cannon booms). Use camera.move
-  "through_fleet" for a low handheld camera moving between ships, and lighting.mood "stormy_day" for daytime storms.
+- Debris, splinters and wreckage are vfx.debris=true (rigid-body simulation), not elements.
+  vfx.ocean for open water/rivers, vfx.smoke / vfx.fire for volumetrics, storm_intensity 0..1.
+  vfx.battle=true for multi-ship cannon combat; vfx.destruction=true when structures/ships actually fracture, split,
+  collapse, dismast, breach, or dent on screen.
+- destruction_events: list of timed structural fracture or plastic deformation events per shot:
+  target (asset id), instance (0-based), kind in {DESTRUCTION_KINDS}, time (seconds into shot),
+  region in {DESTRUCTION_REGIONS}, radius (meters), impulse (m/s), dent_depth (meters), char_strength (0..1), splinters (count).
+  Whenever a shot splits/shatters/collapses/dismasts/breaches an asset, include "destructible" in that asset's tags
+  (and set destructible=true, fracture_pieces=24..48, fracture_style in {FRACTURE_STYLES}, interior_material e.g. raw_wood/concrete/stone/metal).
 - assets: one entry per element asset id with generator (closest built-in generator), material (stone, rock,
   wood, dark_wood, raw_wood, canvas, planks, metal, rust, painted, red_paint, concrete, sand, grass, foliage, glass, emissive),
   source "procedural" unless the notes give a file path ("file"), URL ("url") or request AI generation
   ("colab", put the description in prompt). path/prompt are "" when unused.
-  tags (subset of {TAGS}) drive the geometry-scaling systems: "foliage" (trees, bushes) and
-  "background_prop" (distant rocks, props seen only from afar) are baked once into octahedral impostors and can be
-  instanced by the tens of thousands (element count up to 100000, placement "scatter"); "hero" marks the
-  high-detail subject mesh (rendered through meshlet LOD with GPU culling). Use the user's .glb with source "file".
+  tags (subset of {TAGS}) drive the geometry-scaling & destruction systems: "foliage" / "background_prop" -> octahedral
+  impostors (up to 100000 instances); "hero" -> meshlet LOD; "destructible" -> cached pre-fractured rigid chunks.
 - audio.mood one of {MUSIC_MOODS}; audio.beds subset of {BEDS}; audio.user_file is a path the notes give, or "".
-- post.grade one of {GRADES}. title_card is the film title (or ""). overlay_text is on-screen text for a shot.
+- post.grade one of {GRADES}; post.look is an optional look preset name (e.g. storm_armada, golden_epic, noir_beacon, gritty_war, natural_film, or ""). title_card is the film title (or ""). overlay_text is on-screen text for a shot.
 - fps 24 and 960x540 unless the notes ask otherwise.
 Return only the JSON object."""
 

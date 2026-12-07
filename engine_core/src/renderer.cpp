@@ -27,12 +27,19 @@ namespace fs = std::filesystem;
 
 static constexpr int MAX_LIGHTS = 32;
 static constexpr int MAX_VOLUMES = 12;
-static constexpr int CSM_CASCADES = 3;
+static constexpr int CSM_CASCADES = 4;
 static constexpr int MAX_WAKES = 16;
-static constexpr float CSM_MAX_DIST = 600.f, CSM_LAMBDA = 0.75f;
+static constexpr float CSM_MAX_DIST = 600.f, CSM_LAMBDA = 0.78f;
 static constexpr VkFormat FMT_HDR = VK_FORMAT_R16G16B16A16_SFLOAT;
-// lit colour, motion-blur and bloom targets: packed HDR float (half the memory of RGBA16F, no clamping before ACES)
+// lit colour, motion-blur and bloom targets: packed HDR float (half the memory of RGBA16F, no clamping before tonemap)
 static constexpr VkFormat FMT_HDR_COLOR = VK_FORMAT_B10G11R11_UFLOAT_PACK32;
+
+struct GfxMaterialPC {
+    glm::vec4 tint;       // rgb = albedo tint, w = reserved
+    glm::vec4 emissive;   // rgb = emissive radiance, w = reserved
+    glm::vec4 pbrParams;  // x = roughnessScale, y = metallicScale, z = normalStrength, w = subsurface [0..1]
+};
+static_assert(sizeof(GfxMaterialPC) == 48, "GfxMaterialPC must be 48 bytes");
 
 struct FrameUBO {
     glm::mat4 viewProj, prevViewProj, invViewProj, lightViewProj;
@@ -43,12 +50,26 @@ struct FrameUBO {
     glm::vec4 lightColor[MAX_LIGHTS];
     glm::vec4 volA[MAX_VOLUMES], volB[MAX_VOLUMES], volC[MAX_VOLUMES], volD[MAX_VOLUMES], volE[MAX_VOLUMES];
     glm::vec4 hdriParams, rimDir, rimColor, keyDir;
-    glm::mat4 csm[CSM_CASCADES];   // light view-projection per cascade (atlas tile mapping applied in the shader)
-    glm::vec4 csmSplits;           // far distance of cascades 0..2, max shadow distance
-    glm::vec4 csmParams;           // tiles per row, tile size (px), blend band (fraction), -
+    glm::mat4 csm[CSM_CASCADES];   // 4 cascaded shadow maps in 2x2 atlas
+    glm::vec4 csmSplits;           // far distance of cascades 0..3 (w = max shadow distance)
+    glm::vec4 csmParams;           // tiles per row (2), tile size (px), blend band (fraction), shadowSoftness
+    glm::vec4 csmTexelWorld;       // exact world size of 1 shadow texel per cascade 0..3
     glm::vec4 wakeA[MAX_WAKES], wakeB[MAX_WAKES];
     glm::ivec4 wakeCount;
-    glm::vec4 postParams;
+    glm::vec4 postParams;          // vignette, grain, bloom levels, bloomKnee
+    glm::vec4 oceanWind;           // windDir.x, windDir.y, windSpeed, ssrStrength
+    // Look Preset blocks (matching common.glsl bit-for-bit)
+    glm::vec4 lookLight;           // contactShadowStrength, contactShadowLength, gtaoStrength, gtaoRadius
+    glm::vec4 lookAtmo;            // mieG, mieIntensity, godRaysStrength, godRaysDensity
+    glm::vec4 lookMat;             // microDetailStrength, microDetailScale, waterlineWetness, wetClearcoatStrength
+    glm::vec4 lookMat2;            // specularAaStrength, subsurfaceStrength, haloStrength, autoExposureWeight
+    glm::vec4 lookColorA;          // tonemapMode, lutStrength, temperature, tint
+    glm::vec4 lookColorB;          // contrast, saturation, vibrance, halationStrength
+    glm::vec4 lookLift;            // lift.rgb, chromaticAberration
+    glm::vec4 lookGamma;           // gamma.rgb, sharpen
+    glm::vec4 lookGain;            // gain.rgb, 0
+    glm::vec4 lookShadowTint;      // shadowTint.rgb, 0
+    glm::vec4 lookHighTint;        // highlightTint.rgb, 0
 };
 
 struct InstanceGPU {
@@ -114,8 +135,9 @@ Renderer::~Renderer() {
     vk.destroyFence(simFence);
     vk.freeCommandBuffer(oceanCb);
     vk.freeCommandBuffer(simCb);
-    for (ComputePass* p : {&lighting, &volume, &mbTile, &mbGather, &bloomDown, &bloomBlur, &composite, &oceanSpectrum,
-                           &oceanFFT, &oceanFinalize, &debris})
+    for (ComputePass* p : {&gtao, &gtaoBlur, &volFog, &volFogBlur, &lighting, &volume, &ssrWater, &ssrBlend,
+                           &mbTile, &mbGather, &bloomDown, &bloomBlur, &autoExposure, &composite,
+                           &oceanSpectrum, &oceanFFT, &oceanFinalize, &debris})
         p->destroy(vk);
     clusterCull.destroy(vk);
     for (VkPipeline p : {gbufferPipe, oceanPipe, shadowPipe, impostorPipe, impostorShadowPipe, meshletPipe})
@@ -134,16 +156,19 @@ Renderer::~Renderer() {
     }
     vk.destroyBuffer(cullStats);
     if (atlasSampler) vkDestroySampler(vk.device, atlasSampler, nullptr);
-    for (auto l : {frameLayout, materialLayout, instanceLayout}) vkDestroyDescriptorSetLayout(vk.device, l, nullptr);
+    for (auto l : {frameLayout, materialLayout, instanceLayout, gfxInstanceLayout})
+        if (l) vkDestroyDescriptorSetLayout(vk.device, l, nullptr);
     for (auto& [k, m] : meshes) { vk.destroyBuffer(m.vbo); vk.destroyBuffer(m.ibo); }
     vk.destroyBuffer(oceanGrid.vbo);
     vk.destroyBuffer(oceanGrid.ibo);
     for (auto& [k, t] : textures) vk.destroyImage(t);
-    for (Image* i : {&texWhite, &texFlatNormal, &texDefaultORM, &volumeTex, &volumeDummy, &gAlbedo, &gNormal, &gEmissive,
-                     &gMotion, &gDepth, &shadowMap, &hdrA, &hdrB, &tileMax, &ldr, &oceanDisp, &oceanNormal, &rippleTex})
+    for (Image* i : {&texWhite, &texFlatNormal, &texDefaultORM, &texMicroDetail, &volumeTex, &volumeDummy, &lutTex,
+                     &gAlbedo, &gNormal, &gEmissive, &gMotion, &gDepth, &shadowMap,
+                     &aoRaw, &aoTemp, &volFogA, &volFogB, &ssrRT,
+                     &hdrA, &hdrB, &tileMax, &ldr, &oceanDisp, &oceanNormal, &rippleTex})
         vk.destroyImage(*i);
     for (auto& b : bloomMip) vk.destroyImage(b);
-    for (Buffer* b : {&ubo, &instances, &particles, &hdrReadback, &oceanH0, &oceanFields, &oceanReadback})
+    for (Buffer* b : {&ubo, &instances, &dummyDeformBuffer, &exposureBuf, &particles, &hdrReadback, &oceanH0, &oceanFields, &oceanReadback})
         vk.destroyBuffer(*b);
     for (VkSampler s : {linearRepeat, linearClamp, nearestClamp, shadowSampler}) vkDestroySampler(vk.device, s, nullptr);
 }
@@ -153,7 +178,8 @@ void Renderer::createTargets() {
     const VkImageUsageFlags st = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
                                  VK_IMAGE_USAGE_TRANSFER_DST_BIT;
     VkExtent3D full{W, H, 1}, half{std::max(1u, W / 2), std::max(1u, H / 2), 1};
-    gAlbedo = vk.createImage(full, VK_FORMAT_R8G8B8A8_UNORM, rt);
+    // Hardware sRGB target eliminates 8-bit linear banding in dark wood & shadows (alpha AO stays linear, 0 extra VRAM)
+    gAlbedo = vk.createImage(full, VK_FORMAT_R8G8B8A8_SRGB, rt);
     gNormal = vk.createImage(full, FMT_HDR, rt);
     gEmissive = vk.createImage(full, FMT_HDR, rt);
     gMotion = vk.createImage(full, FMT_HDR, rt);
@@ -161,12 +187,16 @@ void Renderer::createTargets() {
     uint32_t sm = (uint32_t)scene.shadowMapSize;
     shadowMap = vk.createImage({sm, sm, 1}, VK_FORMAT_D32_SFLOAT,
                                VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT);
+    aoRaw = vk.createImage(half, VK_FORMAT_R8_UNORM, st, VK_IMAGE_TYPE_2D, 1, "render_targets");
+    aoTemp = vk.createImage(half, VK_FORMAT_R8_UNORM, st, VK_IMAGE_TYPE_2D, 1, "render_targets");
+    volFogA = vk.createImage(half, FMT_HDR, st, VK_IMAGE_TYPE_2D, 1, "render_targets");
+    volFogB = vk.createImage(half, FMT_HDR, st, VK_IMAGE_TYPE_2D, 1, "render_targets");
+    ssrRT = vk.createImage(half, FMT_HDR, st, VK_IMAGE_TYPE_2D, 1, "render_targets");
     hdrA = vk.createImage(full, FMT_HDR_COLOR, st);
     hdrB = vk.createImage(full, FMT_HDR_COLOR, st);
     tileMax = vk.createImage({groups(W, 16), groups(H, 16), 1}, VK_FORMAT_R16G16_SFLOAT, st);
     for (int i = 0; i < BLOOM_LEVELS; ++i)
         bloomMip[i] = vk.createImage({std::max(1u, W >> (i + 1)), std::max(1u, H >> (i + 1)), 1}, FMT_HDR_COLOR, st);
-    (void)half;
     ldr = vk.createImage(full, VK_FORMAT_R8G8B8A8_UNORM, st);
     uint32_t N = (uint32_t)oceanN;
     oceanDisp = vk.createImage({N, N, 1}, FMT_HDR, st);
@@ -174,17 +204,24 @@ void Renderer::createTargets() {
 
     // everything lives in GENERAL for the whole run (offline renderer: simplicity over micro-perf)
     VkCommandBuffer cb = vk.beginOneShot();
-    std::vector<Image*> all = {&gAlbedo, &gNormal, &gEmissive, &gMotion, &gDepth, &shadowMap, &hdrA, &hdrB, &tileMax,
-                               &ldr, &oceanDisp, &oceanNormal};
+    std::vector<Image*> all = {&gAlbedo, &gNormal, &gEmissive, &gMotion, &gDepth, &shadowMap,
+                               &aoRaw, &aoTemp, &volFogA, &volFogB, &ssrRT,
+                               &hdrA, &hdrB, &tileMax, &ldr, &oceanDisp, &oceanNormal};
     for (auto& b : bloomMip) all.push_back(&b);
     for (Image* i : all)
         VkCore::imageBarrier(cb, i->image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_NONE, 0,
                              VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT,
                              i->aspect);
     VkClearColorValue zero{};
+    VkClearColorValue one{{1.f, 1.f, 1.f, 1.f}};
     VkImageSubresourceRange rng{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
     vkCmdClearColorImage(cb, oceanDisp.image, VK_IMAGE_LAYOUT_GENERAL, &zero, 1, &rng);
     vkCmdClearColorImage(cb, oceanNormal.image, VK_IMAGE_LAYOUT_GENERAL, &zero, 1, &rng);
+    vkCmdClearColorImage(cb, aoRaw.image, VK_IMAGE_LAYOUT_GENERAL, &one, 1, &rng);
+    vkCmdClearColorImage(cb, aoTemp.image, VK_IMAGE_LAYOUT_GENERAL, &one, 1, &rng);
+    vkCmdClearColorImage(cb, volFogA.image, VK_IMAGE_LAYOUT_GENERAL, &zero, 1, &rng);
+    vkCmdClearColorImage(cb, volFogB.image, VK_IMAGE_LAYOUT_GENERAL, &zero, 1, &rng);
+    vkCmdClearColorImage(cb, ssrRT.image, VK_IMAGE_LAYOUT_GENERAL, &zero, 1, &rng);
     vk.endOneShot(cb);
 
     ubo = vk.createBuffer(sizeof(FrameUBO), VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, true);
@@ -201,6 +238,23 @@ void Renderer::createTargets() {
     oceanFields = vk.createBuffer((VkDeviceSize)N * N * 8 * 3, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, false);
     oceanReadback = vk.createBuffer((VkDeviceSize)N * N * 8, VK_BUFFER_USAGE_TRANSFER_DST_BIT,
                                     BufferMem::HostReadback, "host_visible");
+
+    // Zeroed 4128 B DeformBuffer placeholder for #15 deform.glsl contract (swapped to DestructionRenderer in G3)
+    dummyDeformBuffer = vk.createBuffer(4128, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, false, "buffers");
+    {
+        std::vector<uint8_t> zbuf(4128, 0);
+        glm::vec4 dummyMeta(0.f, 0.f, 0.f, -1.f);
+        std::memcpy(zbuf.data() + 4112, &dummyMeta, sizeof(dummyMeta));
+        vk.upload(dummyDeformBuffer, zbuf.data(), zbuf.size());
+    }
+    // 256-bin histogram + adaptedMul = 1.0f SSBO for optional auto-exposure
+    struct ExposureInit {
+        uint32_t hist[256] = {};
+        float adaptedMul = 1.f, targetMul = 1.f, pad0 = 0.f, pad1 = 0.f;
+    } expInit{};
+    exposureBuf = vk.createBuffer(sizeof(ExposureInit),
+                                  VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, false, "buffers");
+    vk.upload(exposureBuf, &expInit, sizeof(expInit));
 
     size_t maxInst = 1, maxParticles = 1;
     for (auto& s : scene.shots) {
@@ -229,11 +283,14 @@ void Renderer::createTargets() {
     };
     texWhite = solid(255, 255, 255, VK_FORMAT_R8G8B8A8_SRGB);
     texFlatNormal = solid(128, 128, 255, VK_FORMAT_R8G8B8A8_UNORM);
-    texDefaultORM = solid(200, 0, 255, VK_FORMAT_R8G8B8A8_UNORM);
+    // Neutral (1,1,1) ORM fallback: MaterialDesc roughnessScale/metallicScale carry exact defaults (0.784/0.0 when untextured)
+    texDefaultORM = solid(255, 255, 255, VK_FORMAT_R8G8B8A8_UNORM);
     volumeDummy = vk.createImage({1, 1, 1}, VK_FORMAT_R8_UNORM, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
                                  VK_IMAGE_TYPE_3D);
     uint8_t z = 0;
     vk.uploadImage(volumeDummy, &z, 1, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    bakeMicroDetail();
+    loadColorLut();
 }
 
 Image& Renderer::texture(const std::string& path, bool srgb, Image& fallback) {
@@ -332,6 +389,137 @@ void Renderer::bakeRipples() {
     rippleTex = vk.createImage({N, N, 1}, VK_FORMAT_BC7_UNORM_BLOCK, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
                                VK_IMAGE_TYPE_2D, (uint32_t)levels.size(), "material_textures");
     vk.uploadImageLevels(rippleTex, levels, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+}
+
+// Shared tileable 256^2 micro-detail normal (RG, OpenGL +Y up) + roughness breakup (B) + grain (A), BC7 + mips (~85 KB VRAM).
+void Renderer::bakeMicroDetail() {
+    const uint32_t N = 256;
+    std::vector<float> h((size_t)N * N, 0.f), g((size_t)N * N, 0.f);
+    std::mt19937 rng(4242);
+    std::uniform_real_distribution<float> U(0.f, 1.f);
+    struct Wave { int kx, ky; float amp, ph; };
+    std::vector<Wave> w1, w2;
+    for (int i = 0; i < 80; ++i) {
+        float ang = U(rng) * 6.2831853f, k = 3.f + std::pow(U(rng), 1.3f) * 32.f;
+        int kx = (int)std::lround(std::cos(ang) * k), ky = (int)std::lround(std::sin(ang) * k);
+        if (!kx && !ky) continue;
+        float a = 1.f / std::pow((float)(kx * kx + ky * ky), 0.55f);
+        w1.push_back({kx, ky, a, U(rng) * 6.2831853f});
+        w2.push_back({kx, ky, a, U(rng) * 6.2831853f});
+    }
+    float hMin = 1e9f, hMax = -1e9f, gMin = 1e9f, gMax = -1e9f;
+    for (uint32_t y = 0; y < N; ++y)
+        for (uint32_t x = 0; x < N; ++x) {
+            float u = (float)x / N, v = (float)y / N, s1 = 0.f, s2 = 0.f;
+            for (auto& w : w1) s1 += w.amp * std::sin(6.2831853f * (w.kx * u + w.ky * v) + w.ph);
+            for (auto& w : w2) s2 += w.amp * std::sin(6.2831853f * (w.kx * u + w.ky * v) + w.ph);
+            h[(size_t)y * N + x] = s1;
+            g[(size_t)y * N + x] = s2;
+            hMin = std::min(hMin, s1); hMax = std::max(hMax, s1);
+            gMin = std::min(gMin, s2); gMax = std::max(gMax, s2);
+        }
+    for (float& v : h) v = (v - hMin) / std::max(hMax - hMin, 1e-6f);
+    for (float& v : g) v = (v - gMin) / std::max(gMax - gMin, 1e-6f);
+
+    RGBA8Level base;
+    base.width = base.height = N;
+    base.pixels.resize((size_t)N * N * 4);
+    for (uint32_t y = 0; y < N; ++y)
+        for (uint32_t x = 0; x < N; ++x) {
+            auto H = [&](int xx, int yy) { return h[(size_t)((yy + N) % N) * N + (xx + N) % N]; };
+            float dx = (H((int)x + 1, (int)y) - H((int)x - 1, (int)y)) * 1.6f;
+            float dy = (H((int)x, (int)y + 1) - H((int)x, (int)y - 1)) * 1.6f;
+            // OpenGL tangent convention (+Y up in image): -dx, +dy
+            glm::vec3 n = glm::normalize(glm::vec3(-dx, dy, 1.f));
+            uint8_t* p = &base.pixels[((size_t)y * N + x) * 4];
+            p[0] = (uint8_t)std::lround((n.x * 0.5f + 0.5f) * 255.f);
+            p[1] = (uint8_t)std::lround((n.y * 0.5f + 0.5f) * 255.f);
+            p[2] = (uint8_t)std::lround(std::clamp(g[(size_t)y * N + x], 0.f, 1.f) * 255.f);
+            p[3] = (uint8_t)std::lround(std::clamp(h[(size_t)y * N + x], 0.f, 1.f) * 255.f);
+        }
+    std::vector<std::vector<uint8_t>> levels;
+    RGBA8Level cur = base;
+    for (;;) {
+        levels.push_back(encodeBC7(cur, false));
+        if (cur.width <= 4) break;
+        RGBA8Level nx;
+        nx.width = nx.height = cur.width / 2;
+        nx.pixels.resize((size_t)nx.width * nx.height * 4);
+        for (uint32_t y = 0; y < nx.height; ++y)
+            for (uint32_t x = 0; x < nx.width; ++x)
+                for (int c = 0; c < 4; ++c) {
+                    int a = 0;
+                    for (int dy = 0; dy < 2; ++dy)
+                        for (int dx = 0; dx < 2; ++dx)
+                            a += cur.pixels[(((size_t)y * 2 + dy) * cur.width + x * 2 + dx) * 4 + c];
+                    nx.pixels[((size_t)y * nx.width + x) * 4 + c] = (uint8_t)((a + 2) / 4);
+                }
+        cur = std::move(nx);
+    }
+    texMicroDetail = vk.createImage({N, N, 1}, VK_FORMAT_BC7_UNORM_BLOCK,
+                                    VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+                                    VK_IMAGE_TYPE_2D, (uint32_t)levels.size(), "material_textures");
+    vk.uploadImageLevels(texMicroDetail, levels, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+}
+
+// Loads optional 33^3 Adobe/Iridas .cube 3D LUT from LookDesc::lutPath, else uploads a 2^3 identity 3D LUT.
+void Renderer::loadColorLut() {
+    lutLoaded = false;
+    uint32_t sz = 2;
+    std::vector<uint16_t> data;
+    if (!scene.look.lutPath.empty()) {
+        fs::path p = fs::path(scene.look.lutPath).is_absolute() ? fs::path(scene.look.lutPath)
+                                                                : fs::path(opt.root) / scene.look.lutPath;
+        std::ifstream f(p);
+        if (f) {
+            std::string line;
+            uint32_t cubeSz = 0;
+            std::vector<glm::vec3> vals;
+            while (std::getline(f, line)) {
+                if (line.empty() || line[0] == '#') continue;
+                if (line.rfind("LUT_3D_SIZE", 0) == 0) {
+                    cubeSz = (uint32_t)std::strtoul(line.c_str() + 11, nullptr, 10);
+                    if (cubeSz >= 2 && cubeSz <= 65) vals.reserve((size_t)cubeSz * cubeSz * cubeSz);
+                    continue;
+                }
+                float r = 0.f, g = 0.f, b = 0.f;
+                if (std::sscanf(line.c_str(), "%f %f %f", &r, &g, &b) == 3) vals.push_back({r, g, b});
+            }
+            if (cubeSz >= 2 && cubeSz <= 65 && vals.size() == (size_t)cubeSz * cubeSz * cubeSz) {
+                sz = cubeSz;
+                data.resize(vals.size() * 4);
+                for (size_t i = 0; i < vals.size(); ++i) {
+                    data[i * 4 + 0] = floatToHalf(vals[i].r);
+                    data[i * 4 + 1] = floatToHalf(vals[i].g);
+                    data[i * 4 + 2] = floatToHalf(vals[i].b);
+                    data[i * 4 + 3] = floatToHalf(1.f);
+                }
+                lutLoaded = true;
+                std::printf("[engine] color LUT: %s (%u^3)\n", p.string().c_str(), sz);
+            } else {
+                std::fprintf(stderr, "[engine] warning: invalid .cube LUT %s (using identity)\n", p.string().c_str());
+            }
+        } else {
+            std::fprintf(stderr, "[engine] warning: cannot open LUT %s (using identity)\n", p.string().c_str());
+        }
+    }
+    if (!lutLoaded) {
+        sz = 2;
+        data.resize(8 * 4);
+        for (uint32_t b = 0; b < 2; ++b)
+            for (uint32_t g = 0; g < 2; ++g)
+                for (uint32_t r = 0; r < 2; ++r) {
+                    size_t i = ((size_t)b * 4 + g * 2 + r) * 4;
+                    data[i + 0] = floatToHalf((float)r);
+                    data[i + 1] = floatToHalf((float)g);
+                    data[i + 2] = floatToHalf((float)b);
+                    data[i + 3] = floatToHalf(1.f);
+                }
+    }
+    lutTex = vk.createImage({sz, sz, sz}, VK_FORMAT_R16G16B16A16_SFLOAT,
+                            VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+                            VK_IMAGE_TYPE_3D, 1, "material_textures");
+    vk.uploadImage(lutTex, data.data(), data.size() * sizeof(uint16_t), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
 }
 
 void Renderer::loadAssets() {
@@ -458,11 +646,21 @@ void Renderer::createPipelines() {
     const auto VF = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT;
     const auto CIS = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, SI = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
                UB = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, SB = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-    frameLayout = layout({UB}, VF);
+    {   // frameLayout (set 0): binding 0 = Frame UBO (VF), binding 1 = texMicroDetail (FRAGMENT)
+        VkDescriptorSetLayoutBinding fb[2] = {
+            {0, UB, 1, VF, nullptr},
+            {1, CIS, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
+        };
+        VkDescriptorSetLayoutCreateInfo li{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
+        li.bindingCount = 2;
+        li.pBindings = fb;
+        VK_CHECK(vkCreateDescriptorSetLayout(vk.device, &li, nullptr, &frameLayout));
+    }
     materialLayout = layout({CIS, CIS, CIS}, VF);
-    instanceLayout = layout({SB}, VK_SHADER_STAGE_VERTEX_BIT);
-    VkDescriptorSetLayout sets[3] = {frameLayout, materialLayout, instanceLayout};
-    VkPushConstantRange pr{VK_SHADER_STAGE_FRAGMENT_BIT, 0, 32};
+    instanceLayout = layout({SB}, VK_SHADER_STAGE_VERTEX_BIT);            // 1-binding: impostorLayout
+    gfxInstanceLayout = layout({SB, SB}, VK_SHADER_STAGE_VERTEX_BIT);     // 2-binding: instances + deformBuffer
+    VkDescriptorSetLayout sets[3] = {frameLayout, materialLayout, gfxInstanceLayout};
+    VkPushConstantRange pr{VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(GfxMaterialPC)};
     VkPipelineLayoutCreateInfo pli{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
     pli.setLayoutCount = 3;
     pli.pSetLayouts = sets;
@@ -482,11 +680,11 @@ void Renderer::createPipelines() {
         VK_CHECK(vkAllocateDescriptorSets(vk.device, &ai, &s));
         return s;
     };
-    frameSet = alloc(frameLayout);
-    writeDescriptors(vk, frameSet, {{UB, 0, 0, {}, ubo.buffer}});
-    instanceSet = alloc(instanceLayout);
-    writeDescriptors(vk, instanceSet, {{SB, 0, 0, {}, instances.buffer}});
     const auto RO = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, G = VK_IMAGE_LAYOUT_GENERAL;
+    frameSet = alloc(frameLayout);
+    writeDescriptors(vk, frameSet, {{UB, 0, 0, {}, ubo.buffer}, {CIS, texMicroDetail.view, linearRepeat, RO}});
+    instanceSet = alloc(gfxInstanceLayout);
+    writeDescriptors(vk, instanceSet, {{SB, 0, 0, {}, instances.buffer}, {SB, 0, 0, {}, dummyDeformBuffer.buffer}});
     for (auto& [name, m] : scene.materials) {
         VkDescriptorSet s = alloc(materialLayout);
         writeDescriptors(vk, s, {{CIS, texture(m.albedo, true, texWhite).view, linearRepeat, RO},
@@ -501,31 +699,63 @@ void Renderer::createPipelines() {
                                     {CIS, rippleTex.view, linearRepeat, RO}});
 
     const std::string d = opt.shaderDir + "/";
-    lighting.create(vk, d + "lighting.comp.spv", {UB, CIS, CIS, CIS, CIS, CIS, CIS, SI, CIS, CIS, CIS, CIS});
+    // Half-res GTAO + 2-pass separable bilateral blur
+    gtao.create(vk, d + "gtao.comp.spv", {UB, CIS, CIS, CIS, SI});
+    gtao.addSet(vk, {{UB, 0, 0, {}, ubo.buffer}, {CIS, gDepth.view, nearestClamp}, {CIS, gNormal.view, nearestClamp},
+                     {CIS, gMotion.view, nearestClamp}, {SI, aoRaw.view}});
+    gtaoBlur.create(vk, d + "gtao_blur.comp.spv", {UB, CIS, CIS, CIS, SI}, 16);
+    gtaoBlur.addSet(vk, {{UB, 0, 0, {}, ubo.buffer}, {CIS, aoRaw.view, linearClamp}, {CIS, gDepth.view, nearestClamp},
+                         {CIS, gNormal.view, nearestClamp}, {SI, aoTemp.view}});
+    gtaoBlur.addSet(vk, {{UB, 0, 0, {}, ubo.buffer}, {CIS, aoTemp.view, linearClamp}, {CIS, gDepth.view, nearestClamp},
+                         {CIS, gNormal.view, nearestClamp}, {SI, aoRaw.view}});
+    // Half-res volumetric CSM god rays + 2-pass bilateral blur
+    volFog.create(vk, d + "vol_fog.comp.spv", {UB, CIS, CIS, SI});
+    volFog.addSet(vk, {{UB, 0, 0, {}, ubo.buffer}, {CIS, gDepth.view, nearestClamp}, {CIS, shadowMap.view, shadowSampler},
+                       {SI, volFogA.view}});
+    volFogBlur.create(vk, d + "vol_fog_blur.comp.spv", {UB, CIS, SI}, 16);
+    volFogBlur.addSet(vk, {{UB, 0, 0, {}, ubo.buffer}, {CIS, volFogA.view, linearClamp}, {SI, volFogB.view}});
+    volFogBlur.addSet(vk, {{UB, 0, 0, {}, ubo.buffer}, {CIS, volFogB.view, linearClamp}, {SI, volFogA.view}});
+
+    // Deferred PBR lighting (IBL cleanly in SHADER_READ_ONLY_OPTIMAL + blurred GTAO & volFog)
+    lighting.create(vk, d + "lighting.comp.spv",
+                    {UB, CIS, CIS, CIS, CIS, CIS, CIS, SI, CIS, CIS, CIS, CIS, CIS, CIS});
     lighting.addSet(vk, {{UB, 0, 0, {}, ubo.buffer}, {CIS, gAlbedo.view, nearestClamp}, {CIS, gNormal.view, nearestClamp},
                          {CIS, gEmissive.view, nearestClamp}, {CIS, gMotion.view, nearestClamp},
                          {CIS, gDepth.view, nearestClamp}, {CIS, shadowMap.view, shadowSampler}, {SI, hdrA.view},
-                         {CIS, ibl.hdri.view, ibl.hdriSampler, RO}, {CIS, ibl.irradiance.img.view, ibl.cubeSampler, G},
-                         {CIS, ibl.prefiltered.img.view, ibl.cubeSampler, G}, {CIS, ibl.brdfLut.view, ibl.lutSampler, G}});
-    volume.create(vk, d + "volume.comp.spv", {UB, CIS, CIS, SI});
+                         {CIS, ibl.hdri.view, ibl.hdriSampler, RO}, {CIS, ibl.irradiance.img.view, ibl.cubeSampler, RO},
+                         {CIS, ibl.prefiltered.img.view, ibl.cubeSampler, RO}, {CIS, ibl.brdfLut.view, ibl.lutSampler, RO},
+                         {CIS, aoRaw.view, linearClamp}, {CIS, volFogA.view, linearClamp}});
+    volume.create(vk, d + "volume.comp.spv", {UB, CIS, CIS, SI, CIS});
     volume.addSet(vk, {{UB, 0, 0, {}, ubo.buffer}, {CIS, volumeDummy.view, linearClamp, RO},
-                       {CIS, gDepth.view, nearestClamp}, {SI, hdrA.view}});
+                       {CIS, gDepth.view, nearestClamp}, {SI, hdrA.view},
+                       {CIS, ibl.irradiance.img.view, ibl.cubeSampler, RO}});
+    // Screen-space water & wet clearcoat reflections (after Lighting + Volume + Smoke)
+    ssrWater.create(vk, d + "ssr_water.comp.spv", {UB, CIS, CIS, CIS, CIS, SI});
+    ssrWater.addSet(vk, {{UB, 0, 0, {}, ubo.buffer}, {CIS, hdrA.view, linearClamp}, {CIS, gDepth.view, nearestClamp},
+                         {CIS, gNormal.view, nearestClamp}, {CIS, gMotion.view, nearestClamp}, {SI, ssrRT.view}});
+    ssrBlend.create(vk, d + "ssr_blend.comp.spv", {UB, CIS, CIS, CIS, CIS, SI});
+    ssrBlend.addSet(vk, {{UB, 0, 0, {}, ubo.buffer}, {CIS, ssrRT.view, linearClamp}, {CIS, gNormal.view, nearestClamp},
+                         {CIS, gMotion.view, nearestClamp}, {CIS, gDepth.view, nearestClamp}, {SI, hdrA.view}});
     mbTile.create(vk, d + "mb_tile.comp.spv", {UB, CIS, SI});
     mbTile.addSet(vk, {{UB, 0, 0, {}, ubo.buffer}, {CIS, gMotion.view, nearestClamp}, {SI, tileMax.view}});
     mbGather.create(vk, d + "mb_gather.comp.spv", {UB, CIS, CIS, CIS, CIS, SI});
     mbGather.addSet(vk, {{UB, 0, 0, {}, ubo.buffer}, {CIS, hdrA.view, linearClamp}, {CIS, gMotion.view, nearestClamp},
                          {CIS, gDepth.view, nearestClamp}, {CIS, tileMax.view, nearestClamp}, {SI, hdrB.view}});
-    // dual-Kawase bloom: down chain hdrB -> mip0 (bright pass) -> ... -> mip4, then up chain mip4 -> ... -> mip0
+    // 13-tap Karis anti-firefly bloom down chain + 9-tap tent up chain
     bloomDown.create(vk, d + "kawase_down.comp.spv", {UB, CIS, SI}, 16);
     for (int i = 0; i < BLOOM_LEVELS; ++i)
         bloomDown.addSet(vk, {{UB, 0, 0, {}, ubo.buffer}, {CIS, i == 0 ? hdrB.view : bloomMip[i - 1].view, linearClamp},
                               {SI, bloomMip[i].view}});
     bloomBlur.create(vk, d + "kawase_up.comp.spv", {UB, CIS, SI});
-    for (int i = 0; i < BLOOM_LEVELS - 1; ++i)   // set i: mip[i+1] -> mip[i]
+    for (int i = 0; i < BLOOM_LEVELS - 1; ++i)
         bloomBlur.addSet(vk, {{UB, 0, 0, {}, ubo.buffer}, {CIS, bloomMip[i + 1].view, linearClamp}, {SI, bloomMip[i].view}});
-    composite.create(vk, d + "composite.comp.spv", {UB, CIS, CIS, SI});
-    composite.addSet(vk, {{UB, 0, 0, {}, ubo.buffer}, {CIS, hdrB.view, nearestClamp}, {CIS, bloomMip[0].view, linearClamp},
-                          {SI, ldr.view}});
+    // Optional 256-bin histogram auto-exposure
+    autoExposure.create(vk, d + "auto_exposure.comp.spv", {UB, CIS, SB}, 16);
+    autoExposure.addSet(vk, {{UB, 0, 0, {}, ubo.buffer}, {CIS, hdrB.view, nearestClamp}, {SB, 0, 0, {}, exposureBuf.buffer}});
+    // AgX / ACES + float color grading + optional 3D LUT + post-sRGB grain + IGN dither
+    composite.create(vk, d + "composite.comp.spv", {UB, CIS, CIS, SI, CIS, SB});
+    composite.addSet(vk, {{UB, 0, 0, {}, ubo.buffer}, {CIS, hdrB.view, linearClamp}, {CIS, bloomMip[0].view, linearClamp},
+                          {SI, ldr.view}, {CIS, lutTex.view, linearClamp, RO}, {SB, 0, 0, {}, exposureBuf.buffer}});
     oceanSpectrum.create(vk, d + "ocean_spectrum.comp.spv", {SB, SB}, 16);
     oceanSpectrum.addSet(vk, {{SB, 0, 0, {}, oceanH0.buffer}, {SB, 0, 0, {}, oceanFields.buffer}});
     oceanFFT.create(vk, d + "ocean_fft.comp.spv", {SB}, 16);
@@ -536,8 +766,8 @@ void Renderer::createPipelines() {
     debris.addSet(vk, {{SB, 0, 0, {}, particles.buffer}, {SB, 0, 0, {}, instances.buffer},
                        {CIS, oceanDisp.view, linearRepeat, G}});
     smoke.init(vk, opt.root, scene.flipbooks, opt.shaderDir,
-               {&gDepth, &hdrA, &ibl.irradiance.img, nearestClamp, linearClamp, ibl.cubeSampler, ubo.buffer, frameLayout,
-                frameSet, W, H});
+               {&gDepth, &hdrA, &ibl.irradiance.img, &shadowMap, nearestClamp, linearClamp, ibl.cubeSampler, shadowSampler,
+                ubo.buffer, frameLayout, frameSet, W, H});
 }
 
 // ============================================================================ geometry scaling
@@ -730,7 +960,9 @@ void Renderer::loadVolume(const std::string& name) {
                                           {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, volumeTex.view, linearClamp,
                                            VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
                                           {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, gDepth.view, nearestClamp},
-                                          {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, hdrA.view}});
+                                          {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, hdrA.view},
+                                          {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, ibl.irradiance.img.view,
+                                           ibl.cubeSampler, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL}});
     loadedVolume = name;
     std::printf("[engine] volume %s %dx%dx%d\n", name.c_str(), nx, ny, nz);
 }
@@ -945,9 +1177,10 @@ void Renderer::renderFrame(const ShotDesc& shot, int frame, std::vector<DrawRunt
     if (first) prevViewProj = vpm;
 
     const LightingDesc& L = shot.lighting;
+    const LookDesc& K = scene.look;
     glm::vec3 keyDir = L.rim ? L.rimDir : L.sunDir;   // shadows follow the key light (rim backlight when present)
     glm::vec3 up = std::fabs(keyDir.y) > 0.95f ? glm::vec3(0, 0, 1) : glm::vec3(0, 1, 0);
-    // ---- cascaded shadow maps: 3 cascades, practical split scheme, bounding-sphere fit + texel snapping
+    // ---- cascaded shadow maps: 4 cascades (all 4 tiles of 2x2 atlas), practical splits + exact texelWorld
     const float nearP = 0.1f, tanH = std::tan(glm::radians(cam.fov) * 0.5f), aspect = (float)W / (float)H;
     const uint32_t tilesPerRow = 2, tile = (uint32_t)scene.shadowMapSize / tilesPerRow;
     glm::vec3 fwd = glm::normalize(cam.target - cam.pos);
@@ -958,7 +1191,7 @@ void Renderer::renderFrame(const ShotDesc& shot, int frame, std::vector<DrawRunt
         float f = (float)i / CSM_CASCADES;
         splits[i] = CSM_LAMBDA * nearP * std::pow(CSM_MAX_DIST / nearP, f) + (1.f - CSM_LAMBDA) * (nearP + (CSM_MAX_DIST - nearP) * f);
     }
-    auto fitCascade = [&](float d0, float d1, uint32_t res) {
+    auto fitCascade = [&](float d0, float d1, uint32_t res, float& outTexelWorld) {
         glm::vec3 c[8];
         int k = 0;
         for (float d : {d0, d1})
@@ -972,13 +1205,16 @@ void Renderer::renderFrame(const ShotDesc& shot, int frame, std::vector<DrawRunt
         r = std::ceil(r * 8.f) / 8.f;                       // fixed size per slice: no shimmering
         glm::mat4 lview = glm::lookAt(center + keyDir * (r + 500.f), center, up);
         float texel = 2.f * r / (float)res;
+        outTexelWorld = texel;
         glm::vec4 o = lview * glm::vec4(center, 1.f);
         lview = glm::translate(glm::mat4(1), glm::vec3(-std::fmod(o.x, texel), -std::fmod(o.y, texel), 0.f)) * lview;
         return glm::ortho(-r, r, -r, r, 1.f, 2.f * r + 1000.f) * lview;
     };
     glm::mat4 csm[CSM_CASCADES];
-    for (int i = 0; i < CSM_CASCADES; ++i) csm[i] = fitCascade(splits[i], splits[i + 1], tile);
-    glm::mat4 lvp = fitCascade(nearP, CSM_MAX_DIST, tile);   // union of all cascades: meshlet shadow culling
+    glm::vec4 csmTexelWorld(0.f);
+    for (int i = 0; i < CSM_CASCADES; ++i) csm[i] = fitCascade(splits[i], splits[i + 1], tile, csmTexelWorld[i]);
+    float dummyTexel = 0.f;
+    glm::mat4 lvp = fitCascade(nearP, CSM_MAX_DIST, tile, dummyTexel);   // union of all cascades: meshlet shadow culling
 
     FrameUBO u{};
     u.viewProj = vpm;
@@ -986,25 +1222,48 @@ void Renderer::renderFrame(const ShotDesc& shot, int frame, std::vector<DrawRunt
     u.invViewProj = glm::inverse(vpm);
     u.lightViewProj = lvp;
     float flash = lightningFlash(L, t) * L.lightningIntensity * 0.15f;
+    float effExposure = L.exposure * std::exp2(K.exposureEv);
+    float effBloomStr = K.bloomStrength >= 0.f ? K.bloomStrength : (L.bloomStrength * K.bloomStrengthMul);
+    float effBloomThr = K.bloomThreshold >= 0.f ? K.bloomThreshold : L.bloomThreshold;
+    float effVignette = K.vignette >= 0.f ? K.vignette : scene.vignette;
+    float effGrain = K.grain >= 0.f ? K.grain : scene.grain;
+    float skyHorizonLuma = glm::dot(L.skyHorizon, glm::vec3(0.2126f, 0.7152f, 0.0722f));
+    // Night / dark-sky shots use the procedural atmospheric night sky + baked IBL instead of a daytime scene HDRI
+    bool shotUsesHdri = ibl.enabled && (L.rim || skyHorizonLuma > 0.15f);
+    float iblMul = shotUsesHdri ? (L.hdriIntensity * K.iblIntensityMul) : K.iblIntensityMul;
     u.camPos = glm::vec4(cam.pos, tg);
-    u.sunDir = glm::vec4(L.sunDir, L.sunIntensity);
+    u.sunDir = glm::vec4(L.sunDir, L.sunIntensity * K.sunIntensityMul);
     u.sunColor = glm::vec4(L.sunColor, flash);
-    u.hdriParams = glm::vec4(L.hdriRotation, L.hdriIntensity, ibl.enabled ? 1.f : 0.f, (float)ibl.prefilterMips);
-    u.rimDir = glm::vec4(L.rimDir, L.rim ? L.rimIntensity : 0.f);
+    u.hdriParams = glm::vec4(L.hdriRotation, iblMul, shotUsesHdri ? 1.f : 2.f, (float)ibl.prefilterMips);
+    u.rimDir = glm::vec4(L.rimDir, L.rim ? (L.rimIntensity * K.rimIntensityMul) : 0.f);
     u.rimColor = glm::vec4(L.rimColor, ibl.range);
     u.keyDir = glm::vec4(keyDir, 0.f);
-    u.postParams = glm::vec4(scene.vignette, scene.grain, (float)BLOOM_LEVELS, 0.f);
+    u.postParams = glm::vec4(effVignette, effGrain, (float)BLOOM_LEVELS, K.bloomKnee);
     for (int i = 0; i < CSM_CASCADES; ++i) u.csm[i] = csm[i];
-    u.csmSplits = glm::vec4(splits[1], splits[2], splits[3], CSM_MAX_DIST);
-    u.csmParams = glm::vec4((float)tilesPerRow, (float)tile, 0.1f, 0.f);
+    u.csmSplits = glm::vec4(splits[1], splits[2], splits[3], splits[4]);
+    u.csmParams = glm::vec4((float)tilesPerRow, (float)tile, 0.12f, K.shadowSoftness);
+    u.csmTexelWorld = csmTexelWorld;
     u.skyZenith = glm::vec4(L.skyZenith, L.cloudiness);
     u.skyHorizon = glm::vec4(L.skyHorizon, L.rain);
-    u.fogColor = glm::vec4(L.fogColor, L.fogDensity);
-    u.fogParams = glm::vec4(L.fogFalloff, L.exposure, L.bloomStrength, L.bloomThreshold);
+    u.fogColor = glm::vec4(L.fogColor, L.fogDensity * K.fogDensityMul);
+    u.fogParams = glm::vec4(L.fogFalloff, effExposure, effBloomStr, effBloomThr);
     u.screen = glm::vec4((float)W, (float)H, 1.f / W, 1.f / H);
-    u.oceanParams = glm::vec4(shot.ocean.patchSize, shot.ocean.enabled ? 1.f : 0.f, shot.ocean.foam, shot.ocean.choppiness);
-    u.oceanDeep = glm::vec4(shot.ocean.deep, shot.ocean.amplitude);
-    u.oceanSSS = glm::vec4(shot.ocean.sss, 0.f);
+    u.oceanParams = glm::vec4(shot.ocean.patchSize, shot.ocean.enabled ? 1.f : 0.f, shot.ocean.foam * K.foamStrength,
+                              shot.ocean.choppiness);
+    u.oceanDeep = glm::vec4(shot.ocean.deep * K.deepColorTint, shot.ocean.amplitude);
+    u.oceanSSS = glm::vec4(shot.ocean.sss * K.sssStrength, K.glintSharpness);
+    u.oceanWind = glm::vec4(shot.ocean.windDir.x, shot.ocean.windDir.y, shot.ocean.windSpeed, K.ssrStrength);
+    u.lookLight = glm::vec4(K.contactShadowStrength, K.contactShadowLength, K.gtaoStrength, K.gtaoRadius);
+    u.lookAtmo = glm::vec4(K.mieG, K.mieIntensity, K.godRaysStrength, K.godRaysDensity);
+    u.lookMat = glm::vec4(K.microDetailStrength, K.microDetailScale, K.waterlineWetness, K.wetClearcoatStrength);
+    u.lookMat2 = glm::vec4(K.specularAaStrength, K.subsurfaceStrength, K.haloStrength, K.autoExposure);
+    u.lookColorA = glm::vec4((float)K.tonemap, lutLoaded ? K.lutStrength : 0.f, K.temperature, K.tint);
+    u.lookColorB = glm::vec4(K.contrast, K.saturation, K.vibrance, K.halationStrength);
+    u.lookLift = glm::vec4(K.lift, K.chromaticAberration);
+    u.lookGamma = glm::vec4(K.gamma, K.sharpen);
+    u.lookGain = glm::vec4(K.gain, 0.f);
+    u.lookShadowTint = glm::vec4(K.shadowTint, 0.f);
+    u.lookHighTint = glm::vec4(K.highlightTint, 0.f);
     {
         std::vector<const VolumeDesc*> vols;
         for (auto& v : shot.volumes)
@@ -1041,25 +1300,26 @@ void Renderer::renderFrame(const ShotDesc& shot, int frame, std::vector<DrawRunt
         ++nl;
     }
     u.counts.x = nl;
-    {   // ships on the water drive hull foam + a Kelvin wake in the ocean shader
+    {   // moving ships drive hull foam + Kelvin wakes; stationary hulls/piers/rocks (wake=true) get shoreline foam (speed=0)
         auto* inst = (InstanceGPU*)instances.mapped;
         int nw = 0;
         for (auto& r : draws) {
-            if (!r.desc->floatOnOcean || t < r.desc->visibleFrom || t >= r.desc->visibleUntil ||
-                glm::length(r.desc->velocity) < 0.1f)
-                continue;
+            if (t < r.desc->visibleFrom || t >= r.desc->visibleUntil) continue;
+            float spd = glm::length(r.desc->velocity);
+            bool movingShip = r.desc->floatOnOcean && spd >= 0.1f;
+            if (!movingShip && !r.desc->wake) continue;
             const GpuMesh& m = meshes.at(r.desc->mesh);
             glm::vec3 ext = m.bmax - m.bmin;
-            if (ext.z < 15.f) continue;
+            if (movingShip && ext.z < 15.f) continue;
+            if (!movingShip && std::max(ext.x, ext.z) < 2.f) continue;
             for (size_t i = 0; i < r.base.size() && nw < MAX_WAKES; ++i) {
                 const glm::mat4& M = inst[r.firstInstance + i].model;
                 glm::vec3 p = glm::vec3(M * glm::vec4((m.bmin.x + m.bmax.x) * 0.5f, 0.f, (m.bmin.z + m.bmax.z) * 0.5f, 1.f));
                 glm::vec3 h = glm::vec3(M * glm::vec4(0, 0, 1, 0));
-                glm::vec2 hd = glm::normalize(glm::vec2(h.x, h.z));
-                float s = glm::length(glm::vec3(M[2]));
-                // wake strength and length follow the ship's actual speed through the water
+                glm::vec2 hd = glm::length(glm::vec2(h.x, h.z)) > 1e-4f ? glm::normalize(glm::vec2(h.x, h.z)) : glm::vec2(0, 1);
+                float sx = glm::length(glm::vec3(M[0])), sz = glm::length(glm::vec3(M[2]));
                 u.wakeA[nw] = glm::vec4(p.x, p.z, hd.x, hd.y);
-                u.wakeB[nw] = glm::vec4(ext.z * 0.5f * s, ext.x * 0.5f * s * 0.62f, glm::length(r.desc->velocity), 0.f);
+                u.wakeB[nw] = glm::vec4(ext.z * 0.5f * sz, ext.x * 0.5f * sx * (movingShip ? 0.62f : 0.55f), spd, 0.f);
                 ++nw;
             }
         }
@@ -1067,6 +1327,9 @@ void Renderer::renderFrame(const ShotDesc& shot, int frame, std::vector<DrawRunt
     }
     u.counts.y = frame;
     std::memcpy(ubo.mapped, &u, sizeof(u));
+    // Match IBL cubemaps to each shot (procedural sky IBL for night/non-HDRI shots; external HDRI for daylight/storm-break)
+    if (!shotUsesHdri && (first || !ibl.procBaked)) ibl.bakeProcedural(vk, ubo.buffer, opt.shaderDir);
+    else if (shotUsesHdri && ibl.procBaked) ibl.bakeHdri(vk, opt.shaderDir);
     smoke.update(shot, t, cam.pos);
 
     // ---------------------------------------------------------------- record frame
@@ -1126,9 +1389,18 @@ void Renderer::renderFrame(const ShotDesc& shot, int frame, std::vector<DrawRunt
             VkDescriptorSet ms = it != materialSets.end() ? it->second : materialSets.begin()->second;
             vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, gfxLayout, 1, 1, &ms, 0, nullptr);
             auto mi = scene.materials.find(material);
-            glm::vec4 pc[2] = {glm::vec4(mi != scene.materials.end() ? mi->second.tint : glm::vec3(1), 0.f),
-                               glm::vec4(mi != scene.materials.end() ? mi->second.emissive : glm::vec3(0), 0.f)};
-            vkCmdPushConstants(cb, gfxLayout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, 32, pc);
+            GfxMaterialPC pc{};
+            if (mi != scene.materials.end()) {
+                pc.tint = glm::vec4(mi->second.tint, 0.f);
+                pc.emissive = glm::vec4(mi->second.emissive, 0.f);
+                pc.pbrParams = glm::vec4(mi->second.roughnessScale, mi->second.metallicScale,
+                                         mi->second.normalStrength, mi->second.subsurface);
+            } else {
+                pc.tint = glm::vec4(1.f, 1.f, 1.f, 0.f);
+                pc.emissive = glm::vec4(0.f);
+                pc.pbrParams = glm::vec4(0.784f, 0.f, 1.f, 0.f);
+            }
+            vkCmdPushConstants(cb, gfxLayout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(GfxMaterialPC), &pc);
         };
         auto drawMesh = [&](const GpuMesh& m, const std::string& material, uint32_t first, uint32_t count) {
             if (!count) return;
@@ -1167,9 +1439,18 @@ void Renderer::renderFrame(const ShotDesc& shot, int frame, std::vector<DrawRunt
                 VkDescriptorSet ms = it != materialSets.end() ? it->second : materialSets.begin()->second;
                 vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, gfxLayout, 1, 1, &ms, 0, nullptr);
                 auto mi = scene.materials.find(h.desc->material);
-                glm::vec4 pc[2] = {glm::vec4((mi != scene.materials.end() ? mi->second.tint : glm::vec3(1)) * h.desc->tint, 0.f),
-                                   glm::vec4(mi != scene.materials.end() ? mi->second.emissive : glm::vec3(0), 0.f)};
-                vkCmdPushConstants(cb, gfxLayout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, 32, pc);
+                GfxMaterialPC pc{};
+                if (mi != scene.materials.end()) {
+                    pc.tint = glm::vec4(mi->second.tint * h.desc->tint, 0.f);
+                    pc.emissive = glm::vec4(mi->second.emissive, 0.f);
+                    pc.pbrParams = glm::vec4(mi->second.roughnessScale, mi->second.metallicScale,
+                                             mi->second.normalStrength, mi->second.subsurface);
+                } else {
+                    pc.tint = glm::vec4(h.desc->tint, 0.f);
+                    pc.emissive = glm::vec4(0.f);
+                    pc.pbrParams = glm::vec4(0.784f, 0.f, 1.f, 0.f);
+                }
+                vkCmdPushConstants(cb, gfxLayout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(GfxMaterialPC), &pc);
             }
             vkCmdBindVertexBuffers(cb, 0, 1, &h.gpu.vbo.buffer, &zero);
             vkCmdBindIndexBuffer(cb, h.gpu.ibo.buffer, 0, VK_INDEX_TYPE_UINT32);
@@ -1255,6 +1536,43 @@ void Renderer::renderFrame(const ShotDesc& shot, int frame, std::vector<DrawRunt
         vkCmdEndRendering(cb);
     }
     fullBarrier(cb);
+    // Half-res GTAO + 2-pass separable cross-bilateral blur
+    {
+        uint32_t hw = aoRaw.extent.width, hh = aoRaw.extent.height;
+        gtao.bind(cb);
+        vkCmdDispatch(cb, groups(hw, 8), groups(hh, 8), 1);
+        fullBarrier(cb);
+        if (K.gtaoStrength > 0.001f) {
+            glm::vec4 dirH(1.f, 0.f, 0.f, 0.f), dirV(0.f, 1.f, 0.f, 0.f);
+            gtaoBlur.bind(cb, 0);
+            vkCmdPushConstants(cb, gtaoBlur.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, 16, &dirH);
+            vkCmdDispatch(cb, groups(hw, 8), groups(hh, 8), 1);
+            fullBarrier(cb);
+            gtaoBlur.bind(cb, 1);
+            vkCmdPushConstants(cb, gtaoBlur.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, 16, &dirV);
+            vkCmdDispatch(cb, groups(hw, 8), groups(hh, 8), 1);
+            fullBarrier(cb);
+        }
+    }
+    // Half-res CSM volumetric sun shafts + 2-pass separable bilateral blur
+    {
+        uint32_t vw = volFogA.extent.width, vh = volFogA.extent.height;
+        volFog.bind(cb);
+        vkCmdDispatch(cb, groups(vw, 8), groups(vh, 8), 1);
+        fullBarrier(cb);
+        if (K.godRaysStrength > 0.001f) {
+            glm::vec4 dirH(1.f, 0.f, 0.f, 0.f), dirV(0.f, 1.f, 0.f, 0.f);
+            volFogBlur.bind(cb, 0);
+            vkCmdPushConstants(cb, volFogBlur.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, 16, &dirH);
+            vkCmdDispatch(cb, groups(vw, 8), groups(vh, 8), 1);
+            fullBarrier(cb);
+            volFogBlur.bind(cb, 1);
+            vkCmdPushConstants(cb, volFogBlur.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, 16, &dirV);
+            vkCmdDispatch(cb, groups(vw, 8), groups(vh, 8), 1);
+            fullBarrier(cb);
+        }
+    }
+    // Deferred PBR + Ocean lighting
     lighting.bind(cb);
     vkCmdDispatch(cb, groups(W, 8), groups(H, 8), 1);
     fullBarrier(cb);
@@ -1265,6 +1583,15 @@ void Renderer::renderFrame(const ShotDesc& shot, int frame, std::vector<DrawRunt
     }
     smoke.record(cb);
     fullBarrier(cb);
+    // Screen-Space Water & Wet Clearcoat Reflections (after Lighting + Volume + Smoke so hulls & fireballs reflect!)
+    if (K.ssrStrength > 0.01f) {
+        ssrWater.bind(cb);
+        vkCmdDispatch(cb, groups(ssrRT.extent.width, 8), groups(ssrRT.extent.height, 8), 1);
+        fullBarrier(cb);
+        ssrBlend.bind(cb);
+        vkCmdDispatch(cb, groups(W, 8), groups(H, 8), 1);
+        fullBarrier(cb);
+    }
     mbTile.bind(cb);
     vkCmdDispatch(cb, groups(W, 16), groups(H, 16), 1);
     fullBarrier(cb);
@@ -1323,6 +1650,19 @@ void Renderer::renderFrame(const ShotDesc& shot, int frame, std::vector<DrawRunt
     for (int i = BLOOM_LEVELS - 2; i >= 0; --i) {
         bloomBlur.bind(cb, (size_t)i);
         vkCmdDispatch(cb, groups(bloomMip[i].extent.width, 8), groups(bloomMip[i].extent.height, 8), 1);
+        fullBarrier(cb);
+    }
+    if (K.autoExposure > 0.001f) {
+        glm::uvec4 m0(0, 0, 0, 0), m1(1, 0, 0, 0), m2(2, 0, 0, 0);
+        autoExposure.bind(cb);
+        vkCmdPushConstants(cb, autoExposure.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, 16, &m0);
+        vkCmdDispatch(cb, 1, 1, 1);
+        fullBarrier(cb);
+        vkCmdPushConstants(cb, autoExposure.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, 16, &m1);
+        vkCmdDispatch(cb, groups(std::max(1u, W / 2), 16), groups(std::max(1u, H / 2), 16), 1);
+        fullBarrier(cb);
+        vkCmdPushConstants(cb, autoExposure.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, 16, &m2);
+        vkCmdDispatch(cb, 1, 1, 1);
         fullBarrier(cb);
     }
     composite.bind(cb);

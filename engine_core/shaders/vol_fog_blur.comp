@@ -1,0 +1,37 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+// Separable 9-tap depth-aware bilateral filter for half-resolution volumetric god rays.
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = 0, binding = 1) uniform sampler2D srcFog; // rgb = inscatter, a = linear dist
+layout(set = 0, binding = 2, rgba16f) uniform writeonly image2D dstFog;
+layout(push_constant) uniform PC { vec4 dir; } pc;
+
+void main() {
+    ivec2 px = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 sz = imageSize(dstFog);
+    if (any(greaterThanEqual(px, sz))) return;
+    vec2 invSz = 1.0 / vec2(sz);
+    vec2 uv = (vec2(px) + 0.5) * invSz;
+
+    vec4 c0 = texelFetch(srcFog, px, 0);
+    float z0 = c0.a;
+    const float W[5] = float[](0.227027, 0.1945946, 0.1216216, 0.054054, 0.016216);
+
+    vec3 sum = c0.rgb * W[0];
+    float wsum = W[0];
+    vec2 stepUV = pc.dir.xy * invSz;
+    float zTol = max(z0 * 0.14, 1.5);
+
+    for (int i = 1; i <= 4; ++i) {
+        for (int s = -1; s <= 1; s += 2) {
+            vec2 suv = clamp(uv + stepUV * float(i * s), vec2(0.001), vec2(0.999));
+            vec4 cs = textureLod(srcFog, suv, 0.0);
+            float wz = exp(-abs(cs.a - z0) / zTol);
+            float w = W[i] * wz;
+            sum += cs.rgb * w;
+            wsum += w;
+        }
+    }
+    imageStore(dstFog, px, vec4(sum / max(wsum, 1e-4), z0));
+}

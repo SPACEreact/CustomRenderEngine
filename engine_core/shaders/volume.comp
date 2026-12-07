@@ -2,14 +2,21 @@
 #extension GL_GOOGLE_include_directive : require
 #include "common.glsl"
 // Volumetric raymarcher for up to MAX_VOLUMES participating-media volumes per frame (sorted far -> near):
-//   kind 0: baked density grid (VOL1, converted from OpenVDB / Mantaflow / EmberGen) - smoke columns, fire
+//   kind 0: baked density grid (VOL1) - smoke columns, fire
 //   kind 1: explosion burst - expanding fireball that cools into a rising, lingering grey smoke cloud
 //   kind 2: water spray - white mist thrown up by a near-water blast, collapsing back down
-// Lit by the sun (density shadow march), sky ambient, lightning and every point light; fire self-emits.
+// Upgraded in G2: IBL sky ambient + atmospheric applyFog() integration so distant spray/plumes recede naturally.
 layout(local_size_x = 8, local_size_y = 8) in;
 layout(set = 0, binding = 1) uniform sampler3D densityTex;
 layout(set = 0, binding = 2) uniform sampler2D gDepth;
 layout(set = 0, binding = 3, r11f_g11f_b10f) uniform image2D hdr;
+layout(set = 0, binding = 4) uniform samplerCube iblIrradiance;
+
+vec3 iblDirV(vec3 d) {
+    if (F.hdriParams.z < 0.5 || F.hdriParams.z > 1.5) return d;
+    float c = cos(F.hdriParams.x), s = sin(F.hdriParams.x);
+    return vec3(c * d.x + s * d.z, d.y, -s * d.x + c * d.z);
+}
 
 vec2 boxHit(vec3 ro, vec3 rd, vec3 bmin, vec3 bmax) {
     vec3 inv = 1.0 / rd;
@@ -18,7 +25,6 @@ vec2 boxHit(vec3 ro, vec3 rd, vec3 bmin, vec3 bmax) {
     return vec2(max(max(tmin.x, tmin.y), tmin.z), min(min(tmax.x, tmax.y), tmax.z));
 }
 
-// returns density, writes normalised "heat" (0..1) for emission
 float density(int i, vec3 p, out float heat) {
     heat = 0.0;
     vec3 bmin = F.volA[i].xyz, bmax = F.volB[i].xyz;
@@ -48,12 +54,11 @@ float density(int i, vec3 p, out float heat) {
         heat = clamp(exp(-age * 2.4) * 1.6 * smoothstep(0.0, 0.8, shape + 0.2), 0.0, 1.0);
         return d * dens * fade;
     }
-    // spray: tall column that rises fast, then falls and thins out
     float up = max(age * (9.0 - age * 6.0), 0.0);
     vec3 q = (p - (c + vec3(0.0, up * 0.5 - ext.y * 0.25, 0.0))) / vec3(R * (0.5 + age * 0.5), max(up, 0.5) + 1.0, R * (0.5 + age * 0.5));
     float n = fbm3(p * 0.6 + vec3(seed * 13.0, -time * 2.0, 0.0));
     float shape = 1.0 - length(q) + (n - 0.5) * 1.2;
-    vec3 e3 = min(uvw, 1.0 - uvw);   // soft box walls: no hard clipped edges once the column collapses
+    vec3 e3 = min(uvw, 1.0 - uvw);
     float wall = smoothstep(0.0, 0.18, min(min(e3.x, e3.z), e3.y));
     return smoothstep(0.0, 0.3, shape) * dens * exp(-age * 1.3) * wall;
 }
@@ -72,8 +77,11 @@ void main() {
     float sceneT = depth >= 1.0 ? 1e9 : length(wp.xyz / wp.w - ro);
     vec3 L = normalize(F.sunDir.xyz);
     vec3 sun = F.sunColor.rgb * F.sunDir.w;
-    vec3 amb = mix(F.skyHorizon.rgb, F.skyZenith.rgb, 0.6) * 1.5 + vec3(0.6, 0.65, 0.85) * F.sunColor.w;
-    float jitter = hash12(vec2(px) + F.camPos.w * 61.0);
+    vec3 amb = F.hdriParams.z > 0.5
+        ? (textureLod(iblIrradiance, iblDirV(vec3(0.0, 1.0, 0.0)), 0.0).rgb * F.hdriParams.y * 1.25
+           + vec3(0.55, 0.60, 0.80) * F.sunColor.w)
+        : (mix(F.skyHorizon.rgb, F.skyZenith.rgb, 0.6) * 1.35 + vec3(0.55, 0.60, 0.80) * F.sunColor.w);
+    float jitter = ign(vec2(px) + fract(F.camPos.w * 61.0) * 64.0);
     vec3 col = imageLoad(hdr, px).rgb;
     bool touched = false;
     for (int i = 0; i < nv; ++i) {
@@ -95,20 +103,18 @@ void main() {
             if (d <= 0.001) continue;
             float od = 0.0, hh;
             for (int j = 1; j <= 4; ++j) od += density(i, p + L * float(j) * sstep, hh) * sstep;
-            vec3 lit = sun * exp(-od) * (0.6 + 0.6 * pow(max(dot(rd, L), 0.0), 4.0)) + amb * (0.55 + 0.45 * exp(-od * 0.5));
-            if (F.rimDir.w > 0.0) {   // storm-break rim light, forward scattering (Henyey-Greenstein, g = 0.6)
+            vec3 lit = sun * exp(-od) * (0.55 + 0.65 * pow(max(dot(rd, L), 0.0), 4.0)) + amb * (0.55 + 0.45 * exp(-od * 0.5));
+            if (F.rimDir.w > 0.0) {
                 vec3 Lr = normalize(F.rimDir.xyz);
                 float odr = 0.0;
                 for (int j = 1; j <= 3; ++j) odr += density(i, p + Lr * float(j) * sstep * 1.5, hh) * sstep * 1.5;
-                const float g = 0.6;
-                float c = dot(rd, Lr);
-                float hg = (1.0 - g * g) / (4.0 * PI * pow(1.0 + g * g - 2.0 * g * c, 1.5));
-                lit += F.rimColor.rgb * F.rimDir.w * exp(-odr) * hg * 4.0 * PI * 0.5;
+                float hg = hgPhase(dot(rd, Lr), 0.6);
+                lit += F.rimColor.rgb * F.rimDir.w * exp(-odr) * hg * 4.0 * PI * 0.48;
             }
             for (int k = 0; k < F.counts.x; ++k) {
                 vec3 lv = F.lightPos[k].xyz - p;
                 float dd = length(lv);
-                float w = clamp(1.0 - pow(dd / F.lightPos[k].w, 4.0), 0.0, 1.0);
+                float w = clamp(1.0 - pow(dd / max(F.lightPos[k].w, 0.1), 4.0), 0.0, 1.0);
                 lit += F.lightColor[k].rgb * w * w / (dd * dd + 9.0) * 0.03;
             }
             vec3 emit = F.volD[i].rgb * F.volC[i].w * heat * heat * mix(vec3(1.0, 0.22, 0.04), vec3(1.0, 0.8, 0.45), heat);
@@ -117,7 +123,15 @@ void main() {
             acc += T * (S - S * Ts) / max(d, 1e-4);
             T *= Ts;
         }
+        // Apply aerial fog to the volume's own scattered contribution so distant spray/smoke blends into mist
+        float midT = 0.5 * (t.x + t.y);
+        float alpha = 1.0 - T;
+        if (alpha > 1e-4) {
+            vec3 volMean = acc / alpha;
+            volMean = applyFog(volMean, ro, rd, midT);
+            acc = volMean * alpha;
+        }
         col = col * T + acc;
     }
-    if (touched) imageStore(hdr, px, vec4(col, 1.0));
+    if (touched) imageStore(hdr, px, vec4(max(col, vec3(0.0)), 1.0));
 }

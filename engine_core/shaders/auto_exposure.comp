@@ -1,0 +1,86 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+// Optional 256-bin center-weighted log-luminance histogram auto-exposure (2 KB SSBO).
+// Modes (push constant pc.x):
+//   0: clear 256 bins (1x1x1 wg; initializes adaptedMul = 1.0 on frame 0)
+//   1: build histogram over half-res HDR pixels (groups(W/2,16) x groups(H/2,16))
+//   2: reduce histogram with trimmed mean & smooth temporal adaptation (1x1x1 wg)
+layout(local_size_x = 16, local_size_y = 16) in;
+layout(set = 0, binding = 1) uniform sampler2D hdrIn;
+layout(set = 0, binding = 2, std430) buffer ExposureBuf {
+    uint hist[256];
+    float adaptedMul;
+    float targetMul;
+    float pad0;
+    float pad1;
+} E;
+layout(push_constant) uniform PC { uvec4 p; } pc;
+
+const float MIN_LOG_LUM = -8.0;
+const float LOG_LUM_RANGE = 12.0; // [-8 .. +4] EV
+
+shared uint sHist[256];
+shared float sWeighted[256];
+shared uint sCount[256];
+
+void main() {
+    uint li = gl_LocalInvocationIndex;
+    if (pc.p.x == 0u) {
+        E.hist[li] = 0u;
+        if (li == 0u && F.counts.y == 0) {
+            E.adaptedMul = 1.0;
+            E.targetMul = 1.0;
+        }
+        return;
+    }
+
+    if (pc.p.x == 1u) {
+        sHist[li] = 0u;
+        barrier();
+        ivec2 px = ivec2(gl_GlobalInvocationID.xy) * 2;
+        ivec2 sz = ivec2(F.screen.xy);
+        if (all(lessThan(px, sz))) {
+            vec3 c = texelFetch(hdrIn, px, 0).rgb * F.fogParams.y;
+            float lum = dot(c, vec3(0.2126, 0.7152, 0.0722));
+            uint bin = 0u;
+            if (lum > 1e-4) {
+                float norm = clamp((log2(lum) - MIN_LOG_LUM) / LOG_LUM_RANGE, 0.0, 1.0);
+                bin = uint(clamp(norm * 254.0 + 1.0, 1.0, 255.0));
+            }
+            // Center-weighted contribution (1..3 weight)
+            vec2 q = (vec2(px) * F.screen.zw - 0.5) * 2.0;
+            uint w = uint(clamp(round(1.0 + 2.0 * exp(-dot(q, q) * 1.4)), 1.0, 3.0));
+            atomicAdd(sHist[bin], w);
+        }
+        barrier();
+        if (sHist[li] > 0u) atomicAdd(E.hist[li], sHist[li]);
+        return;
+    }
+
+    // Mode 2: parallel reduction over non-black bins 1..255
+    uint cnt = (li == 0u) ? 0u : E.hist[li];
+    float binLog = (float(li) - 1.0) / 254.0 * LOG_LUM_RANGE + MIN_LOG_LUM;
+    sCount[li] = cnt;
+    sWeighted[li] = float(cnt) * binLog;
+    barrier();
+
+    for (uint s = 128u; s > 0u; s >>= 1u) {
+        if (li < s) {
+            sCount[li] += sCount[li + s];
+            sWeighted[li] += sWeighted[li + s];
+        }
+        barrier();
+    }
+
+    if (li == 0u) {
+        float avgLog = sCount[0] > 0u ? (sWeighted[0] / float(sCount[0])) : -2.47;
+        float avgLum = exp2(avgLog);
+        float target = clamp(0.18 / max(avgLum, 0.015), 0.35, 3.0);
+        E.targetMul = target;
+        float dt = max(F.mbParams.w, 1.0 / 30.0);
+        float speed = target > E.adaptedMul ? 1.5 : 2.8;
+        float prev = (F.counts.y == 0 || E.adaptedMul <= 0.01) ? target : E.adaptedMul;
+        E.adaptedMul = mix(prev, target, 1.0 - exp(-dt * speed));
+    }
+}

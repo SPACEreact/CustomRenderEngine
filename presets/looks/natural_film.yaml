@@ -1,0 +1,39 @@
+name: natural_film
+version: 1
+description: >-
+  Clean neutral Kodachrome-inspired filmic look: true-to-life color rendition,
+  gentle AgX highlight roll-off, balanced micro-detail, and minimal lens artifacts.
+inherits: default
+lighting:
+  exposure_ev: 0.0
+  shadow_softness: 1.30
+  gtao_strength: 0.95
+atmosphere:
+  mie_intensity: 0.40
+  god_rays_strength: 0.40
+materials:
+  micro_detail_strength: 0.42
+  waterline_wetness: 0.85
+  wet_clearcoat_strength: 0.80
+ocean:
+  sss_strength: 0.65
+  foam_strength: 1.05
+  ssr_strength: 0.72
+  deep_color_tint: [0.90, 0.98, 1.05]
+color:
+  tonemap: agx
+  temperature: 0.0
+  tint: 0.0
+  contrast: 1.02
+  saturation: 1.00
+  vibrance: 0.06
+  lift: [0.0, 0.0, 0.0]
+  gamma: [1.0, 1.0, 1.0]
+  gain: [1.0, 1.0, 1.0]
+  shadow_tint: [1.0, 1.0, 1.0]
+  highlight_tint: [1.0, 1.0, 1.0]
+post:
+  bloom_strength_mul: 0.85
+  halation_strength: 0.12
+  chromatic_aberration: 0.0005
+  sharpen: 0.10

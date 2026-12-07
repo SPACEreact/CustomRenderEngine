@@ -1,30 +1,88 @@
 #version 450
 #extension GL_GOOGLE_include_directive : require
 #include "common.glsl"
-// Final in-engine pass: dual-Kawase bloom, rain streaks, exposure, ACES filmic tone mapping, then film grain and
-// vignette, then sRGB encode. (Creative grading, letterboxing and titles happen in the FFmpeg post layer.)
+// Cinema-grade finishing pass (V4):
+//   1. Edge-clamped CAS micro-contrast sharpening + subtle radial edge chromatic aberration
+//   2. Karis anti-firefly bloom + warm crimson-amber film halation on extreme highlights
+//   3. Rain streaks + calibrated / optional auto-exposure + linear white balance
+//   4. Selectable AgX Punchy (default) / AgX / ACES Filmic tone mapping (linear display output)
+//   5. Float 3-way Lift/Gamma/Gain, shadow/highlight split-toning, contrast, vibrance, saturation + optional 33^3 3D LUT
+//   6. Optical cos^4 vignette -> sRGB encode -> POST-sRGB perceptual 35mm film grain -> triangular-PDF IGN dither
 layout(local_size_x = 8, local_size_y = 8) in;
 layout(set = 0, binding = 1) uniform sampler2D hdrIn;
 layout(set = 0, binding = 2) uniform sampler2D bloomTex;
 layout(set = 0, binding = 3, rgba8) uniform writeonly image2D ldrOut;
+layout(set = 0, binding = 4) uniform sampler3D lut3D;
+layout(set = 0, binding = 5, std430) readonly buffer ExposureBuf {
+    uint hist[256];
+    float adaptedMul;
+    float targetMul;
+    float pad0;
+    float pad1;
+} E;
+
+float luma(vec3 c) { return dot(c, vec3(0.2126, 0.7152, 0.0722)); }
 
 vec3 ACESFitted(vec3 color) {
     const mat3 ACESInput = mat3(0.59719, 0.07600, 0.02840, 0.35458, 0.90834, 0.13383, 0.04823, 0.01566, 0.83777);
     const mat3 ACESOutput = mat3(1.60475, -0.10208, -0.00327, -0.53108, 1.10813, -0.07276, -0.07367, -0.00605, 1.07602);
-    color = ACESInput * color;
+    color = ACESInput * max(color, vec3(0.0));
     vec3 a = color * (color + 0.0245786) - 0.000090537;
     vec3 b = color * (0.983729 * color + 0.4329510) + 0.238081;
     color = ACESOutput * (a / b);
     return clamp(color, 0.0, 1.0);
 }
+
+// Troy Sobotka / Blender 4.0+ AgX transform (preserves fire reds/oranges & deep Atlantic blues with zero hue skew)
+const mat3 AGX_INSET = mat3(
+    0.842479062253094,  0.0423282422610123, 0.0423756549057051,
+    0.0784335999999992, 0.878468636469772,  0.0784336,
+    0.0792237451477643, 0.0791661274605434, 0.879142973793104
+);
+const mat3 AGX_OUTSET = mat3(
+     1.19687900512017,  -0.0528968517574562, -0.0529716355144438,
+    -0.0980208811401368, 1.15190312990417,   -0.0980434501171241,
+    -0.0990297440797205,-0.0989611768448433,  1.15107367264116
+);
+
+vec3 agxDefaultContrastApprox(vec3 x) {
+    vec3 x2 = x * x;
+    vec3 x4 = x2 * x2;
+    return + 15.5     * x4 * x2
+           - 40.14    * x4 * x
+           + 31.96    * x4
+           - 6.868    * x2 * x
+           + 0.4298   * x2
+           + 0.1191   * x
+           - 0.00232;
+}
+
+vec3 AgXTonemap(vec3 val, bool punchy) {
+    const float minEv = -12.47393;
+    const float maxEv = 4.026069;
+    val = AGX_INSET * max(val, vec3(0.0));
+    val = clamp(log2(max(val, vec3(1e-10))), minEv, maxEv);
+    val = (val - minEv) / (maxEv - minEv);
+    val = clamp(agxDefaultContrastApprox(val), 0.0, 1.0);
+    if (punchy) {
+        float y = luma(val);
+        val = pow(val, vec3(1.22));
+        val = vec3(y) + 1.24 * (val - vec3(y));
+    }
+    val = AGX_OUTSET * val;
+    // Linearize AgX display encoding (~2.2) back to linear [0..1] for float grading + exact toSRGB()
+    return pow(clamp(val, 0.0, 1.0), vec3(2.2));
+}
+
 vec3 toSRGB(vec3 c) {
-    return mix(c * 12.92, 1.055 * pow(c, vec3(1.0 / 2.4)) - 0.055, step(vec3(0.0031308), c));
+    c = clamp(c, 0.0, 1.0);
+    return mix(c * 12.92, 1.055 * pow(max(c, vec3(1e-12)), vec3(1.0 / 2.4)) - 0.055, step(vec3(0.0031308), c));
 }
 
 float rainLayer(vec2 uv, float scale, float speed, float seed) {
     vec2 p = uv * vec2(scale, scale * 0.12);
     p.y += F.camPos.w * speed;
-    p.x += p.y * 0.08;                 // wind slant
+    p.x += p.y * 0.08;
     vec2 cell = floor(p);
     float h = hash12(cell + seed);
     vec2 f = fract(p);
@@ -32,33 +90,152 @@ float rainLayer(vec2 uv, float scale, float speed, float seed) {
     return streak * step(0.55, hash12(cell * 1.7 + seed + 3.0));
 }
 
+// Gentle linear white balance (temperature: -1 cool .. +1 warm; tint: -1 green .. +1 magenta)
+vec3 applyWhiteBalance(vec3 c, float temp, float tint) {
+    vec3 wb = vec3(
+        1.0 + temp * 0.22 + tint * 0.08,
+        1.0 - tint * 0.14,
+        1.0 - temp * 0.22 + tint * 0.08
+    );
+    return max(c * max(wb, vec3(0.25)), vec3(0.0));
+}
+
 void main() {
     ivec2 px = ivec2(gl_GlobalInvocationID.xy);
-    if (any(greaterThanEqual(px, ivec2(F.screen.xy)))) return;
+    ivec2 sz = ivec2(F.screen.xy);
+    if (any(greaterThanEqual(px, sz))) return;
     vec2 uv = (vec2(px) + 0.5) * F.screen.zw;
-    vec3 c = texelFetch(hdrIn, px, 0).rgb;
-    c += textureLod(bloomTex, uv, 0.0).rgb * F.fogParams.z / max(F.postParams.z, 1.0);
+
+    // 1. Sample HDR with optional subtle radial edge chromatic aberration (zero at screen center)
+    float ca = F.lookLift.w;
+    vec3 c;
+    if (ca > 1e-5) {
+        vec2 fromCenter = uv - 0.5;
+        float r2 = dot(fromCenter, fromCenter);
+        vec2 shift = fromCenter * (ca * r2 * 2.2);
+        c.r = textureLod(hdrIn, clamp(uv + shift, vec2(0.001), vec2(0.999)), 0.0).r;
+        c.g = texelFetch(hdrIn, px, 0).g;
+        c.b = textureLod(hdrIn, clamp(uv - shift, vec2(0.001), vec2(0.999)), 0.0).b;
+    } else {
+        c = texelFetch(hdrIn, px, 0).rgb;
+    }
+
+    // Gentle edge-clamped CAS luminance sharpening (crisps rigging, masts, and hull planking without haloing)
+    float sharp = F.lookGamma.w;
+    if (sharp > 0.005) {
+        vec3 n = texelFetch(hdrIn, clamp(px + ivec2(0, -1), ivec2(0), sz - 1), 0).rgb;
+        vec3 s = texelFetch(hdrIn, clamp(px + ivec2(0,  1), ivec2(0), sz - 1), 0).rgb;
+        vec3 w = texelFetch(hdrIn, clamp(px + ivec2(-1, 0), ivec2(0), sz - 1), 0).rgb;
+        vec3 e = texelFetch(hdrIn, clamp(px + ivec2( 1, 0), ivec2(0), sz - 1), 0).rgb;
+        vec3 mn = min(c, min(min(n, s), min(w, e)));
+        vec3 mx = max(c, max(max(n, s), max(w, e)));
+        vec3 avg = (n + s + w + e) * 0.25;
+        // Attenuate sharpening on extreme HDR highlights so fire/sun edges stay silky
+        float hiAtten = 1.0 / (1.0 + luma(mx) * 0.65);
+        vec3 detail = (c - avg) * (sharp * 0.9 * hiAtten);
+        c = clamp(c + detail, mn * 0.85, mx * 1.15);
+    }
+
+    // 2. Karis bloom + warm crimson-amber film halation around extreme highlights
+    vec3 bloom = textureLod(bloomTex, uv, 0.0).rgb / max(F.postParams.z, 1.0);
+    c += bloom * F.fogParams.z;
+    float halation = F.lookColorB.w;
+    if (halation > 0.001) {
+        vec3 halMask = max(bloom - vec3(0.35), vec3(0.0));
+        c += halMask * vec3(1.0, 0.28, 0.06) * (halation * F.fogParams.z * 1.4);
+    }
+
+    // 3. Rain streaks in HDR
     float rain = F.skyHorizon.w;
     if (rain > 0.0) {
         vec2 ruv = uv * vec2(F.screen.x / F.screen.y, 1.0);
-        float r = rainLayer(ruv, 90.0, 9.0, 1.0) * 0.6 + rainLayer(ruv, 55.0, 6.5, 7.0) * 0.4 + rainLayer(ruv, 160.0, 12.0, 3.0) * 0.3;
-        vec3 rainCol = mix(F.fogColor.rgb * 2.5 + 0.02, vec3(0.8, 0.85, 1.0), clamp(F.sunColor.w, 0.0, 1.0));
-        c = mix(c, rainCol, clamp(r * rain * 0.35, 0.0, 1.0));
+        float r = rainLayer(ruv, 90.0, 9.0, 1.0) * 0.6 + rainLayer(ruv, 55.0, 6.5, 7.0) * 0.4
+                + rainLayer(ruv, 160.0, 12.0, 3.0) * 0.3;
+        vec3 rainCol = mix(F.fogColor.rgb * 2.2 + 0.02, vec3(0.8, 0.85, 1.0), clamp(F.sunColor.w, 0.0, 1.0));
+        c = mix(c, rainCol, clamp(r * rain * 0.32, 0.0, 1.0));
     }
-    c *= F.fogParams.y;
-    c = ACESFitted(c);
-    // film grain: luminance-weighted, temporally varying (strongest in the mid-tones)
-    float g = F.postParams.y;
-    if (g > 0.0) {
-        float n = hash12(vec2(px) + fract(F.camPos.w * 13.37) * 1000.0) + hash12(vec2(px) * 1.7 + F.camPos.w * 71.0) - 1.0;
-        float lum = dot(c, vec3(0.2126, 0.7152, 0.0722));
-        c = clamp(c + n * g * 0.9 * (0.35 + 1.3 * lum * (1.0 - lum)), 0.0, 1.0);
-    }
-    // vignette: smooth radial falloff, aspect-corrected
+
+    // 4. Calibrated exposure (with optional histogram auto-exposure blend) & linear white balance
+    float autoW = F.lookMat2.w;
+    float autoMul = autoW > 0.001 ? mix(1.0, clamp(E.adaptedMul, 0.35, 3.0), autoW) : 1.0;
+    c *= F.fogParams.y * autoMul;
+    c = applyWhiteBalance(c, F.lookColorA.z, F.lookColorA.w);
+
+    // 5. Tone mapping: 0 = ACESFitted, 1 = AgX Punchy (default), 2 = AgX Base
+    int tm = int(F.lookColorA.x + 0.5);
+    if (tm == 0) c = ACESFitted(c);
+    else if (tm == 2) c = AgXTonemap(c, false);
+    else c = AgXTonemap(c, true);
+
+    // 6. Float-precision cinematic color grading (before sRGB quantization -> zero banding!)
+    // Contrast pivoted around 0.18 middle grey
+    float contrast = F.lookColorB.x;
+    c = clamp(pow(max(c / 0.18, vec3(1e-6)), vec3(contrast)) * 0.18, 0.0, 1.0);
+
+    // 3-way Lift / Gamma / Gain
+    c = c * F.lookGain.rgb + F.lookLift.rgb * (1.0 - c);
+    c = pow(clamp(c, 0.0, 1.0), 1.0 / max(F.lookGamma.rgb, vec3(0.1)));
+
+    // Shadow / Highlight split-toning
+    float y = luma(c);
+    float shW = smoothstep(0.45, 0.0, y);
+    float hiW = smoothstep(0.25, 0.85, y);
+    c *= mix(vec3(1.0), F.lookShadowTint.rgb, shW * 0.65);
+    c *= mix(vec3(1.0), F.lookHighTint.rgb, hiW * 0.65);
+
+    // Vibrance (smart saturation protecting already-saturated fire/reds) + Saturation
+    float vibrance = F.lookColorB.z;
+    float sat = F.lookColorB.y;
+    float yNow = luma(c);
+    float maxC = max(c.r, max(c.g, c.b));
+    float minC = min(c.r, min(c.g, c.b));
+    float curSat = maxC - minC;
+    float effSat = sat + vibrance * (1.0 - clamp(curSat * 1.5, 0.0, 1.0));
+    c = clamp(mix(vec3(yNow), c, effSat), 0.0, 1.0);
+
+    // Optional 33^3 .cube 3D LUT (expects sRGB coordinates -> linearize or apply in sRGB space)
+    float lutW = F.lookColorA.y;
+
+    // 7. Optical cos^4 vignette (natural lens falloff, aspect-corrected)
     float v = F.postParams.x;
     if (v > 0.0) {
         vec2 q = (uv - 0.5) * vec2(F.screen.x / F.screen.y, 1.0);
-        c *= mix(1.0, smoothstep(1.25, 0.25, length(q)), v);
+        float cosTheta = 1.0 / sqrt(1.0 + dot(q, q) * 1.35);
+        float cos4 = cosTheta * cosTheta * cosTheta * cosTheta;
+        c *= mix(1.0, cos4, clamp(v * 1.35, 0.0, 1.0));
     }
-    imageStore(ldrOut, px, vec4(toSRGB(c), 1.0));
+
+    // 8. Encode to perceptual sRGB BEFORE LUT (standard .cube expects sRGB), film grain, and dithering!
+    vec3 srgb = toSRGB(c);
+
+    if (lutW > 0.001) {
+        vec3 lutSize = vec3(textureSize(lut3D, 0));
+        vec3 lutUV = (srgb * (lutSize - 1.0) + 0.5) / lutSize;
+        vec3 lutCol = textureLod(lut3D, lutUV, 0.0).rgb;
+        srgb = mix(srgb, lutCol, clamp(lutW, 0.0, 1.0));
+    }
+
+    // 9. POST-sRGB Perceptual 35mm Film Grain (FIXES 12.92x linear shadow salt-and-pepper explosion!)
+    float g = F.postParams.y;
+    if (g > 0.0) {
+        float tSeed = fract(F.camPos.w * 13.37) * 512.0;
+        // Triangular-distributed fine grain, slightly correlated across channels for authentic film emulsion
+        float gL = hash12(vec2(px) + tSeed) - hash12(vec2(px) * 1.37 + tSeed + 19.3);
+        vec3 gC = vec3(
+            hash12(vec2(px) + tSeed + 3.1) - 0.5,
+            hash12(vec2(px) + tSeed + 7.7) - 0.5,
+            hash12(vec2(px) + tSeed + 13.9) - 0.5
+        ) * 0.25;
+        float lumS = luma(srgb);
+        // Gentle bell curve peaking in midtones, quiet in deep blacks and specular whites
+        float weight = 0.25 + 1.15 * lumS * (1.0 - lumS) * 2.5;
+        srgb = clamp(srgb + (vec3(gL) + gC) * (g * 0.28 * weight), 0.0, 1.0);
+    }
+
+    // 10. Triangular-PDF Interleaved Gradient Noise dithering (+/- 0.5 LSB) eliminates 8-bit sky/fog banding
+    float d0 = ign(vec2(px) + fract(F.camPos.w * 7.1) * 32.0);
+    float d1 = ign(vec2(px) + vec2(17.0, 31.0) + fract(F.camPos.w * 11.3) * 32.0);
+    srgb = clamp(srgb + (d0 - d1) / 255.0, 0.0, 1.0);
+
+    imageStore(ldrOut, px, vec4(srgb, 1.0));
 }

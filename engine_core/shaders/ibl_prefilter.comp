@@ -2,10 +2,26 @@
 #extension GL_GOOGLE_include_directive : require
 #include "ibl_common.glsl"
 // Specular prefiltered cube: one dispatch per mip, GGX importance sampling with pdf-based source lod.
+// Upgraded in G2: mip 0 decodes 4 nearest RGBM texels before filtering (eliminates nonlinear RGBM block seams).
 layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 layout(set = 0, binding = 0) uniform sampler2D hdri;
 layout(set = 0, binding = 1, rgba16f) uniform writeonly image2DArray outCube;
 layout(push_constant) uniform PC { vec4 p; vec4 q; } pc;   // rotation, range, roughness, - | src width, src mips, -, -
+
+vec3 sampleSharpRGBM(vec3 d) {
+    ivec2 sz = textureSize(hdri, 0);
+    vec2 p = equirectUV(d, pc.p.x) * vec2(sz) - 0.5;
+    ivec2 i0 = ivec2(floor(p));
+    vec2 f = p - vec2(i0);
+    vec3 c[4];
+    for (int k = 0; k < 4; ++k) {
+        ivec2 q = i0 + ivec2(k & 1, k >> 1);
+        q.x = (q.x % sz.x + sz.x) % sz.x;
+        q.y = clamp(q.y, 0, sz.y - 1);
+        c[k] = decodeRGBM(texelFetch(hdri, q, 0), pc.p.y);
+    }
+    return mix(mix(c[0], c[1], f.x), mix(c[2], c[3], f.x), f.y);
+}
 
 void main() {
     ivec3 id = ivec3(gl_GlobalInvocationID);
@@ -14,14 +30,14 @@ void main() {
     vec3 N = cubeDir(id.z, (vec2(id.xy) + 0.5) / float(size));
     float rough = pc.p.z;
     if (rough < 0.01) {
-        imageStore(outCube, id, vec4(decodeRGBM(textureLod(hdri, equirectUV(N, pc.p.x), 0.0), pc.p.y), 1.0));
+        imageStore(outCube, id, vec4(sampleSharpRGBM(N), 1.0));
         return;
     }
     float a = rough * rough;
     vec3 acc = vec3(0.0);
     float w = 0.0;
-    const uint NS = 96u;
-    float texelSA = 4.0 * IBL_PI / (pc.q.x * pc.q.x * 0.5);   // equirect texel solid angle (average)
+    const uint NS = 128u;
+    float texelSA = 4.0 * IBL_PI / (pc.q.x * pc.q.x * 0.5);
     for (uint i = 0u; i < NS; ++i) {
         vec3 H = importanceGGX(hammersley(i, NS), N, a);
         vec3 L = normalize(2.0 * dot(N, H) * H - N);

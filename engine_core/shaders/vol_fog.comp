@@ -1,0 +1,101 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+// Half-resolution CSM-shadowed volumetric sun shafts (crepuscular god rays) & aerial scattering.
+// Uses standard 4-cascade shadowMap + Henyey-Greenstein Mie phase (zero ray tracing extensions).
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = 0, binding = 1) uniform sampler2D gDepth;
+layout(set = 0, binding = 2) uniform sampler2DShadow shadowMap;
+layout(set = 0, binding = 3, rgba16f) uniform writeonly image2D outVolFog;
+
+float sampleShadowFast(vec3 wp, float camDist) {
+    if (camDist >= F.csmSplits.w) return 1.0;
+    int c = camDist < F.csmSplits.x ? 0 : (camDist < F.csmSplits.y ? 1 : (camDist < F.csmSplits.z ? 2 : 3));
+    vec4 lp = F.csm[c] * vec4(wp, 1.0);
+    vec3 p = lp.xyz / lp.w;
+    vec2 uv = p.xy * 0.5 + 0.5;
+    if (any(lessThan(uv, vec2(0.0))) || any(greaterThan(uv, vec2(1.0))) || p.z > 1.0) return 1.0;
+    float tiles = F.csmParams.x, tileSize = F.csmParams.y;
+    vec2 atlas = vec2(textureSize(shadowMap, 0));
+    vec2 origin = vec2(float(c % int(tiles)), float(c / int(tiles))) * tileSize;
+    vec2 sampleUV = (origin + clamp(uv, vec2(0.002), vec2(0.998)) * tileSize) / atlas;
+    return texture(shadowMap, vec3(sampleUV, p.z - 0.0005));
+}
+
+void main() {
+    ivec2 px = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 sz = imageSize(outVolFog);
+    if (any(greaterThanEqual(px, sz))) return;
+    vec2 uv = (vec2(px) + 0.5) / vec2(sz);
+    float depth = textureLod(gDepth, uv, 0.0).r;
+    vec3 ro = F.camPos.xyz;
+    vec4 ndcFar = F.invViewProj * vec4(uv * 2.0 - 1.0, 1.0, 1.0);
+    vec3 rd = normalize(ndcFar.xyz / ndcFar.w - ro);
+
+    float sceneDist = 450.0;
+    if (depth < 1.0) {
+        vec4 wp4 = F.invViewProj * vec4(uv * 2.0 - 1.0, depth, 1.0);
+        sceneDist = length(wp4.xyz / wp4.w - ro);
+    }
+    float storedDist = min(sceneDist, 10000.0);
+
+    float strength = F.lookAtmo.z;
+    if (strength <= 0.001) {
+        imageStore(outVolFog, px, vec4(0.0, 0.0, 0.0, storedDist));
+        return;
+    }
+
+    bool useRim = F.rimDir.w > 0.0;
+    vec3 Lk = normalize(useRim ? F.rimDir.xyz : F.sunDir.xyz);
+    vec3 keyRad = useRim ? (F.rimColor.rgb * F.rimDir.w) : (F.sunColor.rgb * F.sunDir.w);
+
+    float g = clamp(F.lookAtmo.x, -0.85, 0.92);
+    // Combine forward Mie peak + subtle broad air-scatter so rays read even off-axis
+    float cosTheta = dot(rd, Lk);
+    float phase = hgPhase(cosTheta, g) * 2.4 + hgPhase(cosTheta, 0.25) * 0.35;
+
+    float maxDist = min(sceneDist, min(F.csmSplits.w, 320.0));
+    float minDist = 1.5;
+    if (maxDist <= minDist) {
+        imageStore(outVolFog, px, vec4(0.0, 0.0, 0.0, storedDist));
+        return;
+    }
+
+    const int STEPS = 24;
+    float jitter = ign(vec2(px) + fract(F.camPos.w * 11.3) * 128.0);
+    float baseDens = max(F.fogColor.w, 0.0022) * F.lookAtmo.w;
+    float hFalloff = max(F.fogParams.x, 0.015);
+
+    vec3 inscatter = vec3(0.0);
+    float transmittance = 1.0;
+    float prevT = minDist;
+
+    for (int i = 0; i < STEPS; ++i) {
+        float u0 = (float(i) + jitter) / float(STEPS);
+        float u1 = (float(i + 1) + jitter) / float(STEPS);
+        // Quadratic spacing: higher precision near camera & foreground masts/rigging
+        float tMid = mix(minDist, maxDist, u0 * u0);
+        float tNext = mix(minDist, maxDist, min(u1 * u1, 1.0));
+        float stepLen = max(tNext - prevT, 0.1);
+        prevT = tMid;
+
+        vec3 p = ro + rd * tMid;
+        float sh = sampleShadowFast(p, tMid);
+        if (sh > 0.001) {
+            float nearRamp = smoothstep(10.0, 32.0, tMid); // keep foreground ship hulls rich & punchy
+            float heightDens = exp(-hFalloff * max(p.y, 0.0));
+            // Subtle wind-drifted mist variation so sun shafts feel atmospheric
+            float mist = 0.72 + 0.56 * vnoise3(p * 0.035 + vec3(F.oceanWind.x, 0.0, F.oceanWind.y) * F.camPos.w * 0.35);
+            float sigma = baseDens * heightDens * mist * nearRamp;
+            float scatter = sigma * stepLen;
+            inscatter += keyRad * (sh * phase * scatter * transmittance);
+        }
+        float ext = baseDens * exp(-hFalloff * max(p.y, 0.0)) * stepLen;
+        transmittance *= exp(-ext);
+        if (transmittance < 0.05) break;
+    }
+
+    // Clamp peak shaft brightness to preserve deep shadows and highlight detail
+    vec3 shafts = min(inscatter * strength * 0.15, vec3(1.5));
+    imageStore(outVolFog, px, vec4(shafts, storedDist));
+}

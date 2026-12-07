@@ -29,13 +29,39 @@ LIGHT_PRESETS = {
     "foggy":        ((0.3, 0.6, 0.3),    (0.85, 0.87, 0.90), 0.80, (0.45, 0.48, 0.50),    (0.62, 0.64, 0.65),    (0.60, 0.62, 0.63),    0.030, 1.0, 0.04),
 }
 FRAMING = {"extreme_wide": (6.0, 60.0), "wide": (3.2, 52.0), "medium": (1.9, 45.0), "close": (1.0, 35.0)}
-LAND = {"lighthouse", "pillar", "tree", "terrain"}
+LAND = {"lighthouse", "pillar", "tree", "terrain", "bridge", "wall"}
 GALLEON_LENGTH = 41.0
 FLEET_SPEED = 2.6   # m/s (~5 knots): ships under sail; drives hull motion and the Kelvin wake
-RIM_MOODS = {"stormy_day"}                 # moods that get the HDRI sky + storm-break rim light
+RIM_MOODS = {"stormy_day"}                 # moods that get the storm-break warm rim backlight
+HDRI_MOODS = {"stormy_day", "golden_hour", "dusk", "dawn"}
 RIM_COLOR, RIM_INTENSITY = (1.0, 0.72, 0.38), 6.0
-HDRI_TARGET_MEAN = 0.28                     # sky brightness matched to the preset exposure      # bow-to-stern length of the procedural galleon: real ships are scaled to match
+HDRI_TARGET_MEAN = 0.28                     # sky brightness matched to the preset exposure
 EXPLODE_WORDS = r"\b(explod\w*|explosion|shatter\w*|smash\w*|crash\w*|blast\w*|burst\w*|destroy\w*)\b"
+
+
+def _is_subsurface_mat(name: str, preset: str = "") -> bool:
+    s = (name + " " + preset).lower()
+    return any(w in s for w in ("sail", "canvas", "foliage", "leaf", "leaves", "cloth", "flag"))
+
+
+def _mat_entry(mat: dict, name: str = "", tint=None, emissive=None, roughness_scale=None, metallic_scale=None,
+               normal_strength: float = 1.0, subsurface: float | None = None) -> dict:
+    has_orm = bool(mat.get("orm"))
+    if roughness_scale is None:
+        roughness_scale = 1.0 if has_orm else float(mat.get("roughness", 0.784))
+    if metallic_scale is None:
+        metallic_scale = 1.0 if has_orm else float(mat.get("metallic", 0.0))
+    if subsurface is None:
+        subsurface = 0.6 if _is_subsurface_mat(name, mat.get("preset", "")) else 0.0
+    return {
+        "albedo": mat.get("albedo", ""), "normal": mat.get("normal", ""), "orm": mat.get("orm", ""),
+        "tint": list(tint) if tint is not None else [1, 1, 1],
+        "emissive": list(emissive) if emissive is not None else [0, 0, 0],
+        "roughness_scale": round(float(roughness_scale), 4),
+        "metallic_scale": round(float(metallic_scale), 4),
+        "normal_strength": round(float(normal_strength), 4),
+        "subsurface": round(float(subsurface), 4),
+    }
 
 
 def hex_to_rgb(h: str):
@@ -81,15 +107,28 @@ class SceneBuilder:
     # ------------------------------------------------------------------ public
     def build(self, scene: dict, out_dir: Path) -> dict:
         fps = scene["fps"]
+        look = scene.get("look")
+        if not isinstance(look, dict):
+            try:
+                from .look_presets import resolve_look
+                look = resolve_look(self.root, (scene.get("post") or {}).get("look"), scene)
+            except Exception:  # noqa: BLE001
+                look = None
+        shadow_size = 2048
+        if isinstance(look, dict) and look.get("lighting", {}).get("shadow_map_size"):
+            shadow_size = int(look["lighting"]["shadow_map_size"])
         manifest = {"width": scene["width"], "height": scene["height"], "fps": fps,
                     "frames_dir": str((out_dir / "frames").relative_to(self.root)),
-                    "shadow_map_size": 2048, "meshes": {}, "materials": {}, "volumes": {}, "shots": [],
-                    "impostors": [], "hero_meshes": [], "lod_error_pixels": 1.0,
+                    "shadow_map_size": shadow_size, "meshes": {}, "materials": {}, "volumes": {}, "shots": [],
+                    "impostors": [], "hero_meshes": [], "fractured_assets": {}, "lod_error_pixels": 1.0,
                     "post": {"vignette": float(scene.get("post", {}).get("vignette", 0.0)),
-                             "grain": float(scene.get("post", {}).get("grain", 0.0))}}
+                             "grain": float(scene.get("post", {}).get("grain", 0.0)),
+                             "engine_grade": bool(look)}}
+        if isinstance(look, dict):
+            manifest["look"] = look
         self.bounds = {}
         self.out_dir = out_dir
-        self.impostor_info, self.hero_info = {}, {}
+        self.impostor_info, self.hero_info, self.fractured_info = {}, {}, {}
         asset_by_id = {a["id"]: a for a in scene["assets"]}
         used = {e["asset"] for s in scene["shots"] for e in s["elements"]}
         self.ship_draws = {}
@@ -101,18 +140,21 @@ class SceneBuilder:
             if ship_variants:
                 break
             if resolve_generator(asset_by_id.get(aid, {}).get("generator", aid)) == "galleon":
-                used.add(f"{aid}_sails")
-                asset_by_id.setdefault(f"{aid}_sails", {"id": f"{aid}_sails", "generator": "galleon_sails",
-                                                        "material": "canvas", "source": "procedural", "path": "",
-                                                        "prompt": ""})
+                if not asset_by_id.get(aid, {}).get("destructible"):
+                    used.add(f"{aid}_sails")
+                    asset_by_id.setdefault(f"{aid}_sails", {"id": f"{aid}_sails", "generator": "galleon_sails",
+                                                            "material": "canvas", "source": "procedural", "path": "",
+                                                            "prompt": ""})
         self.battle = any(s["vfx"].get("battle") for s in scene["shots"])
-        if any(s["vfx"]["debris"] for s in scene["shots"]):
+        self.has_destruction = any(s["vfx"].get("destruction") or s.get("destruction_events") for s in scene["shots"])
+        if any(s["vfx"]["debris"] for s in scene["shots"]) or self.has_destruction:
             used.add("__debris")
         if any(s["vfx"]["ocean"] for s in scene["shots"]) and any(e["asset"] in LAND for s in scene["shots"]
                                                                    for e in s["elements"]):
-            used.add("rock")
-            asset_by_id.setdefault("rock", {"id": "rock", "generator": "rock", "material": "rock",
-                                            "source": "procedural", "path": "", "prompt": ""})
+            if not any(e["asset"] in ("bridge", "wall") for s in scene["shots"] for e in s["elements"]):
+                used.add("rock")
+                asset_by_id.setdefault("rock", {"id": "rock", "generator": "rock", "material": "rock",
+                                                "source": "procedural", "path": "", "prompt": ""})
         forest = any(set(asset_by_id.get(e["asset"], {}).get("tags") or []) & IMPOSTOR_TAGS
                      for s in scene["shots"] for e in s["elements"])
         if any(not s["vfx"]["ocean"] for s in scene["shots"]):
@@ -121,31 +163,32 @@ class SceneBuilder:
             asset_by_id.setdefault(gid, {"id": gid, "generator": gid, "material": "grass" if forest else "rock",
                                          "source": "procedural", "path": "", "prompt": ""})
         self.hdri = None
-        if any(sh["lighting"]["mood"] in RIM_MOODS for sh in scene["shots"]) and self.real_ships:
-            self.hdri = self.assets.hdri()
+        hdri_mood = next((sh["lighting"]["mood"] for sh in scene["shots"] if sh["lighting"]["mood"] in HDRI_MOODS), None)
+        if hdri_mood and self.real_ships:
+            self.hdri = self.assets.hdri(mood=hdri_mood)
             if self.hdri:
                 manifest["hdri"] = {"path": self.hdri["ktx2"], "range": self.hdri["range"]}
-        if self.real_ships and self.battle:   # explosion bursts render as flipbook smoke / fire
+        if self.real_ships and (self.battle or self.has_destruction):   # explosion bursts render as flipbook smoke / fire
             manifest["flipbooks"] = {"smoke": self.assets.flipbook("smoke"), "fire": self.assets.flipbook("fire")}
         self.log(f"[assets] resolving {len(used)} assets required by the script")
         for aid in sorted(used):
             a = asset_by_id.get(aid) or ({"id": "debris_splinter", "generator": "splinter", "material": "raw_wood",
-                                          "source": "procedural", "path": "", "prompt": ""} if self.battle else
+                                          "source": "procedural", "path": "", "prompt": ""} if (self.battle or galleons) else
                                          {"id": "debris_shard", "generator": "shard", "material": "planks",
                                           "source": "procedural", "path": "", "prompt": ""})
             mid = a["id"]
             tags = set(a.get("tags") or [])
+            is_dest = bool(a.get("destructible")) or ("destructible" in tags)
             if tags & IMPOSTOR_TAGS:
                 info = self.assets.impostor(a)
                 self.impostor_info[mid] = info
                 self.bounds[mid] = (np.array(info["center"]) - info["radius"], np.array(info["center"]) + info["radius"])
                 self.log(f"  {mid:12s} impostor atlases={Path(info['albedo']).parent}  (BC7/KTX2)")
                 continue
-            if "hero" in tags:
+            if "hero" in tags and not is_dest:
                 info = self.assets.hero_mesh(a)
                 mat = self.assets.material_ktx2(self.assets.material(f"{mid}_mat", a["material"], a["source"], a.get("prompt", "")))
-                manifest["materials"][f"{mid}_mat"] = {**{k: mat[k] for k in ("albedo", "normal", "orm")},
-                                                       "tint": [1, 1, 1], "emissive": [0, 0, 0]}
+                manifest["materials"][f"{mid}_mat"] = _mat_entry(mat, name=mid)
                 self.hero_info[mid] = info
                 self.bounds[mid] = (np.array(info["bounds"]["min"]), np.array(info["bounds"]["max"]))
                 self.log(f"  {mid:12s} hero glb={info['glb']}  material={mat['preset']}")
@@ -156,21 +199,44 @@ class SceneBuilder:
                     did = f"{mid}__{v['id']}"
                     manifest["meshes"][did] = v["glb"]
                     for i, part in enumerate(v["parts"]):
-                        entry = {k: part[k] for k in ("albedo", "normal", "orm")}
-                        manifest["materials"][f"{did}#{i}"] = {**entry, "tint": part.get("tint", [1, 1, 1]),
-                                                               "emissive": [0, 0, 0]}
+                        manifest["materials"][f"{did}#{i}"] = _mat_entry(part, name=part.get("name", did), tint=part.get("tint", [1, 1, 1]))
                     manifest["materials"][did] = manifest["materials"][f"{did}#0"]
                     ids.append(did)
                 self.ship_draws[mid] = ids
                 self.bounds[mid] = (np.array(ship_variants[0]["bounds"]["min"]), np.array(ship_variants[0]["bounds"]["max"]))
+                if is_dest:
+                    v0 = ship_variants[0]
+                    did0 = f"{mid}__{v0['id']}"
+                    int_mat = self.assets.material_ktx2(
+                        self.assets.material(f"{mid}_interior_mat", a.get("interior_material") or "raw_wood", "procedural"))
+                    manifest["materials"][f"{mid}_interior_mat"] = _mat_entry(int_mat, name=f"{mid}_interior")
+                    frac = self.assets.fracture(a, v0["glb"], style_override="ship" if a.get("fracture_style", "auto") == "auto" else None)
+                    fid = f"{mid}_frac"
+                    manifest["fractured_assets"][fid] = {
+                        "glb": frac["glb"], "chunks_json": frac["chunks_json"],
+                        "exterior_material": did0, "interior_material": f"{mid}_interior_mat",
+                        "multi_part_prefix": did0, "chunk_count": frac["chunk_count"],
+                    }
+                    self.fractured_info[mid] = {**frac, "frac_id": fid, "style": frac["style"]}
                 continue
             mesh = self.assets.mesh(a)
             mat = self.assets.material_ktx2(self.assets.material(f"{mid}_mat", a["material"], a["source"], a.get("prompt", "")))
             manifest["meshes"][mid] = mesh
-            manifest["materials"][f"{mid}_mat"] = {**{k: mat[k] for k in ("albedo", "normal", "orm")},
-                                                   "tint": [1, 1, 1], "emissive": [0, 0, 0]}
+            manifest["materials"][f"{mid}_mat"] = _mat_entry(mat, name=mid)
             self.bounds[mid] = obj_bounds(self.root / mesh)
-            self.log(f"  {mid:12s} mesh={mesh}  material={mat['preset']}")
+            if is_dest:
+                int_mat_name = a.get("interior_material") or ("raw_wood" if resolve_generator(a.get("generator", mid)) in ("galleon", "ship", "crate") else "stone")
+                int_mat = self.assets.material_ktx2(self.assets.material(f"{mid}_interior_mat", int_mat_name, "procedural"))
+                manifest["materials"][f"{mid}_interior_mat"] = _mat_entry(int_mat, name=f"{mid}_interior")
+                frac = self.assets.fracture(a, mesh)
+                fid = f"{mid}_frac"
+                manifest["fractured_assets"][fid] = {
+                    "glb": frac["glb"], "chunks_json": frac["chunks_json"],
+                    "exterior_material": f"{mid}_mat", "interior_material": f"{mid}_interior_mat",
+                    "multi_part_prefix": "", "chunk_count": frac["chunk_count"],
+                }
+                self.fractured_info[mid] = {**frac, "frac_id": fid, "style": frac["style"]}
+            self.log(f"  {mid:12s} mesh={mesh}  material={mat['preset']}" + ("  [destructible]" if is_dest else ""))
 
         frame, t_global = 0, 0.0
         events = {"thunder": [], "impacts": [], "overlays": []}
@@ -192,10 +258,13 @@ class SceneBuilder:
         vfx = s["vfx"]
         ocean = vfx["ocean"]
         draws, placed, fleet = [], {}, []
+        destructibles, fracture_impacts, deformations = [], [], []
+        dest_by_asset: dict[str, list[dict]] = {}
+        next_deform_group = 0
         sail = np.zeros(3)   # fleet velocity (m/s); the camera and the battle effects travel with the fleet
         hero_pos = np.zeros(3)
         centers = 0
-        island = ocean and any(e["asset"] in LAND for e in s["elements"])
+        island = ocean and any(e["asset"] in (LAND - {"bridge"}) for e in s["elements"])
         land_y = 1.4 if island else 0.0
 
         scatters = []
@@ -242,19 +311,33 @@ class SceneBuilder:
                     placed[aid] = (np.array([0.0, 0, 30.0]), height)
                 else:
                     pos = np.array([0.0, 0.0, 0.0]) if centers == 0 else np.array([30.0 * centers, 0, 25.0])
-                    inst.append(trs(pos, 0.3, 1.0))
+                    inst.append(trs(pos, 0.25, 1.0))
                     fleet.append((pos, inst[-1]))
                     if centers == 0:
                         hero_pos = pos.copy()
                     centers += 1
                     placed[aid] = (pos, height)
+                if aid in self.fractured_info:
+                    finfo = self.fractured_info[aid]
+                    vel = [0.0, 0.0, FLEET_SPEED] if bob else [0.0, 0.0, 0.0]
+                    for k, M in enumerate(inst):
+                        did = f"{aid}_{k}"
+                        dg = next_deform_group; next_deform_group += 1
+                        entry = {"id": did, "asset": finfo["frac_id"], "transform": M, "float_on_ocean": bob,
+                                 "float_span": span, "velocity": vel, "bond_strength": 1.0, "density": 580.0,
+                                 "buoyancy": 1.65, "cluster_islands": True, "deform_group": dg}
+                        destructibles.append(entry)
+                        dest_by_asset.setdefault(aid, []).append({**entry, "pos": fleet[k][0], "yaw": 0.25 if len(inst) == 1 else 0.0})
+                    if bob:
+                        sail = np.array([0.0, 0.0, FLEET_SPEED])
+                    continue
                 if aid in self.ship_draws:   # real ships: same transforms, variants alternate along the fleet
                     ids = self.ship_draws[aid]
                     for vi, did in enumerate(ids):
                         sub = inst[vi::len(ids)]
                         if sub:
                             draws.append({"mesh": did, "material": did, "instances": sub, "float_on_ocean": bob,
-                                          "float_span": span, "visible_from": 0.0, "visible_until": 1e9,
+                                          "float_span": span, "visible_from": 0.0, "visible_until": 1e9, "wake": bob,
                                           "velocity": [0.0, 0.0, FLEET_SPEED] if bob else [0.0, 0.0, 0.0]})
                     if bob:
                         sail = np.array([0.0, 0.0, FLEET_SPEED])
@@ -262,23 +345,26 @@ class SceneBuilder:
                 for did in (aid, f"{aid}_sails"):
                     if did in manifest["meshes"]:
                         draws.append({"mesh": did, "material": f"{did}_mat", "instances": inst, "float_on_ocean": bob,
-                                      "float_span": span, "visible_from": 0.0, "visible_until": 1e9})
+                                      "float_span": span, "visible_from": 0.0, "visible_until": 1e9, "wake": bob and did == aid})
                 continue
             if e["placement"] == "center" or (e["count"] == 1 and e["placement"] != "floating"):
                 ang = math.radians(35 + 70 * centers)
                 r = 0.0 if centers == 0 else 16.0 + 4 * centers
                 pos = np.array([math.sin(ang) * r, 0.0, math.cos(ang) * r])
-                if gen in LAND:
+                if gen == "bridge":
+                    pos[1] = -0.35 if ocean else -float(lo[1])
+                elif gen in LAND:
                     pos[1] = land_y if r == 0 else 0.0
                 elif ocean:
                     pos[1] = -0.5 if gen == "ship" else 0.0
                     bob = gen != "ship"
-                yaw = rng.uniform(0, 6.28) if gen != "lighthouse" else 0.0
+                yaw = 0.0 if gen in ("lighthouse", "bridge", "wall") else rng.uniform(0, 6.28)
                 inst.append(trs(pos, yaw, 1.0))
                 if centers == 0:
                     hero_pos = pos.copy()
                 centers += 1
-                placed[aid] = (pos, height)
+                frame_h = max(height, float(max(hi[0] - lo[0], hi[2] - lo[2])) * 0.42) if gen in ("bridge", "wall") else height
+                placed[aid] = (pos, frame_h)
             elif e["placement"] == "cluster":
                 for k in range(e["count"]):
                     a = 2 * math.pi * k / e["count"] + rng.uniform(-0.3, 0.3)
@@ -303,8 +389,23 @@ class SceneBuilder:
                     inst.append(trs(pos, rng.uniform(0, 6.28), rng.uniform(0.7, 1.3),
                                     rng.uniform(-0.2, 0.2), rng.uniform(-0.2, 0.2)))
                 placed.setdefault(aid, (np.array([0.0, 0, 0]), height))
+            if aid in self.fractured_info:
+                finfo = self.fractured_info[aid]
+                is_wood = finfo["style"] in ("wood", "ship")
+                dens = 580.0 if is_wood else (7800.0 if finfo["style"] == "metal" else 2400.0)
+                buoy = 1.65 if is_wood else (0.14 if finfo["style"] == "metal" else 0.42)
+                for k, M in enumerate(inst):
+                    did = f"{aid}_{k}"
+                    dg = next_deform_group; next_deform_group += 1
+                    entry = {"id": did, "asset": finfo["frac_id"], "transform": M, "float_on_ocean": bob,
+                             "float_span": span, "velocity": [0.0, 0.0, 0.0], "bond_strength": 1.0,
+                             "density": dens, "buoyancy": buoy, "cluster_islands": True, "deform_group": dg}
+                    destructibles.append(entry)
+                    dest_by_asset.setdefault(aid, []).append({**entry, "pos": np.array(M[12:15], float), "yaw": 0.0})
+                continue
+            wake = ocean and (bob or gen in ("ship", "lighthouse", "rock", "bridge"))
             draws.append({"mesh": aid, "material": f"{aid}_mat", "instances": inst, "float_on_ocean": bob,
-                          "float_span": span, "visible_from": 0.0, "visible_until": 1e9})
+                          "float_span": span, "visible_from": 0.0, "visible_until": 1e9, "wake": wake})
 
         # --------------------------------------------------------------- camera
         subj = s["camera"]["subject"]
@@ -349,13 +450,19 @@ class SceneBuilder:
                     "cloudiness": 0.6 + 0.4 * storm}
         if self.hdri and s["lighting"]["mood"] in RIM_MOODS:
             lighting.update(self._storm_break(camera["keys"], self.hdri))
+        elif self.hdri and s["lighting"]["mood"] in HDRI_MOODS:
+            sd = np.array(lighting["sun_dir"], float)
+            phi_sun_scene = math.atan2(sd[2], sd[0])
+            phi_sun_hdri = (self.hdri["sun_uv"][0] - 0.5) * 2 * math.pi
+            lighting["hdri_rotation"] = round((phi_sun_scene - phi_sun_hdri) % (2 * math.pi), 4)
+            lighting["hdri_intensity"] = round(min(3.5, max(0.2, HDRI_TARGET_MEAN / max(self.hdri["mean"], 1e-4))), 4)
 
         # ------------------------------------------------------------------ vfx
         explode = bool(re.search(EXPLODE_WORDS, s["description"].lower())) or vfx["fire"]
         t_event = round(dur * 0.3, 3)
         debris = {"enabled": False}
         origin = np.array(placed.get("ship", (hero_pos + [10, 0, 8], 0))[0], float) + [0, 2.0, 0]
-        if vfx["debris"] and not vfx.get("battle"):
+        if vfx["debris"] and not vfx.get("battle") and not s.get("destruction_events"):
             debris = {"enabled": True, "mesh": self._debris_id(manifest), "material": f"{self._debris_id(manifest)}_mat",
                       "mode": "explode" if explode else "float", "count": 3000 if explode else 400,
                       "origin": [round(float(x), 3) for x in origin], "start_time": t_event if explode else 0.0,
@@ -366,7 +473,7 @@ class SceneBuilder:
                     if d["mesh"] == "ship":
                         d["visible_until"] = t_event
         volume = {"enabled": False}
-        if (vfx["smoke"] or vfx["fire"]) and not vfx.get("battle"):
+        if (vfx["smoke"] or vfx["fire"]) and not vfx.get("battle") and not s.get("destruction_events"):
             kind = "fire" if vfx["fire"] else "smoke"
             vol_path = self.assets.volume(f"{kind}_plume", "smoke", 64)
             manifest["volumes"]["plume"] = vol_path
@@ -394,11 +501,16 @@ class SceneBuilder:
         volumes = [volume] if volume.get("enabled") else []
         if vfx.get("battle"):
             self._battle(s, dur, t0, rng, fleet, debris, volumes, lights, events, draws)
+        if s.get("destruction_events"):
+            self._destruction(s, dur, t0, rng, manifest, ocean, dest_by_asset,
+                              fracture_impacts, deformations, debris, volumes, lights, events)
         if s["overlay_text"]:
             events["overlays"].append({"text": s["overlay_text"], "start": round(t0 + 0.4, 3),
                                        "end": round(t0 + min(dur - 0.2, 3.4), 3)})
         return {"id": s["id"], "start_frame": start, "frame_count": n, "duration": dur, "camera": camera,
-                "lighting": lighting, "draws": draws, "ocean": ocean_cfg, "debris": debris, "volumes": volumes,
+                "lighting": lighting, "draws": draws, "destructibles": destructibles,
+                "fracture_impacts": fracture_impacts, "deformations": deformations,
+                "ocean": ocean_cfg, "debris": debris, "volumes": volumes,
                 "motion_blur": {"enabled": vfx["motion_blur"], "strength": 0.5, "samples": 12}}
 
     # ----------------------------------------------------------- impostor scatter
@@ -537,6 +649,127 @@ class SceneBuilder:
 
     def _debris_id(self, manifest):
         return "debris_splinter" if "debris_splinter" in manifest["meshes"] else "debris_shard"
+
+    # ------------------------------------------------------------- destruction
+    def _region_local(self, aid: str, region: str) -> tuple[np.ndarray, np.ndarray]:
+        """Map a semantic region name onto (local_origin, local_inward_dir) in asset rest space."""
+        lo, hi = self.bounds.get(aid, (np.array([-2.0, 0.0, -2.0]), np.array([2.0, 4.0, 2.0])))
+        mid = 0.5 * (lo + hi)
+        ext = np.maximum(hi - lo, 0.2)
+        if region == "bow":
+            return np.array([lo[0] + ext[0] * 0.22, lo[1] + ext[1] * 0.24, hi[2] - ext[2] * 0.24]), np.array([0.85, -0.25, -0.45])
+        if region == "stern":
+            return np.array([mid[0], lo[1] + ext[1] * 0.26, lo[2] + ext[2] * 0.22]), np.array([0.0, -0.3, 0.95])
+        if region == "midships":
+            return np.array([mid[0], lo[1] + ext[1] * 0.22, mid[2]]), np.array([0.92, -0.35, 0.15])
+        if region == "mast":
+            return np.array([mid[0], lo[1] + ext[1] * 0.44, mid[2]]), np.array([0.92, -0.25, 0.3])
+        if region == "center_span":
+            return np.array([mid[0], hi[1] - ext[1] * 0.15, mid[2]]), np.array([0.0, -1.0, 0.0])
+        if region == "pier":
+            return np.array([lo[0] + ext[0] * 0.25, lo[1] + ext[1] * 0.4, mid[2]]), np.array([0.85, -0.5, 0.0])
+        if region == "top":
+            return np.array([mid[0], hi[1] - ext[1] * 0.2, mid[2]]), np.array([0.0, -1.0, 0.0])
+        if region == "base":
+            return np.array([mid[0], lo[1] + ext[1] * 0.2, mid[2]]), np.array([0.0, 0.2, 1.0])
+        if region == "left":
+            return np.array([lo[0] + ext[0] * 0.2, mid[1], mid[2]]), np.array([1.0, -0.2, 0.0])
+        if region == "right":
+            return np.array([hi[0] - ext[0] * 0.2, mid[1], mid[2]]), np.array([-1.0, -0.2, 0.0])
+        return mid.copy(), np.array([0.0, -0.8, 0.6])
+
+    def _destruction(self, s, dur, t0, rng, manifest, ocean, dest_by_asset,
+                     fracture_impacts, deformations, debris, volumes, lights, events):
+        """Expand high-level destruction_events into fracture_impacts, GPU deformations, and synced VFX/audio."""
+        emitters = []
+        for ev in s.get("destruction_events") or []:
+            aid = ev["target"]
+            targets = dest_by_asset.get(aid) or []
+            if not targets:
+                continue
+            inst_idx = min(int(ev.get("instance", 0)), len(targets) - 1)
+            tgt = targets[inst_idx]
+            local_pt, local_dir = self._region_local(aid, ev.get("region", "center"))
+            local_dir = local_dir / max(float(np.linalg.norm(local_dir)), 1e-6)
+            te = float(ev["time"])
+            kind = ev["kind"]
+            finfo = self.fractured_info.get(aid, {})
+            style_str = finfo.get("style", "stone")
+            def_style = 0 if style_str in ("wood", "ship") else (1 if style_str == "metal" else 2)
+
+            # Every destruction/dent event registers a persistent rest-space GPU plastic deformation + char zone
+            deformations.append({
+                "deform_group": int(tgt["deform_group"]),
+                "time": round(te, 3),
+                "ramp_duration": 0.14 if kind == "dent" else 0.10,
+                "local_center": [round(float(x), 3) for x in local_pt],
+                "local_dir": [round(float(x), 4) for x in local_dir],
+                "radius": round(float(ev.get("radius", 5.0)) * (0.95 if kind == "dent" else 0.85), 3),
+                "depth": round(float(ev.get("dent_depth", 0.75)), 3),
+                "lip_height": round(float(ev.get("dent_depth", 0.75)) * (0.28 if def_style == 1 else 0.22), 3),
+                "buckle_freq": 1.6 if style_str == "ship" else (2.2 if def_style == 2 else 1.8),
+                "char_strength": round(float(ev.get("char_strength", 0.85)), 3),
+                "ember_decay": 1.6 if kind in ("split", "shatter", "breach", "dent") else 2.2,
+                "style": def_style,
+            })
+
+            # World position of impact at time te (for synced smoke/fire/lights/splinters)
+            M = np.array(tgt["transform"], float).reshape(4, 4).T
+            vel = np.array(tgt.get("velocity", [0.0, 0.0, 0.0]), float)
+            wpos = (M @ np.append(local_pt, 1.0))[:3] + vel * te
+            wo = [round(float(x), 3) for x in wpos]
+
+            if kind != "dent":
+                fracture_impacts.append({
+                    "target_id": tgt["id"],
+                    "time": round(te, 3),
+                    "kind": kind,
+                    "local_origin": [round(float(x), 3) for x in local_pt],
+                    "local_dir": [round(float(x), 4) for x in local_dir],
+                    "radius": round(float(ev.get("radius", 6.5)), 3),
+                    "impulse": round(float(ev.get("impulse", 22.0)), 3),
+                    "damage": 6.0 if kind in ("split", "collapse", "shatter", "dismast") else 4.0,
+                    "splinters": int(ev.get("splinters", 280)),
+                })
+                sp_cnt = int(ev.get("splinters", 280))
+                if sp_cnt > 0:
+                    emitters.append({"origin": wo, "start_time": round(te, 3), "count": sp_cnt,
+                                     "speed": float(max(12.0, ev.get("impulse", 20.0) * 0.85))})
+
+            # Synced fireball/smoke/dust burst + flash light + water spray + audio impact
+            is_stone = def_style == 2
+            volumes.append({
+                "enabled": True, "kind": 1, "grid": "", "seed": float(rng.uniform(0, 10)),
+                "bounds_min": [wo[0] - 8.5, wo[1] - 4.5, wo[2] - 8.5],
+                "bounds_max": [wo[0] + 8.5, wo[1] + 20.0, wo[2] + 8.5],
+                "density": 1.35 if is_stone else 1.55,
+                "albedo": [0.46, 0.42, 0.36] if is_stone else [0.24, 0.23, 0.22],
+                "emission": [1.0, 0.48, 0.14],
+                "emission_strength": 35.0 if kind == "dent" else (48.0 if is_stone else 65.0),
+                "start_time": round(te, 3), "rise_speed": 1.25,
+            })
+            if ocean and kind != "dent":
+                volumes.append({
+                    "enabled": True, "kind": 2, "grid": "", "seed": float(rng.uniform(0, 10)),
+                    "bounds_min": [wo[0] - 8.0, -2.0, wo[2] - 8.0],
+                    "bounds_max": [wo[0] + 8.0, 16.0, wo[2] + 8.0],
+                    "density": 0.95, "albedo": [0.85, 0.88, 0.90], "emission": [0, 0, 0],
+                    "emission_strength": 0.0, "start_time": round(te + 0.12, 3), "rise_speed": 0.0,
+                })
+            lights.append({"pos": wo, "color": [1.0, 0.54, 0.20], "intensity": 900.0 if kind == "dent" else 1650.0,
+                           "radius": 95.0, "flicker": 0.3, "start_time": round(te, 3), "beacon": False, "decay": 3.4})
+            events["impacts"].append(round(t0 + te, 3))
+
+        if emitters:
+            did = self._debris_id(manifest)
+            debris.clear()
+            debris.update({
+                "enabled": True, "mesh": did, "material": f"{did}_mat", "mode": "explode",
+                "count": sum(e["count"] for e in emitters), "origin": emitters[0]["origin"],
+                "start_time": emitters[0]["start_time"], "speed": 18.0, "spread": 35.0,
+                "gravity": -9.81, "seed": int(rng.integers(1, 1 << 20)), "scale": 1.0,
+                "emitters": emitters,
+            })
 
     # ------------------------------------------------------------------ battle
     def _battle(self, s, dur, t0, rng, fleet, debris, volumes, lights, events, draws):

@@ -379,6 +379,81 @@ def gen_splinter(seed=13, length=1.4):
     return p, compute_normals(p, i), u, i
 
 
+def _subdiv_box(sx: float, sy: float, sz: float, nx: int, ny: int, nz: int):
+    """Watertight subdivided box for smooth plastic deformation and clean Voronoi fracturing."""
+    parts = []
+    # (normal, u_axis, v_axis, su, sv, depth_half, nu, nv)
+    faces = [
+        ((1, 0, 0), (0, 0, -1), (0, 1, 0), sz, sy, sx * 0.5, nz, ny),
+        ((-1, 0, 0), (0, 0, 1), (0, 1, 0), sz, sy, sx * 0.5, nz, ny),
+        ((0, 1, 0), (1, 0, 0), (0, 0, -1), sx, sz, sy * 0.5, nx, nz),
+        ((0, -1, 0), (1, 0, 0), (0, 0, 1), sx, sz, sy * 0.5, nx, nz),
+        ((0, 0, 1), (1, 0, 0), (0, 1, 0), sx, sy, sz * 0.5, nx, ny),
+        ((0, 0, -1), (-1, 0, 0), (0, 1, 0), sx, sy, sz * 0.5, nx, ny),
+    ]
+    for nrm, ua, va, su, sv, dh, nu, nv in faces:
+        nrm, ua, va = map(lambda v: np.asarray(v, float), (nrm, ua, va))
+        gu = np.linspace(-0.5, 0.5, nu + 1) * su
+        gv = np.linspace(-0.5, 0.5, nv + 1) * sv
+        uu, vv = np.meshgrid(gu, gv)
+        P = nrm[None, :] * dh + uu.ravel()[:, None] * ua[None, :] + vv.ravel()[:, None] * va[None, :]
+        N = np.tile(nrm, (len(P), 1))
+        U = np.stack([(uu.ravel() / max(su, 1e-4) + 0.5) * (su / 2.5),
+                      (vv.ravel() / max(sv, 1e-4) + 0.5) * (sv / 2.5)], 1)
+        I = []
+        r = nu + 1
+        for iy in range(nv):
+            for ix in range(nu):
+                a = iy * r + ix
+                I += [(a, a + 1, a + r + 1), (a, a + r + 1, a + r)]
+        parts.append((P, N, U, np.array(I)))
+    return merge(*parts)
+
+
+def gen_bridge(seed=14, span=28.0, width=7.0, height=8.5):
+    """Multi-span arched stone/concrete bridge (span along X) with 2 heavy piers, deck, arches, and parapets."""
+    parts = [
+        # Main roadway deck slab (subdivided along X/Z for clean collapse + denting)
+        transform(_subdiv_box(span, 1.3, width, 24, 2, 6), (0.0, height - 0.65, 0.0)),
+        # Left and right stone parapets
+        transform(_subdiv_box(span, 1.15, 0.55, 22, 2, 1), (0.0, height + 0.55, width * 0.5 - 0.3)),
+        transform(_subdiv_box(span, 1.15, 0.55, 22, 2, 1), (0.0, height + 0.55, -width * 0.5 + 0.3)),
+        # Two grounded pier columns + heavy footings
+        transform(_subdiv_box(2.8, height - 1.2, width * 0.96, 3, 7, 5), (-span * 0.28, (height - 1.2) * 0.5, 0.0)),
+        transform(_subdiv_box(2.8, height - 1.2, width * 0.96, 3, 7, 5), (span * 0.28, (height - 1.2) * 0.5, 0.0)),
+        transform(_subdiv_box(3.8, 1.6, width * 1.12, 3, 2, 5), (-span * 0.28, 0.8, 0.0)),
+        transform(_subdiv_box(3.8, 1.6, width * 1.12, 3, 2, 5), (span * 0.28, 0.8, 0.0)),
+        # Left and right canyon abutments
+        transform(_subdiv_box(3.4, height, width * 1.04, 3, 6, 5), (-span * 0.5 + 1.5, height * 0.5, 0.0)),
+        transform(_subdiv_box(3.4, height, width * 1.04, 3, 6, 5), (span * 0.5 - 1.5, height * 0.5, 0.0)),
+    ]
+    # Center masonry arch ribs (9 voussoir blocks forming an arch between the two piers)
+    arch_span = span * 0.56 - 2.6
+    n_seg = 9
+    for k in range(n_seg):
+        u0 = (k + 0.5) / n_seg
+        x = (u0 - 0.5) * arch_span
+        arch_y = height - 1.2 - 2.4 * (1.0 - (2.0 * u0 - 1.0) ** 2)
+        h_blk = max(0.9, (height - 1.1) - arch_y + 0.6)
+        cy = arch_y + h_blk * 0.5 - 0.3
+        parts.append(transform(_subdiv_box(arch_span / n_seg + 0.2, h_blk, width * 0.88, 2, 2, 4), (x, cy, 0.0)))
+    return merge(*parts)
+
+
+def gen_wall(seed=15, width=14.0, height=6.5, thickness=1.5):
+    """Crenellated fortress stone wall with heavy buttress piers, subdivided for clean breaching."""
+    parts = [
+        transform(_subdiv_box(width, height, thickness, 14, 7, 2), (0.0, height * 0.5, 0.0)),
+        transform(_subdiv_box(2.0, height + 0.8, thickness * 1.5, 2, 7, 2), (-width * 0.5 + 0.8, (height + 0.8) * 0.5, 0.0)),
+        transform(_subdiv_box(2.0, height + 0.8, thickness * 1.5, 2, 7, 2), (width * 0.5 - 0.8, (height + 0.8) * 0.5, 0.0)),
+    ]
+    n_merlons = 6
+    for k in range(n_merlons):
+        x = (-0.5 + (k + 0.5) / n_merlons) * (width - 2.8)
+        parts.append(transform(_subdiv_box(1.15, 0.95, thickness * 0.9, 2, 1, 1), (x, height + 0.45, 0.0)))
+    return merge(*parts)
+
+
 GENERATORS = {
     "rock": gen_rock, "shard": gen_shard, "debris": gen_shard, "crate": gen_crate, "box": gen_crate,
     "pillar": gen_pillar, "column": gen_pillar, "lighthouse": gen_lighthouse, "tower": gen_lighthouse,
@@ -387,6 +462,7 @@ GENERATORS = {
     "galleon_sails": gen_galleon_sails, "sails": gen_galleon_sails, "galleon": gen_galleon,
     "warship": gen_galleon, "frigate": gen_galleon, "splinter": gen_splinter,
     "monument": gen_pillar, "statue": gen_pillar, "monolith": gen_pillar, "meadow": gen_meadow,
+    "bridge": gen_bridge, "viaduct": gen_bridge, "wall": gen_wall, "rampart": gen_wall, "bastion": gen_wall,
 }
 
 

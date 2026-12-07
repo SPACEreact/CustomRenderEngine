@@ -1,6 +1,7 @@
 #version 450
 #extension GL_GOOGLE_include_directive : require
 #include "common.glsl"
+#include "deform.glsl"
 
 layout(location = 0) in vec3 inPos;
 layout(location = 1) in vec3 inNormal;
@@ -16,15 +17,20 @@ layout(location = 2) out vec4 vTangent;
 layout(location = 3) out vec2 vUV;
 layout(location = 4) out vec4 vCurClip;
 layout(location = 5) out vec4 vPrevClip;
+layout(location = 6) out vec2 vDamage;
 
 void main() {
     Instance I = inst[gl_InstanceIndex];
-    vec4 world = I.model * vec4(inPos, 1.0);
-    vec4 prevWorld = I.prevModel * vec4(inPos, 1.0);
+    vec3 curPos, prevPos, defNormal;
+    applyDeform(inPos, inNormal, uint(gl_InstanceIndex), curPos, prevPos, defNormal, vDamage);
+    vec4 world = I.model * vec4(curPos, 1.0);
+    vec4 prevWorld = I.prevModel * vec4(prevPos, 1.0);
     mat3 nm = transpose(inverse(mat3(I.model)));
     vWorld = world.xyz;
-    vNormal = normalize(nm * inNormal);
-    vTangent = vec4(normalize(mat3(I.model) * inTangent.xyz), inTangent.w);
+    vNormal = normalize(nm * defNormal);
+    vec3 tw = mat3(I.model) * inTangent.xyz;
+    float tl = length(tw);
+    vTangent = vec4(tl > 1e-5 ? (tw / tl) : vec3(1.0, 0.0, 0.0), inTangent.w);
     vUV = inUV;
     vCurClip = F.viewProj * world;
     vPrevClip = F.prevViewProj * prevWorld;

@@ -45,8 +45,13 @@ def _ffpath(p: Path) -> str:
 
 
 def build_filter(post: dict, width: int, height: int, duration: float) -> str:
-    f = [GRADES.get(post.get("grade", "neutral"), GRADES["neutral"])]
-    # engine renders apply vignette + film grain in the engine's composite pass (after ACES, before sRGB)
+    # When in-engine float color grading ran (manifest contains "look" / engine_grade=True),
+    # skip FFmpeg's 8-bit sRGB colorbalance/eq pass to prevent double-grading and sky banding.
+    grade_in_engine = bool(post.get("engine_grade"))
+    f: list[str] = []
+    if not grade_in_engine:
+        f.append(GRADES.get(post.get("grade", "neutral"), GRADES["neutral"]))
+    # engine renders apply vignette + film grain in the engine's composite pass (after tone mapping)
     film_in_engine = bool(post.get("engine_film"))
     vig = 0.0 if film_in_engine else float(post.get("vignette", 0.0))
     if vig > 0:

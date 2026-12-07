@@ -55,6 +55,8 @@ MOOD_KW = [
 ASSET_KW = {
     "galleon": ["galleon", "galleons", "warship", "warships", "frigate", "frigates", "man-of-war", "men-of-war",
                 "fleet", "armada", "tall ships", "tall ship"],
+    "bridge": ["bridge", "bridges", "viaduct", "overpass", "aqueduct"],
+    "wall": ["fortress wall", "stone wall", "rampart", "bastion", "wall", "walls"],
     "lighthouse": ["lighthouse", "beacon tower"], "ship": ["ship", "boat", "vessel", "trawler", "schooner"],
     "rock": ["rock", "rocks", "boulder", "cliff", "reef"], "crate": ["crate", "crates", "cargo", "box"],
     "pillar": ["pillar", "pillars", "column", "columns", "ruins"], "tree": ["tree", "trees", "forest", "pine", "woods"],
@@ -137,7 +139,9 @@ def parse_script(text: str) -> dict:
         if key == "TITLE":
             scene["title"] = val
             scene["post"]["title_card"] = val
-        elif key in ("STYLE", "GRADE", "LOOK"):
+        elif key == "LOOK":
+            scene["post"]["look"] = val.split(",")[0].strip()
+        elif key in ("STYLE", "GRADE"):
             scene["post"]["grade"] = _first(low, GRADE_KW, "teal_orange")
             if "grain" in low:
                 scene["post"]["grain"] = 0.06
@@ -188,17 +192,137 @@ def _asset_directive(scene, val):
         a["material"] = arg
     elif kind == "generator":
         a["generator"] = arg
-    elif kind in ("tag", "tags"):           # "rock = tag: background_prop"
+    elif kind in ("tag", "tags"):           # "rock = tag: background_prop" or "bridge = tag: destructible"
         a["tags"] = [t.strip() for t in re.split(r"[,\s]+", arg) if t.strip()]
+        if "destructible" in a["tags"]:
+            a["destructible"] = True
+    elif kind == "destructible":            # "bridge = destructible: 36, style: bridge"
+        a["destructible"] = True
+        a.setdefault("tags", [])
+        if "destructible" not in a["tags"]:
+            a["tags"].append("destructible")
+        pm = re.search(r"\b(\d+)\b", arg)
+        if pm:
+            a["fracture_pieces"] = int(pm.group(1))
+        sm = re.search(r"style\s*:\s*(\w+)", arg, re.I)
+        if sm:
+            a["fracture_style"] = sm.group(1).lower()
+    elif kind in ("fracture_pieces", "pieces"):
+        a["fracture_pieces"] = int(float(arg))
+    elif kind in ("fracture_style", "style"):
+        a["fracture_style"] = arg.lower()
+    elif kind == "interior":
+        a["interior_material"] = arg.lower()
+
+
+def _parse_destruction_directive(kind_prefix: str, val: str, dur: float, elements: list[dict]) -> dict | None:
+    """Parse 'DESTROY: galleon split midships at 0.95s' or 'DENT: galleon bow at 0.45s'."""
+    low = val.lower().strip()
+    t_m = re.search(r"\bat\s+(\d+(?:\.\d+)?)\s*(?:s|sec|secs|seconds)?\b", low)
+    t_val = float(t_m.group(1)) if t_m else round(dur * (0.2 if kind_prefix == "DENT" else 0.4), 3)
+    target = ""
+    for e in elements:
+        if re.search(r"\b" + re.escape(e["asset"]) + r"\b", low):
+            target = e["asset"]
+            break
+    if not target:
+        for aid, ws in ASSET_KW.items():
+            if any(re.search(r"\b" + re.escape(w) + r"\b", low) for w in [aid] + ws):
+                if any(e["asset"] == aid for e in elements):
+                    target = aid
+                    break
+    if not target and elements:
+        target = elements[0]["asset"]
+    if not target:
+        return None
+    if kind_prefix == "DENT":
+        kind = "dent"
+    else:
+        kind = _first(low, [
+            ("dismast", ["dismast", "mast", "mainmast"]),
+            ("split", ["split", "splits", "cleave", "halve", "half"]),
+            ("collapse", ["collapse", "collapses", "crumble", "cave"]),
+            ("breach", ["breach", "hole", "punch"]),
+            ("crush", ["crush", "smash", "ram"]),
+            ("shatter", ["shatter", "explode", "blast", "destroy"]),
+        ], "shatter")
+    region = _first(low, [
+        ("center_span", ["center_span", "center span", "span", "arch"]),
+        ("midships", ["midships", "midship", "hull", "broadside"]),
+        ("bow", ["bow", "prow", "front"]),
+        ("stern", ["stern", "rear", "aft"]),
+        ("mast", ["mast", "mainmast", "rigging"]),
+        ("pier", ["pier", "piers", "pillar"]),
+        ("top", ["top", "upper", "roof"]),
+        ("base", ["base", "bottom", "foundation"]),
+        ("left", ["left", "port"]),
+        ("right", ["right", "starboard"]),
+    ], "mast" if kind == "dismast" else ("center_span" if target == "bridge" else "center"))
+    inst_m = re.search(r"#(\d+)", low)
+    inst = int(inst_m.group(1)) if inst_m else 0
+    return {
+        "target": target, "instance": inst, "kind": kind, "time": round(min(t_val, max(0.1, dur - 0.1)), 3),
+        "region": region, "radius": 4.2 if kind == "dent" else (7.5 if target == "bridge" else 6.8),
+        "impulse": 0.0 if kind == "dent" else (18.0 if kind == "collapse" else 24.0),
+        "dent_depth": 0.85 if kind == "dent" else 0.75, "char_strength": 0.9 if kind == "dent" else 0.85,
+        "splinters": 0 if kind == "dent" else 300,
+    }
+
+
+def _infer_destruction_events(full: str, dur: float, elements: list[dict], scene: dict) -> list[dict]:
+    """Extract natural-language destruction/deformation cues when no explicit DESTROY/DENT directives were given."""
+    events: list[dict] = []
+    if not elements:
+        return events
+    primary = elements[0]["asset"]
+    has_galleon = any(e["asset"] == "galleon" for e in elements)
+    has_bridge = any(e["asset"] == "bridge" for e in elements)
+    has_wall = any(e["asset"] == "wall" for e in elements)
+    # Explicit structural destruction verbs (kept distinct from generic battle splinters on broadside.txt)
+    if _has(full, "dent", "dents", "denting", "buckle", "buckles", "buckling", "crumple", "crumples", "scorch", "scorches"):
+        tgt = "galleon" if has_galleon else ("bridge" if has_bridge else primary)
+        reg = "bow" if _has(full, "bow", "prow") else ("center_span" if tgt == "bridge" else "midships" if tgt == "galleon" else "center")
+        events.append({"target": tgt, "instance": 0, "kind": "dent", "time": round(dur * 0.2, 3),
+                       "region": reg, "radius": 4.2, "impulse": 0.0, "dent_depth": 0.85, "char_strength": 0.9, "splinters": 0})
+    if _has(full, "split", "splits", "splits in two", "cleaves", "breaks in half", "breaks apart"):
+        tgt = "galleon" if has_galleon else primary
+        events.append({"target": tgt, "instance": 0, "kind": "split", "time": round(dur * 0.38, 3),
+                       "region": "midships" if tgt == "galleon" else "center", "radius": 7.0,
+                       "impulse": 24.0, "dent_depth": 0.8, "char_strength": 0.9, "splinters": 320})
+    if _has(full, "dismast", "dismasts", "snaps the mast", "snaps the mainmast", "mast snaps", "masts snap"):
+        tgt = "galleon" if has_galleon else primary
+        events.append({"target": tgt, "instance": 0, "kind": "dismast", "time": round(dur * 0.44, 3),
+                       "region": "mast", "radius": 6.0, "impulse": 20.0, "dent_depth": 0.6, "char_strength": 0.7, "splinters": 220})
+    if _has(full, "collapse", "collapses", "collapsing", "crumbles", "caves in", "gives way"):
+        tgt = "bridge" if has_bridge else ("wall" if has_wall else primary)
+        events.append({"target": tgt, "instance": 0, "kind": "collapse", "time": round(dur * 0.28, 3),
+                       "region": "center_span" if tgt == "bridge" else "center", "radius": 7.5,
+                       "impulse": 18.0, "dent_depth": 0.75, "char_strength": 0.85, "splinters": 280})
+    if _has(full, "breach", "breaches", "punches a hole", "blasts through"):
+        tgt = "wall" if has_wall else ("galleon" if has_galleon else primary)
+        events.append({"target": tgt, "instance": 0, "kind": "breach", "time": round(dur * 0.32, 3),
+                       "region": "center", "radius": 5.5, "impulse": 26.0, "dent_depth": 0.8, "char_strength": 0.9, "splinters": 260})
+    # If an asset in this shot was explicitly tagged destructible and shot mentions explosion/shatter, fracture it
+    if not events and _has(full, "shatter", "shatters", "shattering", "explodes", "explosion", "obliterates", "destroys"):
+        dest_ids = {a["id"] for a in scene.get("assets", []) if a.get("destructible") or "destructible" in (a.get("tags") or [])}
+        hit = next((e["asset"] for e in elements if e["asset"] in dest_ids), None)
+        if hit:
+            events.append({"target": hit, "instance": 0, "kind": "shatter", "time": round(dur * 0.32, 3),
+                           "region": "center", "radius": 6.5, "impulse": 24.0, "dent_depth": 0.8, "char_strength": 0.85, "splinters": 300})
+    return events
 
 
 def _parse_shot(i: int, block: dict, scene: dict) -> dict:
-    directives, action = {}, []
+    directives, action, destroy_lines = {}, [], []
     for line in block["lines"]:
         m = DIRECTIVE_RE.match(line)
         if m and m.group(1).strip().upper() in ("DURATION", "CAMERA", "LIGHTING", "LIGHT", "SUPER", "TEXT",
-                                                  "TITLE CARD", "AUDIO", "SFX", "ASSET", "VFX"):
-            directives[m.group(1).strip().upper()] = m.group(2).strip()
+                                                  "TITLE CARD", "AUDIO", "SFX", "ASSET", "VFX", "DESTROY", "DENT"):
+            dk = m.group(1).strip().upper()
+            if dk in ("DESTROY", "DENT"):
+                destroy_lines.append((dk, m.group(2).strip()))
+            else:
+                directives[dk] = m.group(2).strip()
         elif line.strip():
             action.append(line.strip())
     for k in [k for k in directives if k == "ASSET"]:
@@ -249,7 +373,7 @@ def _parse_shot(i: int, block: dict, scene: dict) -> dict:
             placement, cnt = "cluster", max(cnt, 8)
         elements.append({"asset": asset, "count": cnt, "placement": placement})
     # hero first: single, large subjects lead
-    priority = ["galleon", "monument", "lighthouse", "ship", "pillar", "tree", "crate", "buoy", "rock", "sphere", "terrain"]
+    priority = ["galleon", "bridge", "wall", "monument", "lighthouse", "ship", "pillar", "tree", "crate", "buoy", "rock", "sphere", "terrain"]
     elements.sort(key=lambda e: (e["count"] != 1, priority.index(e["asset"]) if e["asset"] in priority else 99))
     subject = ""
     m = re.search(r"\b(?:toward|towards|on|around|at|of)\s+(?:the\s+)?(\w+)", cam)
@@ -268,16 +392,26 @@ def _parse_shot(i: int, block: dict, scene: dict) -> dict:
             attach = next((e["asset"] for e in elements if e["asset"] in ("lighthouse", "ship")), "")
         practical.append({"color": color, "intensity": 60.0, "attach_to": attach})
 
-    ocean = _has(full, "ocean", "sea", "waves", "swell", "surf", "reef", "tide", "harbor", "harbour")
+    destruction_events = []
+    for dk, dv in destroy_lines:
+        ev = _parse_destruction_directive(dk, dv, dur, elements)
+        if ev:
+            destruction_events.append(ev)
+    if not destruction_events:
+        destruction_events = _infer_destruction_events(full, dur, elements, scene)
+    has_destruction = bool(destruction_events)
+    debris = has_destruction and any(e["kind"] != "dent" for e in destruction_events)
+    ocean = _has(full, "ocean", "sea", "waves", "swell", "surf", "reef", "tide", "harbor", "harbour", "river")
     storm = 0.15 if _has(full, "calm", "calmer", "breaks", "subsides") else 0.9 if _has(full, "hurricane", "tempest", "violent") else 0.7 if _has(full, "storm", "stormy") \
         else 0.3 if _has(full, "wind", "choppy") else 0.1
-    debris = _has(full, "debris", "explodes", "explosion", "shatters", "shattering", "splinters", "wreckage",
-                  "smashes", "crashes", "fragments")
+    debris = debris or _has(full, "debris", "explodes", "explosion", "shatters", "shattering", "splinters", "wreckage",
+                            "smashes", "crashes", "fragments")
+    # Single destructible hero ship uses its own scripted fracture events instead of random fleet battle emitters
     battle = _has(full, "battle", "cannon", "cannons", "cannonball", "cannonballs", "broadside", "broadsides",
-                  "bombard", "bombardment", "artillery", "volley", "firing")
+                  "bombard", "bombardment", "artillery", "volley", "firing") and not has_destruction
     debris = debris or battle
     fire = _has(full, "fire", "flames", "burning", "blaze", "explosion", "explodes") or battle
-    smoke = fire or _has(full, "smoke", "smoking", "smoulder", "smolder", "ash")
+    smoke = fire or _has(full, "smoke", "smoking", "smoulder", "smolder", "ash", "dust")
     overlay = directives.get("SUPER") or directives.get("TEXT") or directives.get("TITLE CARD") or ""
     return {
         "id": f"shot_{i + 1:02d}", "heading": heading, "description": action_text, "duration": dur,
@@ -286,7 +420,8 @@ def _parse_shot(i: int, block: dict, scene: dict) -> dict:
         "lighting": {"mood": mood, "lightning": lightning, "practical_lights": practical},
         "elements": elements,
         "vfx": {"ocean": ocean, "storm_intensity": storm, "debris": debris, "smoke": smoke, "fire": fire,
-                "battle": battle, "motion_blur": True},
+                "battle": battle, "motion_blur": True, "destruction": has_destruction},
+        "destruction_events": destruction_events,
         "audio_cues": [w for w in ("thunder", "impact", "explosion", "cannon", "waves", "wind") if w in full],
         "overlay_text": overlay.strip().strip('"“”'),
     }

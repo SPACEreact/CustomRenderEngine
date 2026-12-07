@@ -29,5 +29,19 @@ struct GltfModel {
     MeshData merged() const;            // all primitives in one vertex/index buffer
 };
 
+struct GltfNodeMesh {
+    std::string name;
+    std::vector<GltfPrimitive> primitives;
+    glm::vec3 bmin{1e30f}, bmax{-1e30f};
+};
+
+struct GltfSceneNodes {
+    std::vector<GltfNodeMesh> nodes;
+    std::vector<GltfMaterial> materials;
+    glm::vec3 bmin{1e30f}, bmax{-1e30f};
+    size_t triangles = 0;
+};
+
 GltfModel loadGltf(const std::string& path, bool decodeBaseColor = true);
+GltfSceneNodes loadGltfNodes(const std::string& path);
 std::string hashFile(const std::string& path);   // 16-hex FNV-1a 64 of the file bytes (cache keys)

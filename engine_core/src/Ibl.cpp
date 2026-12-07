@@ -56,25 +56,50 @@ static void destroyCube(VkCore& vk, CubeImage& c) {
     vk.destroyImage(c.img);
 }
 
+static void barrierLayers(VkCommandBuffer cb, VkImage img, uint32_t mips, uint32_t layers,
+                          VkImageLayout from, VkImageLayout to,
+                          VkPipelineStageFlags2 srcStage, VkAccessFlags2 srcAccess,
+                          VkPipelineStageFlags2 dstStage, VkAccessFlags2 dstAccess) {
+    VkImageMemoryBarrier2 b{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2};
+    b.srcStageMask = srcStage;
+    b.srcAccessMask = srcAccess;
+    b.dstStageMask = dstStage;
+    b.dstAccessMask = dstAccess;
+    b.oldLayout = from;
+    b.newLayout = to;
+    b.srcQueueFamilyIndex = b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    b.image = img;
+    b.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, mips, 0, layers};
+    VkDependencyInfo di{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+    di.imageMemoryBarrierCount = 1;
+    di.pImageMemoryBarriers = &b;
+    vkCmdPipelineBarrier2(cb, &di);
+}
+
 void Ibl::init(VkCore& vk, const std::string& path, float rgbmRange, float rotation, const std::string& shaderDir) {
     auto t0 = std::chrono::steady_clock::now();
     range = rgbmRange;
+    baseRotation = rotation;
     enabled = !path.empty();
+    procBaked = false;
+    prefilterMips = 6;
     const auto CIS = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, SI = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
-    const auto G = VK_IMAGE_LAYOUT_GENERAL;
+    const auto G = VK_IMAGE_LAYOUT_GENERAL, RO = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
     if (enabled) {
         hdri = uploadKtx2(vk, path, "ibl");
     } else {
         hdri = vk.createImage({1, 1, 1}, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
                               VK_IMAGE_TYPE_2D, 1, "ibl");
         uint8_t px[4] = {0, 0, 0, 255};
-        vk.uploadImage(hdri, px, 4, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+        vk.uploadImage(hdri, px, 4, RO);
     }
-    hdriSampler = vk.createSampler(VK_FILTER_LINEAR, VK_SAMPLER_ADDRESS_MODE_REPEAT, false, (float)hdri.mips);
+    // Repeat horizontally (azimuth wraps 360 deg), clamp vertically (prevents pole wrap bleed!)
+    hdriSampler = vk.createSampler(VK_FILTER_LINEAR, VK_SAMPLER_ADDRESS_MODE_REPEAT, false, (float)hdri.mips,
+                                   VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE);
     cubeSampler = vk.createSampler(VK_FILTER_LINEAR, VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE, false, (float)prefilterMips);
     lutSampler = vk.createSampler(VK_FILTER_LINEAR, VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE);
-    uint32_t irrSize = enabled ? 32 : 1, preSize = enabled ? 128 : 4;
-    if (!enabled) prefilterMips = 1;
+
+    const uint32_t irrSize = 32, preSize = 128;
     irradiance = createCube(vk, irrSize, 1, "ibl");
     prefiltered = createCube(vk, preSize, prefilterMips, "ibl");
     brdfLut = vk.createImage({256, 256, 1}, VK_FORMAT_R16G16_SFLOAT, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT,
@@ -84,39 +109,26 @@ void Ibl::init(VkCore& vk, const std::string& path, float rgbmRange, float rotat
     irr.create(vk, shaderDir + "/ibl_irradiance.comp.spv", {CIS, SI}, 16);
     pre.create(vk, shaderDir + "/ibl_prefilter.comp.spv", {CIS, SI}, 32);
     lut.create(vk, shaderDir + "/brdf_lut.comp.spv", {SI});
-    const auto RO = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
     irr.addSet(vk, {{CIS, hdri.view, hdriSampler, RO}, {SI, irradiance.mipViews[0], VK_NULL_HANDLE, G}});
     for (uint32_t m = 0; m < prefilterMips; ++m)
         pre.addSet(vk, {{CIS, hdri.view, hdriSampler, RO}, {SI, prefiltered.mipViews[m], VK_NULL_HANDLE, G}});
     lut.addSet(vk, {{SI, brdfLut.view, VK_NULL_HANDLE, G}});
 
     VkCommandBuffer cb = vk.beginOneShot();
-    auto toGeneral = [&](VkImage img, uint32_t mips, uint32_t layers) {
-        VkImageMemoryBarrier2 b{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2};
-        b.srcStageMask = VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT;
-        b.dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
-        b.dstAccessMask = VK_ACCESS_2_SHADER_WRITE_BIT;
-        b.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-        b.newLayout = VK_IMAGE_LAYOUT_GENERAL;
-        b.srcQueueFamilyIndex = b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-        b.image = img;
-        b.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, mips, 0, layers};
-        VkDependencyInfo di{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
-        di.imageMemoryBarrierCount = 1;
-        di.pImageMemoryBarriers = &b;
-        vkCmdPipelineBarrier2(cb, &di);
-    };
-    toGeneral(irradiance.img.image, 1, 6);
-    toGeneral(prefiltered.img.image, prefilterMips, 6);
-    toGeneral(brdfLut.image, 1, 1);
+    barrierLayers(cb, irradiance.img.image, 1, 6, VK_IMAGE_LAYOUT_UNDEFINED, G,
+                  VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, 0, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_WRITE_BIT);
+    barrierLayers(cb, prefiltered.img.image, prefilterMips, 6, VK_IMAGE_LAYOUT_UNDEFINED, G,
+                  VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, 0, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_WRITE_BIT);
+    barrierLayers(cb, brdfLut.image, 1, 1, VK_IMAGE_LAYOUT_UNDEFINED, G,
+                  VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, 0, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_WRITE_BIT);
+
     float srcMips = (float)hdri.mips, srcW = (float)hdri.extent.width;
-    // irradiance from a ~64 px wide level of the sky (it is a very low-frequency integral)
-    float irrLod = std::max(0.f, std::log2(srcW / 64.f));
-    glm::vec4 ipc(rotation, range, std::min(irrLod, srcMips - 1.f), 0.f);
+    float irrLod = std::max(0.f, std::log2(std::max(srcW, 1.f) / 64.f));
+    glm::vec4 ipc(rotation, range, std::min(irrLod, std::max(srcMips - 1.f, 0.f)), 0.f);
     irr.bind(cb);
     vkCmdPushConstants(cb, irr.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, 16, &ipc);
     vkCmdDispatch(cb, (irrSize + 7) / 8, (irrSize + 7) / 8, 6);
-    pre.bind(cb, 0);
+
     for (uint32_t m = 0; m < prefilterMips; ++m) {
         uint32_t s = std::max(1u, preSize >> m);
         glm::vec4 ppc[2] = {glm::vec4(rotation, range, prefilterMips > 1 ? (float)m / (float)(prefilterMips - 1) : 0.f, 0.f),
@@ -127,9 +139,17 @@ void Ibl::init(VkCore& vk, const std::string& path, float rgbmRange, float rotat
     }
     lut.bind(cb);
     vkCmdDispatch(cb, 256 / 8, 256 / 8, 1);
-    VkCore::memoryBarrier(cb, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_WRITE_BIT,
-                          VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_READ_BIT);
+
+    // Cleanly transition all baked IBL textures to SHADER_READ_ONLY_OPTIMAL (zero validation mismatch)
+    const auto READ_STAGES = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT;
+    barrierLayers(cb, irradiance.img.image, 1, 6, G, RO,
+                  VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_WRITE_BIT, READ_STAGES, VK_ACCESS_2_SHADER_READ_BIT);
+    barrierLayers(cb, prefiltered.img.image, prefilterMips, 6, G, RO,
+                  VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_WRITE_BIT, READ_STAGES, VK_ACCESS_2_SHADER_READ_BIT);
+    barrierLayers(cb, brdfLut.image, 1, 1, G, RO,
+                  VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_WRITE_BIT, READ_STAGES, VK_ACCESS_2_SHADER_READ_BIT);
     vk.endOneShot(cb);
+
     irr.destroy(vk);
     pre.destroy(vk);
     lut.destroy(vk);
@@ -137,6 +157,90 @@ void Ibl::init(VkCore& vk, const std::string& path, float rgbmRange, float rotat
     if (enabled)
         std::printf("[engine] ibl: %s (%ux%u, %u mips) -> irradiance %u^2, specular %u^2 x %u mips, brdf 256^2 in %.0f ms\n",
                     path.c_str(), hdri.extent.width, hdri.extent.height, hdri.mips, irrSize, preSize, prefilterMips, ms);
+}
+
+void Ibl::bakeProcedural(VkCore& vk, VkBuffer frameUbo, const std::string& shaderDir) {
+    const auto UB = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, SI = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+    const auto G = VK_IMAGE_LAYOUT_GENERAL, RO = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    const uint32_t irrSize = irradiance.img.extent.width;
+    const uint32_t preSize = prefiltered.img.extent.width;
+
+    ComputePass bake;
+    bake.create(vk, shaderDir + "/sky_bake.comp.spv", {UB, SI}, 16);
+    bake.addSet(vk, {{UB, 0, 0, {}, frameUbo}, {SI, irradiance.mipViews[0], VK_NULL_HANDLE, G}});
+    for (uint32_t m = 0; m < prefilterMips; ++m)
+        bake.addSet(vk, {{UB, 0, 0, {}, frameUbo}, {SI, prefiltered.mipViews[m], VK_NULL_HANDLE, G}});
+
+    VkCommandBuffer cb = vk.beginOneShot();
+    const auto READ_STAGES = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT;
+    barrierLayers(cb, irradiance.img.image, 1, 6, RO, G,
+                  READ_STAGES, VK_ACCESS_2_SHADER_READ_BIT, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_WRITE_BIT);
+    barrierLayers(cb, prefiltered.img.image, prefilterMips, 6, RO, G,
+                  READ_STAGES, VK_ACCESS_2_SHADER_READ_BIT, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_WRITE_BIT);
+
+    glm::vec4 pcIrr(0.f, 0.f, 0.f, 0.f);
+    bake.bind(cb, 0);
+    vkCmdPushConstants(cb, bake.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, 16, &pcIrr);
+    vkCmdDispatch(cb, (irrSize + 7) / 8, (irrSize + 7) / 8, 6);
+
+    for (uint32_t m = 0; m < prefilterMips; ++m) {
+        uint32_t s = std::max(1u, preSize >> m);
+        float rough = prefilterMips > 1 ? (float)m / (float)(prefilterMips - 1) : 0.f;
+        glm::vec4 pcSpec(1.f, rough, 0.f, 0.f);
+        bake.bind(cb, 1 + m);
+        vkCmdPushConstants(cb, bake.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, 16, &pcSpec);
+        vkCmdDispatch(cb, (s + 7) / 8, (s + 7) / 8, 6);
+    }
+
+    barrierLayers(cb, irradiance.img.image, 1, 6, G, RO,
+                  VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_WRITE_BIT, READ_STAGES, VK_ACCESS_2_SHADER_READ_BIT);
+    barrierLayers(cb, prefiltered.img.image, prefilterMips, 6, G, RO,
+                  VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_WRITE_BIT, READ_STAGES, VK_ACCESS_2_SHADER_READ_BIT);
+    vk.endOneShot(cb);
+    bake.destroy(vk);
+    procBaked = true;
+}
+
+void Ibl::bakeHdri(VkCore& vk, const std::string& shaderDir) {
+    if (!enabled || !procBaked) return;
+    const auto CIS = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, SI = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+    const auto G = VK_IMAGE_LAYOUT_GENERAL, RO = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    const uint32_t irrSize = irradiance.img.extent.width;
+    const uint32_t preSize = prefiltered.img.extent.width;
+    ComputePass irr, pre;
+    irr.create(vk, shaderDir + "/ibl_irradiance.comp.spv", {CIS, SI}, 16);
+    pre.create(vk, shaderDir + "/ibl_prefilter.comp.spv", {CIS, SI}, 32);
+    irr.addSet(vk, {{CIS, hdri.view, hdriSampler, RO}, {SI, irradiance.mipViews[0], VK_NULL_HANDLE, G}});
+    for (uint32_t m = 0; m < prefilterMips; ++m)
+        pre.addSet(vk, {{CIS, hdri.view, hdriSampler, RO}, {SI, prefiltered.mipViews[m], VK_NULL_HANDLE, G}});
+    VkCommandBuffer cb = vk.beginOneShot();
+    const auto READ_STAGES = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT;
+    barrierLayers(cb, irradiance.img.image, 1, 6, RO, G,
+                  READ_STAGES, VK_ACCESS_2_SHADER_READ_BIT, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_WRITE_BIT);
+    barrierLayers(cb, prefiltered.img.image, prefilterMips, 6, RO, G,
+                  READ_STAGES, VK_ACCESS_2_SHADER_READ_BIT, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_WRITE_BIT);
+    float srcMips = (float)hdri.mips, srcW = (float)hdri.extent.width;
+    float irrLod = std::max(0.f, std::log2(std::max(srcW, 1.f) / 64.f));
+    glm::vec4 ipc(baseRotation, range, std::min(irrLod, std::max(srcMips - 1.f, 0.f)), 0.f);
+    irr.bind(cb);
+    vkCmdPushConstants(cb, irr.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, 16, &ipc);
+    vkCmdDispatch(cb, (irrSize + 7) / 8, (irrSize + 7) / 8, 6);
+    for (uint32_t m = 0; m < prefilterMips; ++m) {
+        uint32_t s = std::max(1u, preSize >> m);
+        glm::vec4 ppc[2] = {glm::vec4(baseRotation, range, prefilterMips > 1 ? (float)m / (float)(prefilterMips - 1) : 0.f, 0.f),
+                            glm::vec4(srcW, srcMips, 0.f, 0.f)};
+        pre.bind(cb, m);
+        vkCmdPushConstants(cb, pre.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, 32, ppc);
+        vkCmdDispatch(cb, (s + 7) / 8, (s + 7) / 8, 6);
+    }
+    barrierLayers(cb, irradiance.img.image, 1, 6, G, RO,
+                  VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_WRITE_BIT, READ_STAGES, VK_ACCESS_2_SHADER_READ_BIT);
+    barrierLayers(cb, prefiltered.img.image, prefilterMips, 6, G, RO,
+                  VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_WRITE_BIT, READ_STAGES, VK_ACCESS_2_SHADER_READ_BIT);
+    vk.endOneShot(cb);
+    irr.destroy(vk);
+    pre.destroy(vk);
+    procBaked = false;
 }
 
 void Ibl::destroy(VkCore& vk) {

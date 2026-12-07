@@ -1,7 +1,7 @@
 #version 450
 #extension GL_GOOGLE_include_directive : require
 #include "common.glsl"
-// Dual-Kawase bloom, upsample: 8-tap tent around the coarser level, added onto this level's downsample result.
+// Progressive 9-tap tent upsample for smooth cinematic bloom scatter, added onto this mip's downsample result.
 layout(local_size_x = 8, local_size_y = 8) in;
 layout(set = 0, binding = 1) uniform sampler2D coarse;
 layout(set = 0, binding = 2, r11f_g11f_b10f) uniform image2D dst;
@@ -11,16 +11,19 @@ void main() {
     ivec2 sz = imageSize(dst);
     if (any(greaterThanEqual(px, sz))) return;
     vec2 uv = (vec2(px) + 0.5) / vec2(sz);
-    vec2 h = 0.5 / vec2(textureSize(coarse, 0));
-    vec3 c = textureLod(coarse, uv + vec2(-h.x * 2.0, 0.0), 0.0).rgb;
-    c += textureLod(coarse, uv + vec2(-h.x, h.y), 0.0).rgb * 2.0;
-    c += textureLod(coarse, uv + vec2(0.0, h.y * 2.0), 0.0).rgb;
-    c += textureLod(coarse, uv + vec2(h.x, h.y), 0.0).rgb * 2.0;
-    c += textureLod(coarse, uv + vec2(h.x * 2.0, 0.0), 0.0).rgb;
-    c += textureLod(coarse, uv + vec2(h.x, -h.y), 0.0).rgb * 2.0;
-    c += textureLod(coarse, uv + vec2(0.0, -h.y * 2.0), 0.0).rgb;
-    c += textureLod(coarse, uv + vec2(-h.x, -h.y), 0.0).rgb * 2.0;
-    c /= 12.0;
+    vec2 t = 1.0 / vec2(textureSize(coarse, 0));
+
+    vec3 c = textureLod(coarse, uv + vec2(-t.x, -t.y), 0.0).rgb
+           + textureLod(coarse, uv + vec2( 0.0, -t.y), 0.0).rgb * 2.0
+           + textureLod(coarse, uv + vec2( t.x, -t.y), 0.0).rgb
+           + textureLod(coarse, uv + vec2(-t.x,  0.0), 0.0).rgb * 2.0
+           + textureLod(coarse, uv, 0.0).rgb * 4.0
+           + textureLod(coarse, uv + vec2( t.x,  0.0), 0.0).rgb * 2.0
+           + textureLod(coarse, uv + vec2(-t.x,  t.y), 0.0).rgb
+           + textureLod(coarse, uv + vec2( 0.0,  t.y), 0.0).rgb * 2.0
+           + textureLod(coarse, uv + vec2( t.x,  t.y), 0.0).rgb;
+    c /= 16.0;
+
     vec3 own = imageLoad(dst, px).rgb;
-    imageStore(dst, px, vec4(own + c, 1.0));
+    imageStore(dst, px, vec4(min(own + c, vec3(6.0e4)), 1.0));
 }

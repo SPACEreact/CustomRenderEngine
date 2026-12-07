@@ -1,24 +1,25 @@
-// Shared frame constants (std140). Must match FrameUBO in renderer.cpp.
+// Shared frame constants (std140). Must match FrameUBO in renderer.cpp bit-for-bit.
 #define MAX_LIGHTS 32
 #define MAX_VOLUMES 12
+#define CSM_CASCADES 4
 layout(set = 0, binding = 0, std140) uniform Frame {
     mat4 viewProj;
     mat4 prevViewProj;
     mat4 invViewProj;
     mat4 lightViewProj;
     vec4 camPos;       // xyz, time
-    vec4 sunDir;       // xyz (towards sun), intensity
+    vec4 sunDir;       // xyz (towards sun), intensity (scaled by sunIntensityMul)
     vec4 sunColor;     // rgb, lightning flash
     vec4 skyZenith;    // rgb, cloudiness
     vec4 skyHorizon;   // rgb, rain
-    vec4 fogColor;     // rgb, density
-    vec4 fogParams;    // height falloff, exposure, bloom strength, bloom threshold
+    vec4 fogColor;     // rgb, density (scaled by fogDensityMul)
+    vec4 fogParams;    // height falloff, exposure (with exposureEv), bloom strength, bloom threshold
     vec4 screen;       // w, h, 1/w, 1/h
-    vec4 oceanParams;  // patch size, enabled, foam, choppiness
-    vec4 oceanDeep;    // rgb, amplitude
-    vec4 oceanSSS;     // rgb, unused
+    vec4 oceanParams;  // patch size, enabled, foam (scaled), choppiness
+    vec4 oceanDeep;    // rgb (tinted), amplitude
+    vec4 oceanSSS;     // rgb (scaled), glintSharpness
     vec4 mbParams;     // strength, samples, enabled, dt
-    ivec4 counts;      // point lights, frame index, volume count, -
+    ivec4 counts;      // point lights, frame index, volume count, flags
     vec4 lightPos[MAX_LIGHTS];    // xyz, radius
     vec4 lightColor[MAX_LIGHTS];  // rgb * intensity, beacon flag
     vec4 volA[MAX_VOLUMES];       // bounds min xyz, density
@@ -26,17 +27,31 @@ layout(set = 0, binding = 0, std140) uniform Frame {
     vec4 volC[MAX_VOLUMES];       // albedo rgb, emission strength
     vec4 volD[MAX_VOLUMES];       // emission rgb, age since start
     vec4 volE[MAX_VOLUMES];       // seed, rise speed, -, -
-    vec4 hdriParams;   // rotation (rad), intensity, enabled, prefiltered mip count
-    vec4 rimDir;       // xyz towards the storm-break rim light, intensity (0 = off)
+    vec4 hdriParams;   // rotation (rad), intensity (scaled), iblMode (0=none,1=hdri,2=procSky), prefiltered mip count
+    vec4 rimDir;       // xyz towards the storm-break rim light, intensity (0 = off, scaled)
     vec4 rimColor;     // rgb, RGBM range of the HDRI
     vec4 keyDir;       // xyz towards the shadow-casting light (rim when enabled, else sun), -
-    mat4 csm[3];       // cascaded shadow maps: light view-projection per cascade
-    vec4 csmSplits;    // far distance of cascades 0..2, max shadow distance
-    vec4 csmParams;    // tiles per row, tile size (px), blend band, -
-    vec4 wakeA[16];    // ships on the water: position xz, heading xz (unit)
-    vec4 wakeB[16];    // half length, half beam, speed (m/s), -
-    ivec4 wakeCount;   // ships, -, -, -
-    vec4 postParams;   // vignette, grain, bloom levels, -
+    mat4 csm[CSM_CASCADES]; // 4 cascaded shadow maps in 2x2 atlas
+    vec4 csmSplits;         // far distance of cascades 0..3 (w = max shadow distance)
+    vec4 csmParams;         // tiles per row (2), tile size (px), blend band, shadowSoftness
+    vec4 csmTexelWorld;     // exact world size of 1 shadow texel per cascade 0..3
+    vec4 wakeA[16];         // ships/piers on the water: position xz, heading xz (unit)
+    vec4 wakeB[16];         // half length, half beam, speed (m/s; 0=stationary contact foam), -
+    ivec4 wakeCount;        // ships, -, -, -
+    vec4 postParams;        // vignette, grain, bloom levels, bloomKnee
+    vec4 oceanWind;         // windDir.x, windDir.y, windSpeed, ssrStrength
+    // ---- Reusable Look Preset parameters (from LookDesc / render_scene.json["look"])
+    vec4 lookLight;         // contactShadowStrength, contactShadowLength, gtaoStrength, gtaoRadius
+    vec4 lookAtmo;          // mieG, mieIntensity, godRaysStrength, godRaysDensity
+    vec4 lookMat;           // microDetailStrength, microDetailScale, waterlineWetness, wetClearcoatStrength
+    vec4 lookMat2;          // specularAaStrength, subsurfaceStrength, haloStrength, autoExposureWeight
+    vec4 lookColorA;        // tonemapMode (0=aces,1=agx_punchy,2=agx), lutStrength, temperature, tint
+    vec4 lookColorB;        // contrast, saturation, vibrance, halationStrength
+    vec4 lookLift;          // lift.rgb, chromaticAberration
+    vec4 lookGamma;         // gamma.rgb, sharpen
+    vec4 lookGain;          // gain.rgb, 0
+    vec4 lookShadowTint;    // shadowTint.rgb, 0
+    vec4 lookHighTint;      // highlightTint.rgb, 0
 } F;
 
 const float PI = 3.14159265359;
@@ -51,6 +66,9 @@ float hash13(vec3 p3) {
     p3 += dot(p3, p3.zyx + 31.32);
     return fract((p3.x + p3.y) * p3.z);
 }
+float ign(vec2 p) {
+    return fract(52.9829189 * fract(dot(p, vec2(0.06711056, 0.00583715))));
+}
 float vnoise3(vec3 p) {
     vec3 i = floor(p), f = fract(p);
     f = f * f * (3.0 - 2.0 * f);
@@ -63,26 +81,65 @@ float fbm3(vec3 p) {
     return s;
 }
 
-// Procedural sky: gradient, storm clouds lit by lightning, sun / moon disc.
+// Henyey-Greenstein scattering phase function (normalized so integral over sphere = 1).
+float hgPhase(float cosTheta, float g) {
+    float g2 = g * g;
+    return (1.0 - g2) / (4.0 * PI * pow(max(1.0 + g2 - 2.0 * g * cosTheta, 1e-4), 1.5));
+}
+
+// Upgraded procedural atmospheric sky: Rayleigh horizon-to-zenith gradient, Mie solar aura,
+// 2-layer domain-warped clouds with directional sun-side silver lining & lightning illumination.
 vec3 skyColor(vec3 dir, bool withSun) {
-    float y = clamp(dir.y, -0.2, 1.0);
-    vec3 col = mix(F.skyHorizon.rgb, F.skyZenith.rgb, pow(clamp(y, 0.0, 1.0), 0.5));
+    vec3 d = normalize(dir);
+    float y = clamp(d.y, -0.25, 1.0);
+    vec3 sunD = normalize(F.sunDir.xyz);
+    float mu = max(dot(d, sunD), 0.0);
+
+    // Smooth atmospheric zenith-horizon blend with subtle Mie forward horizon glow
+    float hGrad = pow(clamp(y, 0.0, 1.0), 0.45);
+    vec3 col = mix(F.skyHorizon.rgb, F.skyZenith.rgb, hGrad);
+    float horizonBand = exp(-abs(d.y) * 9.0);
+    col += F.sunColor.rgb * F.sunDir.w * (0.04 * pow(mu, 4.0) + 0.08 * pow(mu, 20.0)) * (0.35 + 0.65 * horizonBand);
+
     float cloudiness = F.skyZenith.w;
     float t = F.camPos.w;
-    if (dir.y > 0.0) {
-        vec2 uv = dir.xz / (dir.y + 0.08);
-        float c = fbm3(vec3(uv * 1.3 + vec2(t * 0.04, t * 0.015), t * 0.03));
-        float cov = smoothstep(1.0 - cloudiness, 1.0 - cloudiness + 0.35, c);
-        vec3 cloudCol = mix(F.skyHorizon.rgb, F.skyZenith.rgb, 0.4) * 0.65;
+    if (d.y > 0.002) {
+        vec2 uv = d.xz / (d.y + 0.11);
+        vec2 wind = F.oceanWind.xy * 0.028 * t;
+        // Domain-warped billows for organic storm decks
+        vec2 warp = vec2(fbm3(vec3(uv * 0.55 + wind * 0.5, t * 0.01)),
+                         fbm3(vec3(uv * 0.55 + vec2(5.2, 1.3) + wind * 0.5, t * 0.01)));
+        vec3 cp = vec3(uv * 1.15 + (warp - 0.5) * 0.85 + wind, t * 0.02);
+        float c = fbm3(cp);
+        // Second offset sample toward sun for directional cloud self-shadowing & silver lining
+        vec2 sunOff = sunD.xz / (max(sunD.y, 0.12) + 0.25) * 0.28;
+        float cSun = fbm3(vec3(cp.xy + sunOff, cp.z));
+        float cov = smoothstep(1.0 - cloudiness, 1.0 - cloudiness + 0.36, c);
+
+        float thickness = clamp((c - (1.0 - cloudiness)) * 2.2, 0.0, 1.0);
+        float litSide = clamp(1.0 - (cSun - c) * 2.8 - thickness * 0.45, 0.08, 1.0);
+        float silverLining = pow(mu, 6.0) * (1.0 - thickness * 0.7) * smoothstep(0.05, 0.5, cov);
+
+        vec3 shadowCol = mix(F.skyZenith.rgb * 0.42, F.skyHorizon.rgb * 0.38, 0.35);
+        vec3 litCol = mix(F.skyHorizon.rgb * 0.85, F.skyHorizon.rgb + F.sunColor.rgb * F.sunDir.w * 0.35, 0.55);
+        vec3 cloudCol = mix(shadowCol, litCol, litSide);
+        cloudCol += F.sunColor.rgb * F.sunDir.w * silverLining * 0.65;
+
         float flash = F.sunColor.w;
-        cloudCol += vec3(0.55, 0.6, 0.8) * flash * (0.3 + 0.7 * c);
-        col = mix(col, cloudCol, cov * smoothstep(0.0, 0.08, dir.y));
+        cloudCol += vec3(0.55, 0.62, 0.85) * flash * (0.25 + 0.75 * c);
+        float horizonFade = smoothstep(0.0, 0.10, d.y);
+        col = mix(col, cloudCol, cov * horizonFade);
+
         if (withSun) {
-            float sd = max(dot(dir, normalize(F.sunDir.xyz)), 0.0);
-            col += F.sunColor.rgb * F.sunDir.w * (pow(sd, 900.0) * 30.0 + pow(sd, 12.0) * 0.15) * (1.0 - cov * 0.85);
+            float disc = pow(mu, 1100.0) * 32.0 + pow(mu, 28.0) * 0.22;
+            col += F.sunColor.rgb * F.sunDir.w * disc * (1.0 - cov * 0.88);
         }
+    } else if (d.y < 0.0) {
+        // Darkened sea/ground lower hemisphere bounce for procedural IBL baking
+        vec3 bounce = F.oceanParams.y > 0.5 ? F.oceanDeep.rgb * 2.2 : F.fogColor.rgb * 0.22;
+        col = mix(F.skyHorizon.rgb * 0.55, bounce, smoothstep(0.0, -0.35, d.y));
     }
-    col += vec3(0.5, 0.55, 0.75) * F.sunColor.w * 0.25;
+    col += vec3(0.45, 0.52, 0.75) * F.sunColor.w * 0.22;
     return max(col, vec3(0.0));
 }
 
@@ -95,10 +152,19 @@ float fogIntegralG(float x) {
 
 vec3 applyFog(vec3 col, vec3 ro, vec3 rd, float dist) {
     float dens = F.fogColor.w, k = F.fogParams.x;
-    // exact integral of dens * exp(-k * y) along the ray; continuous across rd.y = 0
     float fogAmt = dens * exp(-k * max(ro.y, 0.0)) * dist * fogIntegralG(k * rd.y * dist);
     fogAmt = 1.0 - exp(-max(fogAmt, 0.0));
-    float sunAmt = pow(max(dot(rd, normalize(F.sunDir.xyz)), 0.0), 8.0);
-    vec3 fc = F.fogColor.rgb + F.sunColor.rgb * F.sunDir.w * sunAmt * 0.08 + vec3(0.4, 0.45, 0.6) * F.sunColor.w * 0.3;
+
+    // Directional Mie forward scattering from BOTH sun and storm-break rim key light
+    float g = clamp(F.lookAtmo.x, -0.9, 0.94);
+    float mieScale = F.lookAtmo.y;
+    vec3 sunIn = F.sunColor.rgb * F.sunDir.w * hgPhase(dot(rd, normalize(F.sunDir.xyz)), g) * 0.22;
+    vec3 rimIn = vec3(0.0);
+    if (F.rimDir.w > 0.0) {
+        rimIn = F.rimColor.rgb * F.rimDir.w * hgPhase(dot(rd, normalize(F.rimDir.xyz)), g) * 0.18;
+    }
+    // Subtle altitude gradient in fog color so upper masts/rigging keep aerial contrast
+    vec3 baseFog = mix(F.fogColor.rgb, mix(F.fogColor.rgb, F.skyZenith.rgb, 0.35), clamp(rd.y * 2.0, 0.0, 1.0));
+    vec3 fc = baseFog + (sunIn + rimIn) * mieScale + vec3(0.4, 0.45, 0.6) * F.sunColor.w * 0.28;
     return mix(col, fc, fogAmt);
 }

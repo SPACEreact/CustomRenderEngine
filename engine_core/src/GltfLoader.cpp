@@ -43,7 +43,8 @@ static void computeTangents(MeshData& m) {
         glm::vec3 n = m.vertices[v].normal, t = tan[v] - n * glm::dot(n, tan[v]);
         if (glm::dot(t, t) < 1e-12f) t = std::fabs(n.x) < 0.9f ? glm::cross(n, glm::vec3(1, 0, 0)) : glm::cross(n, glm::vec3(0, 1, 0));
         t = glm::normalize(t);
-        float w = glm::dot(glm::cross(n, t), bit[v]) < 0.f ? -1.f : 1.f;
+        // Vulkan/glTF top-left UVs have +v pointing down; OpenGL normal maps (+G = up) align with -dP/dv.
+        float w = glm::dot(glm::cross(n, t), -bit[v]) < 0.f ? -1.f : 1.f;
         m.vertices[v].tangent = glm::vec4(t, w);
     }
 }
@@ -207,5 +208,113 @@ MeshData GltfModel::merged() const {
         out.bmin = glm::min(out.bmin, p.mesh.bmin);
         out.bmax = glm::max(out.bmax, p.mesh.bmax);
     }
+    return out;
+}
+
+GltfSceneNodes loadGltfNodes(const std::string& path) {
+    auto data = fastgltf::GltfDataBuffer::FromPath(path);
+    if (data.error() != fastgltf::Error::None) throw std::runtime_error("fastgltf: cannot read " + path);
+    fastgltf::Parser parser(fastgltf::Extensions::KHR_texture_transform | fastgltf::Extensions::KHR_materials_emissive_strength);
+    fs::path base = fs::path(path).parent_path();
+    auto asset = parser.loadGltf(data.get(), base, fastgltf::Options::LoadExternalBuffers | fastgltf::Options::GenerateMeshIndices);
+    if (asset.error() != fastgltf::Error::None)
+        throw std::runtime_error("fastgltf: cannot parse " + path + ": " + std::string(fastgltf::getErrorMessage(asset.error())));
+    fastgltf::Asset& a = asset.get();
+
+    GltfSceneNodes out;
+    for (size_t i = 0; i < a.materials.size(); ++i) {
+        const auto& m = a.materials[i];
+        GltfMaterial g;
+        g.name = std::string(m.name);
+        const auto& f = m.pbrData.baseColorFactor;
+        g.baseColor = glm::vec4(f[0], f[1], f[2], f[3]);
+        g.roughness = m.pbrData.roughnessFactor;
+        g.metallic = m.pbrData.metallicFactor;
+        if (m.pbrData.baseColorTexture) g.albedoFile = externalPath(textureImage(a, m.pbrData.baseColorTexture->textureIndex), base);
+        if (m.normalTexture) g.normalFile = externalPath(textureImage(a, m.normalTexture->textureIndex), base);
+        if (m.pbrData.metallicRoughnessTexture)
+            g.ormFile = externalPath(textureImage(a, m.pbrData.metallicRoughnessTexture->textureIndex), base);
+        g.alphaMask = m.alphaMode != fastgltf::AlphaMode::Opaque;
+        g.alphaCutoff = m.alphaMode == fastgltf::AlphaMode::Mask ? m.alphaCutoff : 0.5f;
+        g.doubleSided = m.doubleSided;
+        out.materials.push_back(std::move(g));
+    }
+
+    size_t sceneIndex = a.defaultScene.value_or(0);
+    if (a.scenes.empty()) throw std::runtime_error("no scenes in " + path);
+    fastgltf::iterateSceneNodes(a, sceneIndex, fastgltf::math::fmat4x4(), [&](fastgltf::Node& node, fastgltf::math::fmat4x4 wm) {
+        if (!node.meshIndex) return;
+        glm::mat4 M;
+        for (int c = 0; c < 4; ++c)
+            for (int r = 0; r < 4; ++r) M[c][r] = wm[c][r];
+        glm::mat3 N = glm::transpose(glm::inverse(glm::mat3(M)));
+        GltfNodeMesh nm;
+        nm.name = std::string(node.name);
+        for (const auto& prim : a.meshes[*node.meshIndex].primitives) {
+            if (prim.type != fastgltf::PrimitiveType::Triangles) continue;
+            auto posIt = prim.findAttribute("POSITION");
+            if (posIt == prim.attributes.end()) continue;
+            auto nrmIt = prim.findAttribute("NORMAL"), uvIt = prim.findAttribute("TEXCOORD_0"), tngIt = prim.findAttribute("TANGENT");
+            bool hasN = nrmIt != prim.attributes.end(), hasUV = uvIt != prim.attributes.end(), hasT = tngIt != prim.attributes.end();
+            const auto& posAcc = a.accessors[posIt->accessorIndex];
+            GltfPrimitive gp;
+            gp.material = prim.materialIndex ? (int)*prim.materialIndex : -1;
+            MeshData& md = gp.mesh;
+            md.vertices.resize(posAcc.count);
+            for (auto& vx : md.vertices) {
+                vx.normal = glm::vec3(0, 1, 0);
+                vx.uv = glm::vec2(0);
+                vx.tangent = glm::vec4(1, 0, 0, 1);
+            }
+            fastgltf::iterateAccessorWithIndex<glm::vec3>(a, posAcc, [&](glm::vec3 p, size_t v) {
+                Vertex& vx = md.vertices[v];
+                vx.pos = glm::vec3(M * glm::vec4(p, 1.f));
+                md.bmin = glm::min(md.bmin, vx.pos);
+                md.bmax = glm::max(md.bmax, vx.pos);
+            });
+            if (hasN)
+                fastgltf::iterateAccessorWithIndex<glm::vec3>(a, a.accessors[nrmIt->accessorIndex], [&](glm::vec3 n, size_t v) {
+                    md.vertices[v].normal = glm::normalize(N * n);
+                });
+            if (hasUV)
+                fastgltf::iterateAccessorWithIndex<glm::vec2>(a, a.accessors[uvIt->accessorIndex], [&](glm::vec2 t, size_t v) {
+                    md.vertices[v].uv = t;
+                });
+            if (hasT)
+                fastgltf::iterateAccessorWithIndex<glm::vec4>(a, a.accessors[tngIt->accessorIndex], [&](glm::vec4 t, size_t v) {
+                    md.vertices[v].tangent = glm::vec4(glm::normalize(glm::mat3(M) * glm::vec3(t)), t.w);
+                });
+            if (prim.indicesAccessor) {
+                const auto& ia = a.accessors[*prim.indicesAccessor];
+                md.indices.resize(ia.count);
+                fastgltf::copyFromAccessor<std::uint32_t>(a, ia, md.indices.data());
+            } else {
+                md.indices.resize(posAcc.count);
+                for (size_t k = 0; k < posAcc.count; ++k) md.indices[k] = (uint32_t)k;
+            }
+            if (glm::determinant(glm::mat3(M)) < 0.f)
+                for (size_t k = 0; k + 2 < md.indices.size(); k += 3) std::swap(md.indices[k + 1], md.indices[k + 2]);
+            if (!hasN) {
+                for (auto& v : md.vertices) v.normal = glm::vec3(0);
+                for (size_t k = 0; k + 2 < md.indices.size(); k += 3) {
+                    Vertex &x = md.vertices[md.indices[k]], &y = md.vertices[md.indices[k + 1]], &z = md.vertices[md.indices[k + 2]];
+                    glm::vec3 fn = glm::cross(y.pos - x.pos, z.pos - x.pos);
+                    x.normal += fn; y.normal += fn; z.normal += fn;
+                }
+                for (auto& v : md.vertices) v.normal = glm::dot(v.normal, v.normal) > 0 ? glm::normalize(v.normal) : glm::vec3(0, 1, 0);
+            }
+            if (!hasT) computeTangents(md);
+            nm.bmin = glm::min(nm.bmin, md.bmin);
+            nm.bmax = glm::max(nm.bmax, md.bmax);
+            out.triangles += md.indices.size() / 3;
+            nm.primitives.push_back(std::move(gp));
+        }
+        if (!nm.primitives.empty()) {
+            out.bmin = glm::min(out.bmin, nm.bmin);
+            out.bmax = glm::max(out.bmax, nm.bmax);
+            out.nodes.push_back(std::move(nm));
+        }
+    });
+    if (out.nodes.empty()) throw std::runtime_error("no triangle nodes in " + path);
     return out;
 }

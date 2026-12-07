@@ -1,0 +1,45 @@
+name: golden_epic
+version: 1
+description: >-
+  Warm cinematic golden hour & dawn look: amber Mie atmospheric haze, prominent
+  crepuscular sun shafts, glowing translucent foliage/sails, and rich warm highlights.
+inherits: default
+lighting:
+  exposure_ev: 0.05
+  sun_intensity_mul: 1.15
+  rim_intensity_mul: 1.10
+  ibl_intensity_mul: 1.10
+  shadow_softness: 1.40
+  gtao_radius: 2.2
+atmosphere:
+  mie_g: 0.78
+  mie_intensity: 0.65
+  god_rays_strength: 0.75
+  god_rays_density: 1.10
+  halo_strength: 0.90
+materials:
+  micro_detail_strength: 0.48
+  waterline_wetness: 0.80
+  subsurface_strength: 0.95
+ocean:
+  sss_strength: 0.80
+  foam_strength: 1.00
+  ssr_strength: 0.78
+  deep_color_tint: [0.80, 0.98, 1.05]
+color:
+  tonemap: agx_punchy
+  temperature: 0.10
+  tint: 0.02
+  contrast: 1.06
+  saturation: 1.08
+  vibrance: 0.15
+  lift: [-0.008, -0.004, 0.006]
+  gamma: [1.01, 1.00, 0.98]
+  gain: [1.06, 1.01, 0.93]
+  shadow_tint: [0.92, 0.96, 1.04]
+  highlight_tint: [1.08, 1.00, 0.88]
+post:
+  bloom_strength_mul: 1.10
+  halation_strength: 0.30
+  chromatic_aberration: 0.0010
+  sharpen: 0.14

@@ -69,8 +69,8 @@ void SmokeParticles::init(VkCore& vk, const std::string& root, const std::map<st
     sheetSampler = vk.createSampler(VK_FILTER_LINEAR, VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE, false, 3.f);
 
     const auto CIS = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, SB = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-    std::vector<VkDescriptorSetLayoutBinding> b(11);
-    for (uint32_t i = 0; i < 11; ++i)
+    std::vector<VkDescriptorSetLayoutBinding> b(12);
+    for (uint32_t i = 0; i < 12; ++i)
         b[i] = {i, (i == 0 || i == 10) ? SB : CIS, 1,
                 (VkShaderStageFlags)((i == 0 || i == 10) ? VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT
                                                          : VK_SHADER_STAGE_FRAGMENT_BIT), nullptr};
@@ -86,8 +86,9 @@ void SmokeParticles::init(VkCore& vk, const std::string& root, const std::map<st
     const auto RO = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
     std::vector<Binding> wb = {{SB, 0, 0, {}, sprites.buffer}, {CIS, in.gDepth->view, in.nearestClamp}};
     for (int i = 0; i < 7; ++i) wb.push_back({CIS, tex[i].view, sheetSampler, RO});
-    wb.push_back({CIS, in.irradiance->view, in.cubeSampler});
+    wb.push_back({CIS, in.irradiance->view, in.cubeSampler, RO});
     wb.push_back({SB, 0, 0, {}, keys.buffer});
+    wb.push_back({CIS, in.shadowMap->view, in.shadowSampler});
     writeDescriptors(vk, set, wb);
 
     VkDescriptorSetLayout sets[2] = {in.frameLayout, setLayout};

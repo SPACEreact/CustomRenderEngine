@@ -18,6 +18,111 @@ static glm::vec3 v3(const json& j, glm::vec3 d = glm::vec3(0.f)) {
     return {j[0].get<float>(), j[1].get<float>(), j[2].get<float>()};
 }
 
+static float optFloat(const json& j, const char* k, float def) {
+    if (!j.is_object() || !j.contains(k) || !j[k].is_number()) return def;
+    return j[k].get<float>();
+}
+
+static int optInt(const json& j, const char* k, int def) {
+    if (!j.is_object() || !j.contains(k) || !j[k].is_number()) return def;
+    return j[k].get<int>();
+}
+
+static std::string optStr(const json& j, const char* k, const std::string& def = "") {
+    if (!j.is_object() || !j.contains(k) || !j[k].is_string()) return def;
+    return j[k].get<std::string>();
+}
+
+static glm::mat4 readMat4(const json& m) {
+    glm::mat4 M(1.f);
+    if (m.is_array() && m.size() == 16)
+        for (int i = 0; i < 16; ++i) glm::value_ptr(M)[i] = m[i].get<float>();
+    return M;
+}
+
+static LookDesc parseLook(const json& jl) {
+    LookDesc lk;
+    if (!jl.is_object()) return lk;
+    lk.name = optStr(jl, "name", lk.name);
+    if (jl.contains("lighting") && jl["lighting"].is_object()) {
+        const auto& o = jl["lighting"];
+        lk.exposureEv = optFloat(o, "exposure_ev", lk.exposureEv);
+        lk.autoExposure = optFloat(o, "auto_exposure", lk.autoExposure);
+        lk.sunIntensityMul = optFloat(o, "sun_intensity_mul", lk.sunIntensityMul);
+        lk.rimIntensityMul = optFloat(o, "rim_intensity_mul", lk.rimIntensityMul);
+        lk.iblIntensityMul = optFloat(o, "ibl_intensity_mul", lk.iblIntensityMul);
+        lk.shadowSoftness = optFloat(o, "shadow_softness", lk.shadowSoftness);
+        lk.contactShadowStrength = optFloat(o, "contact_shadow_strength", lk.contactShadowStrength);
+        lk.contactShadowLength = optFloat(o, "contact_shadow_length", lk.contactShadowLength);
+        lk.gtaoStrength = optFloat(o, "gtao_strength", lk.gtaoStrength);
+        lk.gtaoRadius = optFloat(o, "gtao_radius", lk.gtaoRadius);
+    }
+    if (jl.contains("atmosphere") && jl["atmosphere"].is_object()) {
+        const auto& o = jl["atmosphere"];
+        lk.fogDensityMul = optFloat(o, "fog_density_mul", lk.fogDensityMul);
+        lk.mieG = optFloat(o, "mie_g", lk.mieG);
+        lk.mieIntensity = optFloat(o, "mie_intensity", lk.mieIntensity);
+        lk.godRaysStrength = optFloat(o, "god_rays_strength", lk.godRaysStrength);
+        lk.godRaysDensity = optFloat(o, "god_rays_density", lk.godRaysDensity);
+        lk.haloStrength = optFloat(o, "halo_strength", lk.haloStrength);
+    }
+    if (jl.contains("materials") && jl["materials"].is_object()) {
+        const auto& o = jl["materials"];
+        lk.microDetailStrength = optFloat(o, "micro_detail_strength", lk.microDetailStrength);
+        lk.microDetailScale = optFloat(o, "micro_detail_scale", lk.microDetailScale);
+        lk.waterlineWetness = optFloat(o, "waterline_wetness", lk.waterlineWetness);
+        lk.wetClearcoatStrength = optFloat(o, "wet_clearcoat_strength", lk.wetClearcoatStrength);
+        lk.specularAaStrength = optFloat(o, "specular_aa_strength", lk.specularAaStrength);
+        lk.subsurfaceStrength = optFloat(o, "subsurface_strength", lk.subsurfaceStrength);
+    }
+    if (jl.contains("ocean") && jl["ocean"].is_object()) {
+        const auto& o = jl["ocean"];
+        lk.sssStrength = optFloat(o, "sss_strength", lk.sssStrength);
+        lk.foamStrength = optFloat(o, "foam_strength", lk.foamStrength);
+        lk.ssrStrength = optFloat(o, "ssr_strength", lk.ssrStrength);
+        lk.glintSharpness = optFloat(o, "glint_sharpness", lk.glintSharpness);
+        if (o.contains("deep_color_tint")) lk.deepColorTint = v3(o["deep_color_tint"], lk.deepColorTint);
+    }
+    if (jl.contains("color") && jl["color"].is_object()) {
+        const auto& o = jl["color"];
+        if (o.contains("tonemap")) {
+            if (o["tonemap"].is_string()) {
+                std::string tm = o["tonemap"].get<std::string>();
+                if (tm == "aces") lk.tonemap = 0;
+                else if (tm == "agx") lk.tonemap = 2;
+                else lk.tonemap = 1; // agx_punchy
+            } else if (o["tonemap"].is_number_integer()) {
+                lk.tonemap = o["tonemap"].get<int>();
+            }
+        }
+        lk.lutPath = optStr(o, "lut_path", lk.lutPath);
+        lk.lutStrength = optFloat(o, "lut_strength", lk.lutStrength);
+        lk.temperature = optFloat(o, "temperature", lk.temperature);
+        lk.tint = optFloat(o, "tint", lk.tint);
+        lk.contrast = optFloat(o, "contrast", lk.contrast);
+        lk.saturation = optFloat(o, "saturation", lk.saturation);
+        lk.vibrance = optFloat(o, "vibrance", lk.vibrance);
+        if (o.contains("lift")) lk.lift = v3(o["lift"], lk.lift);
+        if (o.contains("gamma")) lk.gamma = v3(o["gamma"], lk.gamma);
+        if (o.contains("gain")) lk.gain = v3(o["gain"], lk.gain);
+        if (o.contains("shadow_tint")) lk.shadowTint = v3(o["shadow_tint"], lk.shadowTint);
+        if (o.contains("highlight_tint")) lk.highlightTint = v3(o["highlight_tint"], lk.highlightTint);
+    }
+    if (jl.contains("post") && jl["post"].is_object()) {
+        const auto& o = jl["post"];
+        lk.bloomStrengthMul = optFloat(o, "bloom_strength_mul", lk.bloomStrengthMul);
+        lk.bloomStrength = optFloat(o, "bloom_strength", -1.f);
+        lk.bloomThreshold = optFloat(o, "bloom_threshold", -1.f);
+        lk.bloomKnee = optFloat(o, "bloom_knee", lk.bloomKnee);
+        lk.halationStrength = optFloat(o, "halation_strength", lk.halationStrength);
+        lk.chromaticAberration = optFloat(o, "chromatic_aberration", lk.chromaticAberration);
+        lk.vignette = optFloat(o, "vignette", -1.f);
+        lk.grain = optFloat(o, "grain", -1.f);
+        lk.sharpen = optFloat(o, "sharpen", lk.sharpen);
+    }
+    return lk;
+}
+
 SceneDesc loadScene(const std::string& path) {
     std::ifstream f(path);
     if (!f) throw std::runtime_error("cannot open scene " + path);
@@ -34,12 +139,31 @@ SceneDesc loadScene(const std::string& path) {
         for (auto& [k, v] : j["volumes"].items()) s.volumes[k] = v.get<std::string>();
     for (auto& [k, v] : j["materials"].items()) {
         MaterialDesc m;
-        m.albedo = v.value("albedo", "");
-        m.normal = v.value("normal", "");
-        m.orm = v.value("orm", "");
+        m.albedo = optStr(v, "albedo");
+        m.normal = optStr(v, "normal");
+        m.orm = optStr(v, "orm");
         m.tint = v3(v.value("tint", json()), glm::vec3(1.f));
         m.emissive = v3(v.value("emissive", json()));
+        bool hasOrm = !m.orm.empty();
+        m.roughnessScale = optFloat(v, "roughness_scale", hasOrm ? 1.f : 0.784f);
+        m.metallicScale = optFloat(v, "metallic_scale", hasOrm ? 1.f : 0.f);
+        m.normalStrength = optFloat(v, "normal_strength", 1.f);
+        m.subsurface = optFloat(v, "subsurface", 0.f);
         s.materials[k] = m;
+    }
+    if (j.contains("look") && j["look"].is_object()) s.look = parseLook(j["look"]);
+    if (j.contains("fractured_assets") && j["fractured_assets"].is_object()) {
+        for (auto& [k, v] : j["fractured_assets"].items()) {
+            FracturedAssetDesc fa;
+            fa.id = k;
+            fa.glb = optStr(v, "glb");
+            fa.chunksJson = optStr(v, "chunks_json");
+            fa.exteriorMaterial = optStr(v, "exterior_material");
+            fa.interiorMaterial = optStr(v, "interior_material");
+            fa.multiPartPrefix = optStr(v, "multi_part_prefix");
+            fa.chunkCount = optInt(v, "chunk_count", 0);
+            s.fracturedAssets[k] = std::move(fa);
+        }
     }
     s.lodErrorPixels = j.value("lod_error_pixels", 1.f);
     if (j.contains("flipbooks") && j["flipbooks"].is_object())
@@ -132,12 +256,54 @@ SceneDesc loadScene(const std::string& path) {
             if (d.contains("velocity")) dd.velocity = v3(d["velocity"]);
             dd.visibleFrom = d.value("visible_from", 0.f);
             dd.visibleUntil = d.value("visible_until", 1e9f);
-            for (auto& m : d["instances"]) {
-                glm::mat4 M;
-                for (int i = 0; i < 16; ++i) glm::value_ptr(M)[i] = m[i].get<float>();
-                dd.instances.push_back(M);
-            }
+            dd.deformGroup = optInt(d, "deform_group", -1);
+            dd.wake = d.value("wake", false);
+            for (auto& m : d["instances"]) dd.instances.push_back(readMat4(m));
             sh.draws.push_back(std::move(dd));
+        }
+        for (auto& jd : js.value("destructibles", json::array())) {
+            DestructibleInstanceDesc di;
+            di.id = optStr(jd, "id", "destructible");
+            di.asset = optStr(jd, "asset");
+            if (jd.contains("transform")) di.transform = readMat4(jd["transform"]);
+            di.floatOnOcean = jd.value("float_on_ocean", false);
+            di.floatSpan = optFloat(jd, "float_span", 0.8f);
+            if (jd.contains("velocity")) di.velocity = v3(jd["velocity"]);
+            di.bondStrength = optFloat(jd, "bond_strength", 1.f);
+            di.density = optFloat(jd, "density", 650.f);
+            di.buoyancy = optFloat(jd, "buoyancy", 1.55f);
+            di.clusterIslands = jd.value("cluster_islands", true);
+            di.deformGroup = optInt(jd, "deform_group", -1);
+            sh.destructibles.push_back(std::move(di));
+        }
+        for (auto& ji : js.value("fracture_impacts", json::array())) {
+            FractureImpactDesc fi;
+            fi.targetId = optStr(ji, "target_id");
+            fi.time = optFloat(ji, "time", 0.f);
+            fi.kind = optStr(ji, "kind", "shatter");
+            if (ji.contains("local_origin")) fi.localOrigin = v3(ji["local_origin"]);
+            if (ji.contains("local_dir")) fi.localDir = v3(ji["local_dir"], glm::vec3(0.f, -1.f, 0.f));
+            fi.radius = optFloat(ji, "radius", 6.f);
+            fi.impulse = optFloat(ji, "impulse", 20.f);
+            fi.damage = optFloat(ji, "damage", 3.f);
+            fi.splinters = optInt(ji, "splinters", 250);
+            sh.fractureImpacts.push_back(std::move(fi));
+        }
+        for (auto& jdf : js.value("deformations", json::array())) {
+            DeformationDesc df;
+            df.deformGroup = optInt(jdf, "deform_group", -1);
+            df.time = optFloat(jdf, "time", 0.f);
+            df.rampDuration = optFloat(jdf, "ramp_duration", 0.12f);
+            if (jdf.contains("local_center")) df.localCenter = v3(jdf["local_center"]);
+            if (jdf.contains("local_dir")) df.localDir = v3(jdf["local_dir"], glm::vec3(0.f, -1.f, 0.f));
+            df.radius = optFloat(jdf, "radius", 4.f);
+            df.depth = optFloat(jdf, "depth", 0.7f);
+            df.lipHeight = optFloat(jdf, "lip_height", 0.16f);
+            df.buckleFreq = optFloat(jdf, "buckle_freq", 2.2f);
+            df.charStrength = optFloat(jdf, "char_strength", 0.85f);
+            df.emberDecay = optFloat(jdf, "ember_decay", 1.8f);
+            df.style = optInt(jdf, "style", 0);
+            sh.deformations.push_back(df);
         }
         auto& o = js["ocean"];
         sh.ocean.enabled = o.value("enabled", false);
@@ -228,7 +394,8 @@ static void computeTangents(MeshData& m) {
         glm::vec3 t = tan[i] - n * glm::dot(n, tan[i]);
         if (glm::dot(t, t) < 1e-12f) t = std::fabs(n.x) < 0.9f ? glm::cross(n, glm::vec3(1, 0, 0)) : glm::cross(n, glm::vec3(0, 1, 0));
         t = glm::normalize(t);
-        float w = glm::dot(glm::cross(n, t), bit[i]) < 0.f ? -1.f : 1.f;
+        // Vulkan top-left UVs have +v pointing down, while OpenGL normal maps (+G = up) align with -dP/dv.
+        float w = glm::dot(glm::cross(n, t), -bit[i]) < 0.f ? -1.f : 1.f;
         m.vertices[i].tangent = glm::vec4(t, w);
     }
 }

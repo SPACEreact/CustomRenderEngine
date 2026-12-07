@@ -17,9 +17,12 @@ TIMES = ["day", "night", "dawn", "dusk", "golden_hour"]
 PLACEMENTS = ["center", "scatter", "ring", "line", "floating", "cluster", "fleet"]
 GRADES = ["teal_orange", "cold", "warm", "neutral", "bleach_bypass", "noir"]
 SOURCES = ["procedural", "file", "url", "blender", "colab"]
-# geometry-scaling tags: foliage / background_prop -> baked octahedral impostor (instanced at scale),
-# hero -> meshlet LOD with GPU culling (meshes over 50k triangles)
-TAGS = ["foliage", "background_prop", "hero"]
+# geometry-scaling & destruction tags: foliage / background_prop -> baked octahedral impostor (instanced at scale),
+# hero -> meshlet LOD with GPU culling (meshes over 50k triangles), destructible -> pre-fractured rigid chunks + Jolt
+TAGS = ["foliage", "background_prop", "hero", "destructible"]
+FRACTURE_STYLES = ["auto", "wood", "ship", "stone", "masonry", "bridge", "metal"]
+DESTRUCTION_KINDS = ["shatter", "split", "collapse", "dismast", "breach", "dent", "crush"]
+DESTRUCTION_REGIONS = ["center", "midships", "bow", "stern", "mast", "center_span", "pier", "top", "base", "left", "right"]
 DEFAULT_TAGS = {"tree": ["foliage"], "bush": ["foliage"], "monument": ["hero"]}
 MAX_ELEMENT_COUNT = 100000
 MUSIC_MOODS = ["ominous", "tense", "epic", "calm", "hopeful", "melancholic"]
@@ -58,18 +61,29 @@ SCENE_SCHEMA = _obj({
         "elements": {"type": "array", "items": _obj({"asset": _str, "count": _int,
                                                      "placement": _enum(PLACEMENTS)})},
         "vfx": _obj({"ocean": _bool, "storm_intensity": _num, "debris": _bool, "smoke": _bool,
-                     "fire": _bool, "battle": _bool, "motion_blur": _bool}),
+                     "fire": _bool, "battle": _bool, "motion_blur": _bool, "destruction": _bool}),
+        "destruction_events": {"type": "array", "items": _obj({
+            "target": _str, "instance": _int, "kind": _enum(DESTRUCTION_KINDS), "time": _num,
+            "region": _enum(DESTRUCTION_REGIONS), "radius": _num, "impulse": _num,
+            "dent_depth": _num, "char_strength": _num, "splinters": _int})},
         "audio_cues": {"type": "array", "items": _str},
         "overlay_text": _str,
     })},
     "assets": {"type": "array", "items": _obj({
         "id": _str, "generator": _str, "material": _str, "source": _enum(SOURCES), "path": _str,
-        "prompt": _str, "tags": {"type": "array", "items": _enum(TAGS)}})},
+        "prompt": _str, "tags": {"type": "array", "items": _enum(TAGS)},
+        "destructible": _bool, "fracture_pieces": _int, "fracture_style": _enum(FRACTURE_STYLES),
+        "interior_material": _str})},
     "audio": _obj({"mood": _enum(MUSIC_MOODS), "beds": {"type": "array", "items": _enum(BEDS)},
                    "user_file": _str}),
-    "post": _obj({"grade": _enum(GRADES), "vignette": _num, "grain": _num, "letterbox": _bool,
+    "post": _obj({"grade": _enum(GRADES), "look": _str, "vignette": _num, "grain": _num, "letterbox": _bool,
                   "fade_in": _num, "fade_out": _num, "title_card": _str}),
 })
+
+DEFAULT_DESTRUCTION_EVENT = {
+    "target": "", "instance": 0, "kind": "shatter", "time": 1.0, "region": "center",
+    "radius": 6.0, "impulse": 20.0, "dent_depth": 0.75, "char_strength": 0.85, "splinters": 250,
+}
 
 DEFAULT_SHOT = {
     "id": "shot_01", "heading": "", "description": "", "duration": 4.0, "time_of_day": "night",
@@ -77,13 +91,14 @@ DEFAULT_SHOT = {
     "lighting": {"mood": "overcast", "lightning": False, "practical_lights": []},
     "elements": [],
     "vfx": {"ocean": False, "storm_intensity": 0.0, "debris": False, "smoke": False, "fire": False,
-            "battle": False, "motion_blur": True},
+            "battle": False, "motion_blur": True, "destruction": False},
+    "destruction_events": [],
     "audio_cues": [], "overlay_text": "",
 }
 DEFAULT_SCENE = {
     "title": "untitled", "fps": 24, "width": 960, "height": 540, "shots": [], "assets": [],
     "audio": {"mood": "ominous", "beds": [], "user_file": ""},
-    "post": {"grade": "teal_orange", "vignette": 0.35, "grain": 0.04, "letterbox": True,
+    "post": {"grade": "teal_orange", "look": "", "vignette": 0.35, "grain": 0.04, "letterbox": True,
              "fade_in": 0.6, "fade_out": 1.0, "title_card": ""},
 }
 
@@ -135,10 +150,19 @@ def normalize_scene(scene: dict) -> dict:
         if not isinstance(a, dict) or not a.get("id"):
             continue
         aid = slug(a["id"])
-        assets[aid] = {"id": aid, "generator": a.get("generator") or aid, "material": a.get("material") or "stone",
-                       "source": _pick(a.get("source"), SOURCES, "procedural"), "path": a.get("path") or "",
-                       "prompt": a.get("prompt") or "",
-                       "tags": [t for t in (a.get("tags") or []) if t in TAGS] if a.get("tags") is not None else None}
+        tags = [t for t in (a.get("tags") or []) if t in TAGS] if a.get("tags") is not None else None
+        is_dest = bool(a.get("destructible", False)) or (tags is not None and "destructible" in tags)
+        if is_dest and tags is not None and "destructible" not in tags:
+            tags.append("destructible")
+        assets[aid] = {
+            "id": aid, "generator": a.get("generator") or aid, "material": a.get("material") or "",
+            "source": _pick(a.get("source"), SOURCES, "procedural"), "path": a.get("path") or "",
+            "prompt": a.get("prompt") or "", "tags": tags,
+            "destructible": is_dest,
+            "fracture_pieces": max(4, min(int(a.get("fracture_pieces") or 0), 96)) if a.get("fracture_pieces") else 0,
+            "fracture_style": _pick(a.get("fracture_style"), FRACTURE_STYLES, "auto"),
+            "interior_material": str(a.get("interior_material") or ""),
+        }
 
     shots = []
     for i, s in enumerate(scene.get("shots") or []):
@@ -170,8 +194,34 @@ def normalize_scene(scene: dict) -> dict:
         if not c["subject"] and els:
             c["subject"] = els[0]["asset"]
         for e in els:
-            assets.setdefault(e["asset"], {"id": e["asset"], "generator": e["asset"], "material": "",
-                                           "source": "procedural", "path": "", "prompt": "", "tags": None})
+            assets.setdefault(e["asset"], {
+                "id": e["asset"], "generator": e["asset"], "material": "",
+                "source": "procedural", "path": "", "prompt": "", "tags": None,
+                "destructible": False, "fracture_pieces": 0, "fracture_style": "auto", "interior_material": "",
+            })
+        devs = []
+        for de in s.get("destruction_events") or []:
+            if not isinstance(de, dict):
+                continue
+            d = _merge(DEFAULT_DESTRUCTION_EVENT, de)
+            d["target"] = slug(d["target"]) if d["target"] else (els[0]["asset"] if els else "")
+            if not d["target"] or d["target"] not in assets:
+                continue
+            d["instance"] = max(0, int(d["instance"]))
+            d["kind"] = _pick(d["kind"], DESTRUCTION_KINDS, "shatter")
+            d["region"] = _pick(d["region"], DESTRUCTION_REGIONS, "center")
+            d["time"] = max(0.0, min(float(d["time"]), s["duration"]))
+            d["radius"] = max(0.5, min(float(d["radius"]), 40.0))
+            d["impulse"] = max(0.0, min(float(d["impulse"]), 200.0))
+            d["dent_depth"] = max(0.0, min(float(d["dent_depth"]), 4.0))
+            d["char_strength"] = max(0.0, min(float(d["char_strength"]), 1.0))
+            d["splinters"] = max(0, min(int(d["splinters"]), 2000))
+            devs.append(d)
+            if d["kind"] != "dent":
+                assets[d["target"]]["destructible"] = True
+        s["destruction_events"] = devs
+        if devs:
+            v["destruction"] = True
         for pl in L["practical_lights"]:
             if pl["attach_to"] and pl["attach_to"] not in assets:
                 pl["attach_to"] = ""
@@ -184,12 +234,27 @@ def normalize_scene(scene: dict) -> dict:
     default_mats = {"rock": "rock", "shard": "planks", "crate": "planks", "pillar": "concrete",
                     "lighthouse": "painted", "ship": "wood", "tree": "foliage", "buoy": "red_paint",
                     "terrain": "rock", "sphere": "metal", "galleon": "dark_wood",
-                    "galleon_sails": "canvas", "splinter": "raw_wood", "monument": "stone"}
+                    "galleon_sails": "canvas", "splinter": "raw_wood", "monument": "stone",
+                    "bridge": "concrete", "wall": "stone"}
+    default_interior = {"galleon": "raw_wood", "ship": "raw_wood", "crate": "raw_wood",
+                        "bridge": "concrete", "wall": "stone", "pillar": "concrete",
+                        "lighthouse": "stone", "monument": "stone", "rock": "rock", "sphere": "metal"}
+    default_pieces = {"galleon": 32, "bridge": 36, "wall": 28, "lighthouse": 28, "ship": 24}
     for a in assets.values():
         gen = resolve_generator(a["generator"])
         if not a["material"]:
             a["material"] = default_mats.get(gen, "stone")
         if a.get("tags") is None:
             a["tags"] = list(DEFAULT_TAGS.get(gen, []))
+        if a.get("destructible") and "destructible" not in a["tags"]:
+            a["tags"].append("destructible")
+        if "destructible" in a["tags"]:
+            a["destructible"] = True
+        if not a.get("fracture_pieces"):
+            a["fracture_pieces"] = default_pieces.get(gen, 24)
+        if not a.get("interior_material"):
+            a["interior_material"] = default_interior.get(gen, "stone")
     out["assets"] = list(assets.values())
+    if isinstance(scene.get("look"), dict):
+        out["look"] = copy.deepcopy(scene["look"])
     return out

@@ -1,0 +1,107 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+// Half-resolution Horizon-Based Multi-Scale GTAO (Jimenez et al. 2016 inspired).
+// Evaluates both near contact crevices and macro hull/bridge cavities in world space,
+// followed by a 2-pass separable depth/normal-aware bilateral blur (gtao_blur.comp).
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = 0, binding = 1) uniform sampler2D gDepth;
+layout(set = 0, binding = 2) uniform sampler2D gNormal;
+layout(set = 0, binding = 3) uniform sampler2D gMotion;
+layout(set = 0, binding = 4, r8) uniform writeonly image2D outAO;
+
+vec3 reconstructWorld(vec2 uv, float depth) {
+    vec4 wp = F.invViewProj * vec4(uv * 2.0 - 1.0, depth, 1.0);
+    return wp.xyz / wp.w;
+}
+
+void main() {
+    ivec2 px = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 sz = imageSize(outAO);
+    if (any(greaterThanEqual(px, sz))) return;
+    if (F.lookLight.z <= 0.001) {
+        imageStore(outAO, px, vec4(1.0));
+        return;
+    }
+
+    vec2 uv = (vec2(px) + 0.5) / vec2(sz);
+    float depth = textureLod(gDepth, uv, 0.0).r;
+    if (depth >= 1.0) {
+        imageStore(outAO, px, vec4(1.0));
+        return;
+    }
+    vec4 mot = textureLod(gMotion, uv, 0.0);
+    if (mot.z > 1.5) { // ocean skips GTAO
+        imageStore(outAO, px, vec4(1.0));
+        return;
+    }
+
+    vec3 ro = F.camPos.xyz;
+    vec3 wp = reconstructWorld(uv, depth);
+    vec3 N = normalize(textureLod(gNormal, uv, 0.0).xyz);
+    vec3 V = normalize(ro - wp);
+    float viewDist = length(wp - ro);
+
+    // Build normal-aligned tangent frame
+    vec3 up = abs(N.y) < 0.99 ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0);
+    vec3 T = normalize(cross(up, N));
+    vec3 B = cross(N, T);
+
+    // Multi-scale radius: scales gently with camera distance so far hulls still keep cavity depth
+    float baseRadius = max(F.lookLight.w, 0.2) * clamp(0.65 + viewDist * 0.015, 0.65, 2.5);
+    float rot = ign(vec2(px) + fract(F.camPos.w * 3.17) * 64.0) * 6.2831853;
+    float jitter = ign(vec2(px) * 1.7 + vec2(17.3, 9.1));
+
+    const int SLICES = 4;
+    const int STEPS = 4;
+    float visSum = 0.0;
+
+    for (int s = 0; s < SLICES; ++s) {
+        float ang = rot + float(s) * (PI / float(SLICES));
+        vec3 sliceDir = cos(ang) * T + sin(ang) * B;
+        float maxSinPos = 0.0;
+        float maxSinNeg = 0.0;
+
+        for (int dirSign = -1; dirSign <= 1; dirSign += 2) {
+            float hSin = 0.0;
+            for (int k = 1; k <= STEPS; ++k) {
+                float u = (float(k) - 0.5 + 0.5 * jitter) / float(STEPS);
+                // Quadratic distribution: tight near contact samples + macro hull cavity samples
+                float r = baseRadius * (0.12 + 0.88 * u * u);
+                vec3 sampleWorld = wp + N * (0.025 + viewDist * 0.0006) + sliceDir * (float(dirSign) * r);
+                vec4 clip = F.viewProj * vec4(sampleWorld, 1.0);
+                if (clip.w <= 0.0) continue;
+                vec2 suv = clip.xy / clip.w * 0.5 + 0.5;
+                if (any(lessThan(suv, vec2(0.002))) || any(greaterThan(suv, vec2(0.998)))) continue;
+
+                float sd = textureLod(gDepth, suv, 0.0).r;
+                if (sd >= 1.0) continue;
+                vec3 occPos = reconstructWorld(suv, sd);
+                vec3 diff = occPos - wp;
+                float dLen = length(diff);
+                if (dLen < 1e-4) continue;
+
+                // Horizon elevation sin(theta) above the tangent plane, distance-falloff attenuated
+                float elev = dot(diff / dLen, N);
+                float falloff = clamp(1.0 - (dLen / (baseRadius * 1.35)) * (dLen / (baseRadius * 1.35)), 0.0, 1.0);
+                // Reject thin foreground occluders far in front of the surface
+                float thickness = smoothstep(baseRadius * 2.2, baseRadius * 0.5, dLen);
+                float h = clamp((elev - 0.08) * falloff * thickness, 0.0, 1.0);
+                hSin = max(hSin, h);
+            }
+            if (dirSign > 0) maxSinPos = hSin;
+            else maxSinNeg = hSin;
+        }
+        // Analytical cosine-weighted visibility for symmetric horizon angles
+        float h1 = acos(clamp(maxSinPos, 0.0, 1.0));
+        float h2 = acos(clamp(maxSinNeg, 0.0, 1.0));
+        float vis = 0.5 * ((1.0 - cos(h1)) + (1.0 - cos(h2)));
+        // Convert sin(elevation) directly: visibility = 1 - 0.5 * (sin^2(e1) + sin^2(e2))
+        float occ = 0.5 * (maxSinPos * maxSinPos + maxSinNeg * maxSinNeg);
+        visSum += mix(1.0 - occ, vis, 0.25);
+    }
+
+    float ao = clamp(visSum / float(SLICES), 0.0, 1.0);
+    ao = pow(ao, max(F.lookLight.z, 0.01));
+    imageStore(outAO, px, vec4(ao, 0.0, 0.0, 1.0));
+}
