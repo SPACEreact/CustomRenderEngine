@@ -1,0 +1,207 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Ronin room: stage viewer</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #07080b; overflow: hidden; font: 13px/1.4 system-ui, sans-serif; color: #d8dbe2; }
+  canvas { display: block; }
+  #hud { position: fixed; left: 12px; top: 12px; background: rgba(8,10,14,.78); border: 1px solid #2a2f3a;
+         border-radius: 8px; padding: 10px 12px; min-width: 230px; }
+  #hud b { color: #f2c46b; }
+  #hud .m { cursor: pointer; padding: 1px 0; }
+  #hud .m.on { color: #f2c46b; }
+  #maps { position: fixed; right: 12px; top: 12px; display: none; background: rgba(8,10,14,.85);
+          border: 1px solid #2a2f3a; border-radius: 8px; padding: 8px; }
+  #maps img { width: 220px; display: block; margin-bottom: 4px; border-radius: 4px; }
+  #maps div { font-size: 11px; margin-bottom: 6px; color: #9aa3b2; }
+  body.nohud #hud, body.nohud #maps { display: none !important; }
+</style>
+<script type="importmap">
+{ "imports": {
+  "three": "https://cdn.jsdelivr.net/npm/three@0.171.0/build/three.webgpu.js",
+  "three/webgpu": "https://cdn.jsdelivr.net/npm/three@0.171.0/build/three.webgpu.js",
+  "three/tsl": "https://cdn.jsdelivr.net/npm/three@0.171.0/build/three.tsl.js",
+  "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.171.0/examples/jsm/"
+} }
+</script>
+</head>
+<body>
+<div id="hud">
+  <div><b>Debug overlay</b> &nbsp;<span id="be"></span> &nbsp;<span id="fps"></span></div>
+  <div class="m" data-m="1">[1] final lit</div>
+  <div class="m" data-m="2">[2] depth / planes</div>
+  <div class="m" data-m="3">[3] normals</div>
+  <div class="m" data-m="4">[4] albedo vs light maps</div>
+  <div class="m" data-m="5">[5] wireframe</div>
+  <div style="margin-top:6px;color:#8a93a3">[C] shot camera &nbsp; [H] hide overlay &nbsp; drag = orbit</div>
+</div>
+<div id="maps"></div>
+<script type="module">
+import * as THREE from 'three/webgpu';
+import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
+import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+
+const DATA = __DATA_JSON__;
+const GLB_B64 = "__GLB_B64__";
+
+const renderer = new THREE.WebGPURenderer({ antialias: true });
+renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+renderer.setSize(innerWidth, innerHeight);
+renderer.toneMapping = THREE.ACESFilmicToneMapping;
+renderer.toneMappingExposure = 1.05;
+renderer.shadowMap.enabled = true;
+document.body.appendChild(renderer.domElement);
+await renderer.init();
+const backend = renderer.backend && renderer.backend.isWebGPUBackend ? 'WebGPU' : 'WebGL2 fallback';
+document.getElementById('be').textContent = backend;
+
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0x05060a);
+const cam = new THREE.PerspectiveCamera(DATA.camera.vfov, innerWidth / innerHeight, 0.05, 60);
+const controls = new OrbitControls(cam, renderer.domElement);
+controls.enableDamping = true;
+
+const VIEWS = [
+  { pos: DATA.camera.position, target: DATA.camera.target },
+  { pos: [-1.7, 1.45, -1.6], target: [0.2, 0.9, -8.6] },
+  { pos: [2.1, 1.9, -2.6], target: [-0.3, 0.8, -8.4] },
+];
+function setView(i) {
+  const v = VIEWS[i];
+  cam.position.set(...v.pos); controls.target.set(...v.target); controls.update();
+}
+setView(0);
+
+// lights from the Phase 1 light maps (colour + relative strength measured from each map)
+scene.add(new THREE.HemisphereLight(0x3a4a6a, 0x120c08, 0.22));
+const gizmos = new THREE.Group(); gizmos.visible = false; scene.add(gizmos);
+for (const L of DATA.lights) {
+  const col = new THREE.Color(...L.color);
+  let light;
+  if (L.type === 'point') {
+    light = new THREE.PointLight(col, 9 * L.share + 2.5, 14, 2);
+    light.position.set(...L.gltf);
+    light.castShadow = L.name !== 'shelf_lamp_right';
+    light.shadow.mapSize.set(1024, 1024);
+    light.shadow.bias = -0.002;
+  } else {
+    light = new THREE.DirectionalLight(col, 1.4 * L.share + 0.25);
+    light.position.set(...L.gltf);
+    light.target.position.set(...L.target_gltf);
+    scene.add(light.target);
+    light.castShadow = true;
+    light.shadow.mapSize.set(1024, 1024);
+    Object.assign(light.shadow.camera, { left: -6, right: 6, top: 6, bottom: -6, near: 0.5, far: 30 });
+  }
+  scene.add(light);
+  const g = new THREE.Mesh(new THREE.SphereGeometry(0.07, 16, 8), new THREE.MeshBasicMaterial({ color: col }));
+  g.position.set(...L.gltf); gizmos.add(g);
+}
+
+// stage
+const buf = Uint8Array.from(atob(GLB_B64), c => c.charCodeAt(0)).buffer;
+const gltf = await new Promise((res, rej) => new GLTFLoader().parse(buf, '', res, rej));
+scene.add(gltf.scene);
+const meshes = [];
+// Baked look: the shell and prop textures come from the lit concept plate, so part of each
+// texture is fed back as emission (the night glow of the concept); lamp shades glow; the 2.5D
+// card gets a soft fill so it is not a silhouette against the moon window.
+const GLOW = [[/character_card/, 0.42], [/andon|hanging_lamp|shelf_lamp/, 1.1], [/shadow/, 0],
+              [/floor|wall|ceiling|shell/, 0.5], [/./, 0.28]];
+gltf.scene.traverse(o => {
+  if (!o.isMesh) return;
+  o.castShadow = !/shadow/.test(o.name);
+  o.receiveShadow = true;
+  const m = o.material;
+  const g = GLOW.find(([re]) => re.test(o.name) || re.test(m.name || ''))[1];
+  if (m.map && g > 0) { m.emissive = new THREE.Color(0xffffff); m.emissiveMap = m.map; m.emissiveIntensity = g; }
+  o.userData.orig = m;
+  meshes.push(o);
+});
+
+// debug materials
+const hashCol = s => { let h = 0; for (const c of s) h = (h * 31 + c.charCodeAt(0)) >>> 0; return new THREE.Color().setHSL((h % 360) / 360, 0.55, 0.55); };
+const modes = {
+  1: o => o.userData.orig,
+  2: o => new THREE.MeshBasicMaterial({ color: hashCol(o.name || o.uuid), alphaTest: o.userData.orig.alphaTest || 0,
+         map: o.userData.orig.alphaTest ? o.userData.orig.map : null, transparent: o.userData.orig.transparent }),
+  3: o => o.userData.orig.alphaTest || o.userData.orig.transparent
+        ? new THREE.MeshBasicMaterial({ color: 0x8080ff, map: o.userData.orig.map, alphaTest: 0.5,
+                                        transparent: !o.userData.orig.alphaTest, opacity: o.userData.orig.transparent ? 0 : 1 })
+        : new THREE.MeshNormalMaterial({ side: THREE.DoubleSide }),
+  4: o => new THREE.MeshBasicMaterial({ map: o.userData.orig.map || null, color: o.userData.orig.map ? 0xffffff : o.userData.orig.color,
+         alphaTest: o.userData.orig.alphaTest || 0, transparent: o.userData.orig.transparent, side: THREE.DoubleSide }),
+  5: o => new THREE.MeshBasicMaterial({ color: 0x9fd0ff, wireframe: true }),
+};
+const cache = {};
+let mode = 1;
+function setMode(m) {
+  mode = m;
+  for (const o of meshes) {
+    cache[m] ??= {};
+    o.material = (cache[m][o.uuid] ??= modes[m](o));
+  }
+  scene.fog = m === 2 ? new THREE.Fog(0x000000, 2.0, 17.0) : null;
+  scene.background = new THREE.Color(m === 5 ? 0x0b0f18 : 0x05060a);
+  gizmos.visible = m !== 1;
+  document.getElementById('maps').style.display = m === 4 ? 'block' : 'none';
+  document.querySelectorAll('.m').forEach(e => e.classList.toggle('on', +e.dataset.m === m));
+}
+const maps = document.getElementById('maps');
+for (const [k, label] of [['lamp1', 'andon (left)'], ['lamp2', 'hanging lamp'], ['lamp3', 'shelf lamp'], ['moon', 'moon window']]) {
+  maps.insertAdjacentHTML('beforeend', `<div>light map: ${label}</div><img src="data:image/png;base64,${DATA.lightmap_previews[k]}">`);
+}
+setMode(1);
+
+addEventListener('keydown', e => {
+  if (e.key >= '1' && e.key <= '5') setMode(+e.key);
+  if (e.key === 'c' || e.key === 'C') setView(0);
+  if (e.key === 'h' || e.key === 'H') document.body.classList.toggle('nohud');
+});
+document.querySelectorAll('.m').forEach(e => e.onclick = () => setMode(+e.dataset.m));
+addEventListener('resize', () => {
+  cam.aspect = innerWidth / innerHeight; cam.updateProjectionMatrix(); renderer.setSize(innerWidth, innerHeight);
+});
+
+// 2.5D card animation (same keyframes as the time samples in stage.usda)
+const pivot = new THREE.Vector3(...DATA.card.pivot_gltf);
+const card = meshes.find(o => /character_card/.test(o.name));
+const shadow = meshes.find(o => /card_contact_shadow/.test(o.name));
+for (const o of [card, shadow]) if (o) { o.geometry.translate(-pivot.x, -pivot.y, -pivot.z); o.position.copy(pivot); }
+const clipNames = ['walk', 'idle', 'off'];
+let clip = 'walk', fixedFrame = null, tAnim = 0, last = performance.now();
+function applyFrame(f) {
+  const k = DATA.anim.keys[f];
+  if (card) { card.position.set(pivot.x + k[0], pivot.y + k[1], pivot.z); card.rotation.z = THREE.MathUtils.degToRad(k[2]); }
+  if (shadow) shadow.position.set(pivot.x + k[0], pivot.y, pivot.z);
+}
+function animTick(now) {
+  const dt = (now - last) / 1000; last = now;
+  if (fixedFrame !== null) return applyFrame(fixedFrame);
+  if (clip === 'off') return applyFrame(0);
+  const [a, b] = DATA.anim.clips[clip];
+  tAnim += dt;
+  applyFrame(a + Math.floor(tAnim * DATA.anim.fps) % (b - a + 1));
+}
+document.getElementById('hud').insertAdjacentHTML('beforeend', '<div style="color:#8a93a3">[A] card animation: <span id="clip">walk</span></div>');
+addEventListener('keydown', e => {
+  if (e.key === 'a' || e.key === 'A') { clip = clipNames[(clipNames.indexOf(clip) + 1) % 3]; document.getElementById('clip').textContent = clip; }
+});
+
+let frames = 0, t0 = performance.now();
+renderer.setAnimationLoop(() => {
+  animTick(performance.now());
+  controls.update();
+  renderer.render(scene, cam);
+  frames++;
+  const t = performance.now();
+  if (t - t0 > 500) { document.getElementById('fps').textContent = Math.round(frames * 1000 / (t - t0)) + ' fps'; frames = 0; t0 = t; }
+});
+// hooks for headless capture
+window.viewer = { setView, setMode, backend, hud: on => document.body.classList.toggle('nohud', !on),
+                  setFrame: f => { fixedFrame = f; } };
+window.viewerReady = true;
+</script>
+</body>
+</html>

@@ -36,7 +36,7 @@ CHAR_NAME = 'hero'  #@param {type:"string"}
 CHAR_HEIGHT_M = 1.75  #@param {type:"number"}
 TARGET_TRIS = 20000  #@param {type:"integer"}
 TEXTURE_PX = 1024  #@param {type:"integer"}
-FORCE_ENGINE = 'auto'  #@param ["auto", "trellis2", "pixal3d"]
+FORCE_ENGINE = 'auto'  #@param ["auto", "hunyuan3d2", "trellis2", "pixal3d"]
 MOTION_SOURCE = 'kimodo'  #@param ["kimodo", "mixamo"]
 KIMODO_MODEL = 'nvidia/Kimodo-SMPLX-RP-v1'  #@param {type:"string"}
 KIMODO_IDLE_PROMPT = 'a person stands relaxed in place, breathing calmly and shifting weight slightly'  #@param {type:"string"}
@@ -58,12 +58,9 @@ _p = torch.cuda.get_device_properties(0)
 GPU_NAME, VRAM_GB, CC = _p.name, _p.total_memory / 2**30, (_p.major, _p.minor)
 !nvidia-smi --query-gpu=name,memory.total,driver_version --format=csv
 
-if FORCE_ENGINE != 'auto':
-    MESH_ENGINE = FORCE_ENGINE
-elif VRAM_GB >= 22:
-    MESH_ENGINE = 'trellis2'
-else:
-    MESH_ENGINE = 'pixal3d'
+# Default is Hunyuan3D-2: its weights download without a Hugging Face login.
+# TRELLIS.2 / Pixal3D need the gated facebook/dinov3 model (HF_TOKEN + accepted license).
+MESH_ENGINE = 'hunyuan3d2' if FORCE_ENGINE == 'auto' else FORCE_ENGINE
 ATTN_BACKEND = 'flash_attn' if CC >= (8, 0) else 'sdpa'
 CAN_RIG = VRAM_GB >= 14 and CC >= (8, 0)
 
@@ -130,28 +127,41 @@ display(canvas.resize((384, 384)))
 ''')
 
 code(r'''
-#@title Cell 3 — Install image-to-3D engine (TRELLIS.2 stack; + Pixal3D if chosen)
-if not (REPOS / 'TRELLIS.2').exists():
-    sh(f'git clone -b main --recursive https://github.com/microsoft/TRELLIS.2.git {REPOS}/TRELLIS.2')
-if not (ENVS / 'trellis2').exists():
-    sh(f'uv venv --seed --python 3.10 {ENVS}/trellis2')
-sh('pip install torch==2.6.0 torchvision==0.21.0 --index-url https://download.pytorch.org/whl/cu124', env='trellis2')
+#@title Cell 3 — Install image-to-3D engine (Hunyuan3D-2 default; TRELLIS.2 / Pixal3D need an HF token)
 # Colab ships only a CUDA 13 toolkit; torch here is cu12, so the CUDA extensions
-# (nvdiffrast, cumesh, o_voxel, flex_gemm) must compile with a CUDA 12 nvcc.
+# must compile with a CUDA 12 nvcc.
 if not Path('/usr/local/cuda-12.8').exists():
     sh('apt-get install -y -q cuda-toolkit-12-8')
 os.environ['CUDA_HOME'] = '/usr/local/cuda-12.8'
 os.environ['PATH'] = '/usr/local/cuda-12.8/bin:' + os.environ['PATH']
-if ATTN_BACKEND == 'flash_attn':
-    # Prebuilt wheel: building flash-attn 2.7.3 from source fails in setup.sh.
-    sh('pip install https://github.com/Dao-AILab/flash-attention/releases/download/v2.7.4.post1/'
-       'flash_attn-2.7.4.post1+cu12torch2.6cxx11abiFALSE-cp310-cp310-linux_x86_64.whl', env='trellis2')
-sh('rm -rf /tmp/extensions')
-sh(f'cd {REPOS}/TRELLIS.2 && . ./setup.sh --basic --nvdiffrast --nvdiffrec --cumesh --o-voxel --flexgemm',
-   env='trellis2')
-# trellis2 is imported from the repo dir, not site-packages.
-sh(f'cd {REPOS}/TRELLIS.2 && python -c "import trellis2, o_voxel, cumesh, flex_gemm, nvdiffrast.torch; print(\'trellis2 ok\')"',
-   env='trellis2')
+ENGINE_ENV = 'hunyuan' if MESH_ENGINE == 'hunyuan3d2' else 'trellis2'
+if not (ENVS / ENGINE_ENV).exists():
+    sh(f'uv venv --seed --python 3.10 {ENVS}/{ENGINE_ENV}')
+sh('pip install torch==2.6.0 torchvision==0.21.0 --index-url https://download.pytorch.org/whl/cu124', env=ENGINE_ENV)
+
+if MESH_ENGINE == 'hunyuan3d2':
+    HY = REPOS / 'Hunyuan3D-2'
+    if not HY.exists():
+        sh(f'git clone --depth 1 https://github.com/Tencent-Hunyuan/Hunyuan3D-2 {HY}')
+    sh(f'cd {HY} && pip install -r requirements.txt && pip install -e . && pip install ninja pybind11', env='hunyuan')
+    arch = f'{CC[0]}.{CC[1]}'
+    sh(f'cd {HY}/hy3dgen/texgen/custom_rasterizer && TORCH_CUDA_ARCH_LIST={arch} pip install . --no-build-isolation',
+       env='hunyuan')
+    sh(f'cd {HY}/hy3dgen/texgen/differentiable_renderer && pip install . --no-build-isolation', env='hunyuan')
+    sh('python -c "import custom_rasterizer, hy3dgen.shapegen, hy3dgen.texgen; print(\'hunyuan ok\')"', env='hunyuan')
+else:
+    if not (REPOS / 'TRELLIS.2').exists():
+        sh(f'git clone -b main --recursive https://github.com/microsoft/TRELLIS.2.git {REPOS}/TRELLIS.2')
+    if ATTN_BACKEND == 'flash_attn':
+        # Prebuilt wheel: building flash-attn 2.7.3 from source fails in setup.sh.
+        sh('pip install https://github.com/Dao-AILab/flash-attention/releases/download/v2.7.4.post1/'
+           'flash_attn-2.7.4.post1+cu12torch2.6cxx11abiFALSE-cp310-cp310-linux_x86_64.whl', env='trellis2')
+    sh('rm -rf /tmp/extensions')
+    sh(f'cd {REPOS}/TRELLIS.2 && . ./setup.sh --basic --nvdiffrast --nvdiffrec --cumesh --o-voxel --flexgemm',
+       env='trellis2')
+    # trellis2 is imported from the repo dir, not site-packages.
+    sh(f'cd {REPOS}/TRELLIS.2 && python -c "import trellis2, o_voxel, cumesh, flex_gemm, nvdiffrast.torch; print(\'trellis2 ok\')"',
+       env='trellis2')
 
 if MESH_ENGINE == 'pixal3d':
     if not (REPOS / 'Pixal3D').exists():
@@ -190,8 +200,29 @@ glb = o_voxel.postprocess.to_glb(
 glb.export(out_path, extension_webp=False)
 print('wrote', out_path)
 """)
+HUNYUAN_RUN = WORK / 'p3_hunyuan_run.py'
+HUNYUAN_RUN.write_text("""
+import sys, torch
+from PIL import Image
+from hy3dgen.shapegen import Hunyuan3DDiTFlowMatchingPipeline, FloaterRemover, DegenerateFaceRemover, FaceReducer
+from hy3dgen.texgen import Hunyuan3DPaintPipeline
+src, out, tex = sys.argv[1], sys.argv[2], int(sys.argv[3])
+img = Image.open(src).convert('RGBA')
+shape = Hunyuan3DDiTFlowMatchingPipeline.from_pretrained('tencent/Hunyuan3D-2')
+mesh = shape(image=img, num_inference_steps=30, octree_resolution=380, num_chunks=20000,
+             generator=torch.manual_seed(0), output_type='trimesh')[0]
+mesh = FaceReducer()(DegenerateFaceRemover()(FloaterRemover()(mesh)), max_facenum=200000)
+del shape; torch.cuda.empty_cache()
+paint = Hunyuan3DPaintPipeline.from_pretrained('tencent/Hunyuan3D-2')
+paint.config.texture_size = tex
+mesh = paint(mesh, image=img)
+mesh.export(out)
+print('wrote', out, len(mesh.faces), 'faces')
+""")
 attn_env = {'ATTN_BACKEND': ATTN_BACKEND}
-if MESH_ENGINE == 'trellis2':
+if MESH_ENGINE == 'hunyuan3d2':
+    sh(f'python {HUNYUAN_RUN} {CHAR_RGBA} {RAW_GLB} {TEXTURE_PX}', env='hunyuan')
+elif MESH_ENGINE == 'trellis2':
     sh(f'python {TRELLIS_RUN} {CHAR_RGBA} {RAW_GLB} {TEXTURE_PX}', env='trellis2', extra_env=attn_env)
 else:
     sh(f'cd {REPOS}/Pixal3D && python inference.py --image {CHAR_RGBA} --output {RAW_GLB} --low_vram --resolution 1024',
