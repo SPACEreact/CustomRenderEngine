@@ -3,6 +3,7 @@
 // Enforces the --vram-limit ceiling: an allocation that would push device-local memory past the
 // limit throws, and the end-of-run report goes to vram_report.json.
 #pragma once
+#include "GpuCapabilities.hpp"
 #include <vulkan/vulkan.h>
 
 #include <cstdint>
@@ -30,7 +31,10 @@ public:
     uint64_t totalPeak() const { std::lock_guard<std::mutex> lk(mtx_); return totalPeak_; }
     void writeReport(const std::string& path, const std::string& deviceName,
                      const std::vector<std::string>& enabledExtensions,
-                     uint64_t validationErrors = 0, uint64_t validationWarnings = 0) const;
+                     uint64_t validationErrors = 0, uint64_t validationWarnings = 0,
+                     const GpuCapabilities* caps = nullptr,
+                     double avgFrameMs = 0.0, double rcPassMs = 0.0,
+                     const std::string& profileName = "") const;
     void printSummary() const;
 
 private:

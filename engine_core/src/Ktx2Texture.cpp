@@ -38,10 +38,11 @@ std::vector<uint8_t> encodeBC7(const RGBA8Level& lvl, bool perceptual, int uber)
     return out;
 }
 
-void writeKtx2BC7(const std::string& path, const std::vector<RGBA8Level>& levels, bool srgb, bool perceptual, int uber) {
+void writeKtx2BC7(const std::string& path, const std::vector<RGBA8Level>& levels, bool srgb, bool perceptual,
+                  int uber, uint32_t maxDim) {
     if (levels.empty()) throw std::runtime_error("no levels");
-    if (levels[0].width > KTX2_MAX_ATLAS_SIZE || levels[0].height > KTX2_MAX_ATLAS_SIZE)
-        throw std::runtime_error("atlas exceeds the 2048 px cap: " + path);
+    if (levels[0].width > maxDim || levels[0].height > maxDim)
+        throw std::runtime_error("atlas exceeds the " + std::to_string(maxDim) + " px cap: " + path);
     ktxTextureCreateInfo ci{};
     ci.vkFormat = srgb ? VK_FORMAT_BC7_SRGB_BLOCK : VK_FORMAT_BC7_UNORM_BLOCK;
     ci.baseWidth = levels[0].width;
@@ -70,7 +71,7 @@ void writeKtx2BC7(const std::string& path, const std::vector<RGBA8Level>& levels
     if (r != KTX_SUCCESS) throw std::runtime_error("cannot write " + path);
 }
 
-Ktx2Data loadKtx2BC7(const std::string& path) {
+Ktx2Data loadKtx2BC7(const std::string& path, uint32_t maxDim) {
     ktxTexture2* tex = nullptr;
     if (ktxTexture2_CreateFromNamedFile(path.c_str(), KTX_TEXTURE_CREATE_LOAD_IMAGE_DATA_BIT, &tex) != KTX_SUCCESS)
         throw std::runtime_error("cannot read KTX2 " + path);
@@ -79,7 +80,7 @@ Ktx2Data loadKtx2BC7(const std::string& path) {
     d.height = tex->baseHeight;
     d.vkFormat = tex->vkFormat;
     bool ok = (d.vkFormat == VK_FORMAT_BC7_SRGB_BLOCK || d.vkFormat == VK_FORMAT_BC7_UNORM_BLOCK) &&
-              d.width <= KTX2_MAX_ATLAS_SIZE && d.height <= KTX2_MAX_ATLAS_SIZE && tex->supercompressionScheme == KTX_SS_NONE;
+              d.width <= maxDim && d.height <= maxDim && tex->supercompressionScheme == KTX_SS_NONE;
     if (ok) {
         for (ktx_uint32_t m = 0; m < tex->numLevels; ++m) {
             ktx_size_t off = 0;
@@ -90,12 +91,12 @@ Ktx2Data loadKtx2BC7(const std::string& path) {
         }
     }
     ktxTexture_Destroy(ktxTexture(tex));
-    if (!ok) throw std::runtime_error("impostor atlas policy violated (must be BC7, <= 2048 px): " + path);
+    if (!ok) throw std::runtime_error("impostor atlas policy violated (must be BC7, <= " + std::to_string(maxDim) + " px): " + path);
     return d;
 }
 
-Image uploadKtx2(VkCore& vk, const std::string& path, const char* tag) {
-    Ktx2Data d = loadKtx2BC7(path);
+Image uploadKtx2(VkCore& vk, const std::string& path, const char* tag, uint32_t maxDim) {
+    Ktx2Data d = loadKtx2BC7(path, maxDim);
     Image img = vk.createImage({d.width, d.height, 1}, (VkFormat)d.vkFormat,
                                VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, VK_IMAGE_TYPE_2D,
                                (uint32_t)d.levels.size(), tag);

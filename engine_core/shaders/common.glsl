@@ -77,6 +77,13 @@ layout(set = 0, binding = 0, std140) uniform Frame {
     vec4 coastalAbsorption; // rgb = Pope-Fry/Morel RGB absorption (m^-1), w = clarity
     vec4 coastalScatter;    // rgb = shallow aquamarine-emerald scatter color, w = shoreSign (+1 = +Z, -1 = -Z)
     vec4 coastalSeabed;     // rgb = sandy/rocky seabed base albedo, w = waveAmplitude
+    // ---- Overdrive Modules (Radiance Cascades + 4K PCSS + 3D Froxels + Volumetric Clouds + Paint) (+96 B)
+    vec4 rcParamsA;         // x = rcEnabled (0/1), y = rcStrength, z = cascades, w = bounceFeedback
+    vec4 rcVolMin;          // xyz = world volume min, w = pcssEnabled (0/1)
+    vec4 rcVolMax;          // xyz = world volume max, w = paintMode (0=off, 1=gouache, 2=impasto)
+    vec4 froxelParams;      // x = froxelEnabled (0/1), y = maxDist (m), z = gridZ, w = nearPlane (m)
+    vec4 cloudParamsA;      // x = cloudsEnabled (0/1), y = coverage [0..1], z = baseAlt (m), w = topAlt (m)
+    vec4 cloudParamsB;      // x = steps, y = density, z = silverLining, w = shadowStrength
 } F;
 
 const float PI = 3.14159265359;
@@ -96,7 +103,7 @@ float ign(vec2 p) {
 }
 // Temporal-converging IGN seeded by monotonic sampleIndex using Martin Roberts' R2 sequence
 float ignT(vec2 p) {
-    float s = float(F.sampleInfo.x & 1023);
+    float s = float(F.sampleInfo.x & 4095);
     return ign(p + fract(s * vec2(0.75487767, 0.56984029)) * 64.0);
 }
 float vnoise3(vec3 p) {

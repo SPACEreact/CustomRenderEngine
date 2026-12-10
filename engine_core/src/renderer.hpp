@@ -8,10 +8,16 @@
 #include "DebrisPhysics.hpp"
 #include "DestructionRenderer.hpp"
 #include "FoliageParticles.hpp"
+#include "FroxelFog.hpp"
+#include "Character25DRenderer.hpp"
+#include "PyChar2DRenderer.hpp"
+#include "GaussianSplatRenderer.hpp"
 #include "GrassRenderer.hpp"
 #include "OidnLoader.hpp"
+#include "RadianceCascades.hpp"
 #include "SmokeParticles.hpp"
 #include "VertexCacheLoader.hpp"
+#include "VolumetricClouds.hpp"
 #include "scene.hpp"
 #include "vk_core.hpp"
 
@@ -64,6 +70,7 @@ struct RenderOptions {
     int firstFrame = 0, lastFrame = -1;
     float scale = 1.f;                // resolution scale for previews
     bool denoise = false;
+    bool exportDepth = false;         // export hardware D32_SFLOAT depth_XXXXX.f32 alongside PNG frames
     int writerThreads = 0;            // 0 = auto (clamp(hw/2, 2, 6))
     int readbackSlots = 4;            // HOST_CACHED ring buffer slots (auto-clamped to 2 at 4K)
     int pngLevel = 3;                 // stbi_write_png_compression_level (0..9)
@@ -71,6 +78,8 @@ struct RenderOptions {
     float shutterAngle = 0.f;         // 0 = use shot.shutterAngle (default 180 deg); >0 overrides
     float fStop = 0.f;                // 0 = use shot/key f_stop (0 = pinhole); >0 overrides DoF aperture
     float focalDist = 0.f;            // 0 = use shot/key focal_distance / auto target; >0 overrides
+    uint32_t maxTexSize = 2048;       // 2048 default (local_*); 4096 allowed on colab_overdrive
+    std::string profileName;          // active profile name for telemetry
     std::string reportDir;            // vram_report.json / cull_stats.json (default: parent of frames dir)
 };
 
@@ -88,7 +97,7 @@ private:
 
     // shared resources
     Buffer ubo, instances, exposureBuf, particles, microParticles, microSplashBuf, sparkBuf, shockwaveBuf,
-           hdrReadback, oceanH0, oceanH0B, oceanFields, oceanReadback;
+           hdrReadback, depthReadback, oceanH0, oceanH0B, oceanFields, oceanReadback;
     FrameWriter frameWriter;
     VkCommandBuffer oceanCb = VK_NULL_HANDLE, simCb = VK_NULL_HANDLE;
     VkFence oceanFence = VK_NULL_HANDLE, simFence = VK_NULL_HANDLE;
@@ -129,8 +138,8 @@ private:
                shadowPipe = VK_NULL_HANDLE, shadowAlphaPipe = VK_NULL_HANDLE, sparkPipe = VK_NULL_HANDLE;
     VkDescriptorSet sparkSet = VK_NULL_HANDLE;
     ComputePass gtao, gtaoBlur, volFog, volumetricGodrays, volFogBlur, lighting, volume, ssgiPass, ssgiBlendPass,
-                ssrWater, ssrBlend, shockwavePass, mbTile, mbGather, accumPass, postTsushima, bloomDown, bloomBlur,
-                halationPass, autoExposure, composite;
+                ssrWater, ssrBlend, shockwavePass, mbTile, mbGather, accumPass, postTsushima, stylizedPaint,
+                bloomDown, bloomBlur, halationPass, autoExposure, composite;
     ComputePass oceanSpectrum, oceanFFT, oceanFinalize, coastalShallow, debris, sparkSim;
 
     // Module 4: Tier-2 GPU micro-debris, Tier-3 HDR sparks, water-crossing splashes, and 6-frame shockwaves
@@ -163,8 +172,16 @@ private:
     DebrisPhysics physics;   // Jolt rigid-body debris + structural fracture
     DestructionRenderer destruction;
     SmokeParticles smoke;   // flipbook smoke / fire for explosion bursts (Task 5)
-    GrassRenderer grass;    // Tsushima Module 2: GPU-culled instanced pampas grass
-    FoliageParticles foliage; // Tsushima Module 3: GPU drifting maple/ginkgo leaves + wind streaks
+    GrassRenderer grass;    // Tsushima Module 2: GPU-culled instanced multi-species foliage
+    FoliageParticles foliage; // Tsushima Module 3: 4-layer GPU particles with depth collision & culling
+    FroxelFog froxels;        // Overdrive: dense 3D exponential froxel volumetric grid
+    RadianceCascades rc;      // Overdrive: 3D SDF + screen-space Radiance Cascades GI
+    VolumetricClouds volClouds; // SunshineClouds2: raymarched volumetric clouds + ground shadow
+    GaussianSplatRenderer gsplat; // Native Vulkan 3DGS hardware-depth-tested splat pass
+    Character25DRenderer char25d; // Dedicated 360° turnable 2.5D cel + inverted-hull outline pass
+    PyChar2DRenderer pyChar2d;    // Pure-Python modular 2D animatable character (3D-environment-aware)
+    double totalFrameMs = 0.0;
+    uint32_t totalFrameSamples = 0;
     ImpostorRenderer impostors;
     std::vector<HeroRuntime> heroes;
     VkPipelineLayout impostorLayout = VK_NULL_HANDLE;
@@ -200,11 +217,13 @@ private:
     void dispatchOcean(const ShotDesc& shot, float oceanTime, float dtSim);
     void initDebris(const DebrisDesc& d, uint32_t offset);
     void initMicroAndSparks(const ShotDesc& shot, uint32_t offset);
-    void stepGpuParticles(const ShotDesc& shot, float tSim, float dtSim, const glm::vec3& camPos, const glm::vec3& camFwd);
+    void updateRcProxies(const ShotDesc& shot, const std::vector<DrawRuntime>& draws, float tSim);
+    void stepGpuParticles(const ShotDesc& shot, float tSim, float dtSim, const glm::vec3& camPos, const glm::vec3& camFwd,
+                          bool stepFoliage = true);
     void loadVolume(const std::string& name);
     void stepSim(const ShotDesc& shot, int frame, std::vector<DrawRuntime>& draws, uint32_t debrisOffset, float tSim,
                  float dtSim, float tOcean, bool firstStep, bool recordStats, bool updateOcean, const glm::vec3& camPos,
-                 const glm::vec3& camFwd);
+                 const glm::vec3& camFwd, bool stepFoliage = true);
     void stepCameraSpring(const ShotDesc& shot, float tSim, float dtStep, const glm::vec3& camPos);
     void applyCameraRig(const ShotDesc& shot, CameraState& cam, float tOcean) const;
     void renderFrame(const ShotDesc& shot, int frame, std::vector<DrawRuntime>& draws, uint32_t debrisOffset, bool outputFrame);

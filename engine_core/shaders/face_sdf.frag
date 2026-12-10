@@ -16,6 +16,8 @@ layout(push_constant) uniform PC {
     vec4 tint;       // rgb = base skin tint, w = windSway
     vec4 emissive;   // rgb = emissive radiance, w = faceSlot + 1 (>0 enables face SDF)
     vec4 pbrParams;  // x = roughnessScale, y = metallicScale, z = normalStrength, w = subsurface
+    vec4 pomParams;  // x = pomScale, y = minLayers, z = maxLayers, w = reserved
+    vec4 procParams; // x = procId (0..3), y = scale, z = weathering, w = strength
 } pc;
 
 layout(location = 0) in vec3 vWorld;

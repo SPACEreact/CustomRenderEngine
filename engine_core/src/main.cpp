@@ -24,7 +24,7 @@ static void usage() {
               "                   [--validation] [--fail-on-validation-error] [--denoise]\n"
               "                   [--writer-threads N] [--readback-slots N] [--png-level 0..9]\n"
               "                   [--subframes N] [--shutter-angle DEG] [--fstop F] [--focal-dist M]\n"
-              "                   [--vram-limit GB] [--report-dir dir]\n"
+              "                   [--vram-limit GB] [--max-tex-size N] [--profile NAME] [--report-dir dir]\n"
               "       engine_core --bake-impostor in.glb --out dir [--grid 8] [--size 2048] [--roughness 0.8]\n"
               "       engine_core --normalize-glb in.gltf out.glb [--length m] [--max-tris 150000] [--rotate-y deg]\n"
               "       engine_core --encode-texture in.jpg out.ktx2 [--srgb|--linear] [--max 2048] [--swizzle arm2orm]\n"
@@ -69,6 +69,7 @@ int main(int argc, char** argv) {
         else if (a == "--validation") validation = true;
         else if (a == "--fail-on-validation-error") failOnValidationError = true;
         else if (a == "--denoise") opt.denoise = true;
+        else if (a == "--export-depth") opt.exportDepth = true;
         else if (a == "--writer-threads") opt.writerThreads = std::stoi(next());
         else if (a == "--readback-slots") opt.readbackSlots = std::stoi(next());
         else if (a == "--png-level") opt.pngLevel = std::stoi(next());
@@ -77,6 +78,8 @@ int main(int argc, char** argv) {
         else if (a == "--fstop") opt.fStop = std::stof(next());
         else if (a == "--focal-dist") opt.focalDist = std::stof(next());
         else if (a == "--vram-limit") vramLimitGB = std::stod(next());
+        else if (a == "--max-tex-size") opt.maxTexSize = (uint32_t)std::stoul(next());
+        else if (a == "--profile") opt.profileName = next();
         else if (a == "--report-dir") opt.reportDir = next();
         else if (a == "--bake-impostor") bake.input = next();
         else if (a == "--bake-flipbook") {   // --bake-flipbook smoke|fire --out dir
@@ -163,7 +166,7 @@ int main(int argc, char** argv) {
         std::printf("[engine] scene: %dx%d @ %d fps, %d frames, %zu shots\n", scene.width, scene.height, scene.fps,
                     scene.totalFrames, scene.shots.size());
         VkCore vk;
-        vk.init(validation, device, deviceName);
+        vk.init(validation, device, deviceName, scene.rc.enabled && scene.rc.useHwRayQueryGi);
         {
             Renderer r(vk, scene, opt);
             r.renderAll();

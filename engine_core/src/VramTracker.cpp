@@ -121,7 +121,10 @@ void VramTracker::printSummary() const {
 
 void VramTracker::writeReport(const std::string& path, const std::string& deviceName,
                               const std::vector<std::string>& exts,
-                              uint64_t validationErrors, uint64_t validationWarnings) const {
+                              uint64_t validationErrors, uint64_t validationWarnings,
+                              const GpuCapabilities* caps,
+                              double avgFrameMs, double rcPassMs,
+                              const std::string& profileName) const {
     std::lock_guard<std::mutex> lk(mtx_);
     std::ofstream f(path);
     auto mb = [](uint64_t b) { return b / 1048576.0; };
@@ -148,5 +151,21 @@ void VramTracker::writeReport(const std::string& path, const std::string& device
     }
     f << "},\n  \"enabled_device_extensions\": [";
     for (size_t i = 0; i < exts.size(); ++i) f << (i ? ", " : "") << "\"" << exts[i] << "\"";
-    f << "]\n}\n";
+    f << "]";
+    if (!profileName.empty()) f << ",\n  \"profile\": \"" << profileName << "\"";
+    if (avgFrameMs > 0.0) f << ",\n  \"avg_frame_ms\": " << avgFrameMs;
+    if (rcPassMs > 0.0) f << ",\n  \"rc_pass_ms\": " << rcPassMs;
+    if (caps) {
+        f << ",\n  \"gpu_capabilities\": {"
+          << "\"device_type\": \"" << caps->deviceType << "\", "
+          << "\"api_version\": \"" << caps->apiMajor << "." << caps->apiMinor << "." << caps->apiPatch << "\", "
+          << "\"device_local_vram_mb\": " << mb(caps->deviceLocalVramBytes) << ", "
+          << "\"compute_queue_count\": " << caps->computeQueueCount << ", "
+          << "\"dedicated_compute_queue_family\": " << (int)caps->dedicatedComputeQueueFamily << ", "
+          << "\"supports_ray_tracing_pipeline\": " << (caps->supportsRayTracingPipeline ? "true" : "false") << ", "
+          << "\"supports_ray_query\": " << (caps->supportsRayQuery ? "true" : "false") << ", "
+          << "\"recommended_profile\": \"" << caps->recommendedProfile << "\""
+          << "}";
+    }
+    f << "\n}\n";
 }

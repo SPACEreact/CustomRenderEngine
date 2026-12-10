@@ -20,6 +20,10 @@ layout(set = 0, binding = 11) uniform sampler2D brdfLut;
 layout(set = 0, binding = 12) uniform sampler2D aoTex;         // blurred half-res GTAO
 layout(set = 0, binding = 13) uniform sampler2D volFogTex;     // blurred half-res volumetric god rays
 layout(set = 0, binding = 14) uniform sampler2D bgMatteTex;    // Phase 2: 2.5D far parallax sunset/mountain matte
+layout(set = 0, binding = 15) uniform sampler2D shadowDepthTex;      // raw D32 depth for 4K PCSS blocker search
+layout(set = 0, binding = 16) uniform sampler3D froxelIntegrated;    // 3D volumetric froxel scatter+transmittance
+layout(set = 0, binding = 17) uniform sampler2D cloudShadowTex;      // 256x256 volumetric cloud ground shadow
+layout(set = 0, binding = 18) uniform sampler2D volumetricCloudsTex; // half-res raymarched clouds (rgb=inscatter, a=trans)
 
 #include "ibl_common.glsl"
 
@@ -155,8 +159,66 @@ float specularAO(float NoV, float ao, float rough) {
     return clamp(pow(NoV + ao, exp2(-16.0 * rough - 1.0)) - 1.0 + ao, 0.0, 1.0);
 }
 
-// ---- 4-cascade shadow atlas (2x2 tiles), exact F.csmTexelWorld[c], 16-tap IGN-rotated Vogel disk PCF
+// ---- 4-cascade shadow atlas (2x2 tiles), exact F.csmTexelWorld[c], 16-tap IGN-rotated Vogel disk PCF or 4K PCSS
+float cascadeShadowPCSS(int c, vec3 wp, vec3 N, vec3 Lk, float rot) {
+    float tiles = F.csmParams.x;
+    float tileSize = F.csmParams.y;
+    vec2 atlas = vec2(textureSize(shadowMap, 0));
+    float texelWorld = F.csmTexelWorld[c];
+    float NoL = max(dot(N, Lk), 0.0);
+    float slopeOffset = 0.85 + 1.9 * (1.0 - NoL);
+    vec4 lp = F.csm[c] * vec4(wp + N * (texelWorld * slopeOffset), 1.0);
+    vec3 p = lp.xyz / lp.w;
+    vec2 uv = p.xy * 0.5 + 0.5;
+    if (any(lessThan(uv, vec2(0.0))) || any(greaterThan(uv, vec2(1.0))) || p.z > 1.0) return 1.0;
+
+    vec2 origin = vec2(float(c % int(tiles)), float(c / int(tiles))) * tileSize;
+    vec2 lo = (origin + 2.0) / atlas;
+    vec2 hi = (origin + tileSize - 2.0) / atlas;
+    vec2 base = (origin + uv * tileSize) / atlas;
+
+    float softness = max(F.csmParams.w, 0.25);
+    float depthBias = (0.00018 + 0.00045 * (1.0 - NoL)) * (1.0 + 0.35 * float(c));
+
+    // Step 1: 16-tap Vogel blocker search (finds contact distance to occluders)
+    float searchRadius = (mix(10.0, 5.0, float(c) / 3.0) * softness) / atlas.x;
+    const int SEARCH_TAPS = 16;
+    const float GOLDEN = 2.39996323;
+    float blockerSum = 0.0;
+    float blockerCnt = 0.0;
+    for (int i = 0; i < SEARCH_TAPS; ++i) {
+        float r = sqrt((float(i) + 0.5) / float(SEARCH_TAPS)) * searchRadius;
+        float theta = float(i) * GOLDEN + rot;
+        vec2 o = vec2(cos(theta), sin(theta)) * r;
+        float zOcc = textureLod(shadowDepthTex, clamp(base + o, lo, hi), 0.0).r;
+        if (zOcc < p.z - depthBias * 1.4) {
+            blockerSum += zOcc;
+            blockerCnt += 1.0;
+        }
+    }
+    if (blockerCnt < 0.5) return 1.0;
+
+    // Step 2: Penumbra estimation (hard contact shadows near base, soft penumbra with height/distance)
+    float avgBlocker = blockerSum / blockerCnt;
+    float blockerDist = max(p.z - avgBlocker, 0.0);
+    float lightWidth = mix(36.0, 18.0, float(c) / 3.0) * softness;
+    float penumbraTexels = clamp((blockerDist * lightWidth) / max(avgBlocker, 0.05) + 0.85, 0.85, 11.5);
+    float radius = penumbraTexels / atlas.x;
+
+    // Step 3: 24-tap IGN-rotated Vogel disk PCF filter
+    const int PCF_TAPS = 24;
+    float s = 0.0;
+    for (int i = 0; i < PCF_TAPS; ++i) {
+        float r = sqrt((float(i) + 0.5) / float(PCF_TAPS)) * radius;
+        float theta = float(i) * GOLDEN + rot + 0.7;
+        vec2 o = vec2(cos(theta), sin(theta)) * r;
+        s += texture(shadowMap, vec3(clamp(base + o, lo, hi), p.z - depthBias));
+    }
+    return s / float(PCF_TAPS);
+}
+
 float cascadeShadow(int c, vec3 wp, vec3 N, vec3 Lk, float rot) {
+    if (F.rcVolMin.w > 0.5) return cascadeShadowPCSS(c, wp, N, Lk, rot);
     float tiles = F.csmParams.x;
     float tileSize = F.csmParams.y;
     vec2 atlas = vec2(textureSize(shadowMap, 0));
@@ -189,6 +251,21 @@ float cascadeShadow(int c, vec3 wp, vec3 N, vec3 Lk, float rot) {
         s += texture(shadowMap, vec3(clamp(base + o, lo, hi), p.z - depthBias));
     }
     return s / float(TAPS);
+}
+
+float sampleCloudShadow(vec3 wp, vec3 Lk) {
+    if (F.cloudParamsA.x < 0.5) return 1.0;
+    float alt = max(F.cloudParamsA.z - wp.y, 0.0);
+    vec2 projXZ = wp.xz + Lk.xz / max(Lk.y, 0.14) * alt * 0.12;
+    vec2 cuv = clamp((projXZ - vec2(0.0, -25.0)) / 320.0 + 0.5, vec2(0.01), vec2(0.99));
+    return mix(1.0, textureLod(cloudShadowTex, cuv, 0.0).r, clamp(F.cloudParamsB.w, 0.0, 1.0));
+}
+
+vec4 sampleFroxel(vec2 uv, float dist) {
+    float nearZ = max(F.froxelParams.w, 0.5);
+    float maxDist = max(F.froxelParams.y, 40.0);
+    float w = log(clamp(dist, nearZ, maxDist) / nearZ) / log(maxDist / nearZ);
+    return textureLod(froxelIntegrated, vec3(clamp(uv, vec2(0.001), vec2(0.999)), clamp(w, 0.001, 0.999)), 0.0);
 }
 
 float shadow4(vec3 wp, vec3 N, vec3 Lk) {
@@ -318,6 +395,10 @@ void main() {
         } else {
             sky = environment(rd, true);
         }
+        if (F.cloudParamsA.x > 0.5 && !(rd.y < 0.0 && ro.y > 0.0 && F.oceanParams.y > 0.5)) {
+            vec4 cld = textureLod(volumetricCloudsTex, clamp(uv, vec2(0.001), vec2(0.999)), 0.0);
+            sky = sky * clamp(cld.a, 0.0, 1.0) + cld.rgb;
+        }
         if (F.bgMatteParamsA.x > 0.5 && !(rd.y < 0.0 && ro.y > 0.0 && F.oceanParams.y > 0.5)) {
             // Phase 2: 2.5D curved far parallax dome backdrop blending cleanly with HDRI & Tsushima height fog
             vec3 domeDir = normalize(rd + vec3(ro.x, 0.0, ro.z) * (1.0 / 420.0));
@@ -344,7 +425,12 @@ void main() {
         } else {
             sky = applyFog(sky, ro, rd, skyDist);
         }
-        sky += sampleVolFog(uv, skyDist);
+        if (F.froxelParams.x > 0.5) {
+            vec4 frx = sampleFroxel(uv, skyDist);
+            sky = sky * mix(1.0, clamp(frx.a, 0.0, 1.0), 0.45) + frx.rgb;
+        } else {
+            sky += sampleVolFog(uv, skyDist);
+        }
         sky += lightHalos(ro, rd, 2500.0);
         imageStore(outHDR, px, vec4(max(sky, vec3(0.0)), 1.0));
         return;
@@ -371,7 +457,7 @@ void main() {
     vec3 Lk = rim ? Lr : L;
     vec3 keyRad = rim ? rimRad : sunRad;
 
-    float sh = shadow4(wp, N, Lk);
+    float sh = shadow4(wp, N, Lk) * sampleCloudShadow(wp, Lk);
     float dist = length(wp - ro);
     vec3 col = vec3(0.0);
     vec3 flashCol = vec3(0.75, 0.82, 1.0) * flash * 1.15;
@@ -554,13 +640,14 @@ void main() {
             }
         }
 
-        // Backlit translucent Subsurface Scattering (canvas sails & Tsushima crimson maple / pampas foliage!)
+        // Backlit translucent Subsurface Scattering (canvas awnings, sails & foliage)
         if (subsurface > 0.01) {
             bool isTsushima = F.tsushimaStyle.x > 0.5;
-            float sssBoost = isTsushima ? 1.60 : 1.0;
+            float sssBoost = isTsushima ? 1.60 : mix(1.0, 1.48, smoothstep(0.35, 0.80, subsurface));
             float backSun = pow(clamp(dot(V, -L), 0.0, 1.0), 3.0) * 0.65 + 0.35 * max(dot(-N, L), 0.0);
-            vec3 sssTint = isTsushima ? (albedo * vec3(1.26, 0.94, 0.68)) : (albedo * vec3(1.15, 0.98, 0.78));
-            col += sssTint * sunRad * (backSun * subsurface * 0.32 * sssBoost * mix(isTsushima ? 0.25 : 0.0, 1.0, shSun));
+            float wrapTop = isTsushima ? 0.0 : (0.18 * max(dot(N, L) * 0.5 + 0.5, 0.0) * smoothstep(0.35, 0.85, subsurface));
+            vec3 sssTint = isTsushima ? (albedo * vec3(1.26, 0.94, 0.68)) : (albedo * vec3(1.32, 0.96, 0.64));
+            col += sssTint * sunRad * ((backSun * 0.34 + wrapTop) * subsurface * sssBoost * mix(isTsushima ? 0.25 : 0.12, 1.0, shSun));
             if (rim) {
                 float backRim = pow(clamp(dot(V, -Lr), 0.0, 1.0), 3.0) * 0.85 + 0.35 * max(dot(-N, Lr), 0.0);
                 col += sssTint * rimRad * (backRim * subsurface * 0.28 * sssBoost * mix(0.45, 1.0, sh));
@@ -615,6 +702,14 @@ void main() {
             float rimClothBoost = mix(0.32, 0.78, darkCloth);
             vec3 rimGlow = min(keyRad, vec3(6.5)) * vec3(1.22, 0.78, 0.30) * (0.28 + 0.44 * sh);
             col += rimGlow * (rimF * rimBack * rimUp * rimClothBoost) * mix(vec3(0.65), albedo + vec3(0.55), 0.45);
+        } else if (isChar) {
+            // Crisp warm golden Fresnel rim along the sunlit edge (default cinematic character shading)
+            float albLuma = dot(albedo, vec3(0.2126, 0.7152, 0.0722));
+            float rimF = pow(clamp(1.0 - NoV, 0.0, 1.0), 2.85);
+            float sunFacing = smoothstep(-0.22, 0.52, dot(N, L));
+            float rimVis = mix(0.18, 1.0, shSun);
+            vec3 goldRim = min(sunRad, vec3(8.5)) * vec3(1.28, 0.84, 0.34) * (0.34 * rimVis);
+            col += goldRim * (rimF * sunFacing) * mix(vec3(0.65), albedo + vec3(0.45), clamp(albLuma * 1.4, 0.25, 0.85));
         }
         vec3 iblDiff = kD * albedo * irr * diffAO;
         vec3 iblSpec = (prefSpec * FssEss + irr * Fms * Ems) * specAO;
@@ -630,7 +725,12 @@ void main() {
     }
 
     col = applyFog(col, ro, rd, dist);
-    col += sampleVolFog(uv, dist);
+    if (F.froxelParams.x > 0.5) {
+        vec4 frx = sampleFroxel(uv, dist);
+        col = col * mix(1.0, clamp(frx.a, 0.0, 1.0), 0.35) + frx.rgb;
+    } else {
+        col += sampleVolFog(uv, dist);
+    }
     col += lightHalos(ro, rd, dist);
     imageStore(outHDR, px, vec4(max(col, vec3(0.0)), 1.0));
 }

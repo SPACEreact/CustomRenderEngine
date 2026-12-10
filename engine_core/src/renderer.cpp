@@ -34,8 +34,10 @@ struct GfxMaterialPC {
     glm::vec4 tint;       // rgb = albedo tint, w = windSway (Tsushima Module 1 canopy wind sway)
     glm::vec4 emissive;   // rgb = emissive radiance, w = >0.5 faceSlot+1 | <-0.5 charShading | 0 standard PBR
     glm::vec4 pbrParams;  // x = roughnessScale, y = metallicScale, z = normalStrength, w = subsurface [0..1]
+    glm::vec4 pomParams;  // x = pomScale, y = minLayers, z = maxLayers, w = reserved
+    glm::vec4 procParams; // x = procId (0..3), y = scale, z = weathering, w = strength
 };
-static_assert(sizeof(GfxMaterialPC) == 48, "GfxMaterialPC must be 48 bytes");
+static_assert(sizeof(GfxMaterialPC) == 80, "GfxMaterialPC must be 80 bytes");
 
 struct FrameUBO {
     glm::mat4 viewProj, prevViewProj, invViewProj, lightViewProj;
@@ -87,6 +89,12 @@ struct FrameUBO {
     glm::vec4 coastalAbsorption;   // rgb = Pope-Fry/Morel RGB absorption (m^-1), w = clarity
     glm::vec4 coastalScatter;      // rgb = shallow aquamarine-emerald scatter color, w = shoreSign (+1/-1)
     glm::vec4 coastalSeabed;       // rgb = sandy/rocky seabed base albedo, w = waveAmplitude
+    glm::vec4 rcParamsA;           // x = rcEnabled, y = rcStrength, z = cascades, w = bounceFeedback
+    glm::vec4 rcVolMin;            // xyz = world volume min, w = pcssEnabled (0/1)
+    glm::vec4 rcVolMax;            // xyz = world volume max, w = paintMode (0=off, 1=gouache, 2=impasto)
+    glm::vec4 froxelParams;        // x = froxelEnabled, y = maxDist (m), z = gridZ, w = nearPlane (m)
+    glm::vec4 cloudParamsA;        // x = cloudsEnabled, y = coverage, z = baseAlt, w = topAlt
+    glm::vec4 cloudParamsB;        // x = steps, y = density, z = silverLining, w = shadowStrength
 };
 
 struct InstanceGPU {
@@ -202,9 +210,13 @@ Renderer::~Renderer() {
     vk.freeCommandBuffer(simCb);
     for (ComputePass* p : {&gtao, &gtaoBlur, &volFog, &volumetricGodrays, &volFogBlur, &lighting, &volume, &ssgiPass,
                            &ssgiBlendPass, &ssrWater, &ssrBlend, &shockwavePass, &mbTile, &mbGather, &accumPass,
-                           &postTsushima, &bloomDown, &bloomBlur, &halationPass, &autoExposure, &composite,
-                           &oceanSpectrum, &oceanFFT, &oceanFinalize, &coastalShallow, &debris, &sparkSim})
+                           &postTsushima, &stylizedPaint, &bloomDown, &bloomBlur, &halationPass, &autoExposure,
+                           &composite, &oceanSpectrum, &oceanFFT, &oceanFinalize, &coastalShallow, &debris,
+                           &sparkSim})
         p->destroy(vk);
+    volClouds.destroy(vk);
+    froxels.destroy(vk);
+    rc.destroy(vk);
     clusterCull.destroy(vk);
     for (VkPipeline p : {gbufferPipe, facePipe, oceanPipe, shadowPipe, shadowAlphaPipe, sparkPipe, impostorPipe,
                          impostorShadowPipe, meshletPipe})
@@ -218,6 +230,9 @@ Renderer::~Renderer() {
     smoke.destroy(vk);
     grass.destroy(vk);
     foliage.destroy(vk);
+    gsplat.destroy(vk);
+    char25d.destroy(vk);
+    pyChar2d.destroy(vk);
     destruction.destroy(vk);
     for (auto& h : heroes) {
         MeshletManager::destroy(vk, h.gpu);
@@ -244,7 +259,7 @@ Renderer::~Renderer() {
         vk.destroyImage(*i);
     for (auto& b : bloomMip) vk.destroyImage(b);
     for (Buffer* b : {&ubo, &instances, &exposureBuf, &particles, &microParticles, &microSplashBuf, &sparkBuf,
-                      &shockwaveBuf, &hdrReadback, &oceanH0, &oceanH0B, &oceanFields, &oceanReadback})
+                      &shockwaveBuf, &hdrReadback, &depthReadback, &oceanH0, &oceanH0B, &oceanFields, &oceanReadback})
         vk.destroyBuffer(*b);
     for (VkSampler s : {linearRepeat, linearClamp, nearestClamp, shadowSampler}) vkDestroySampler(vk.device, s, nullptr);
 }
@@ -260,7 +275,13 @@ void Renderer::createTargets() {
     gNormal = vk.createImage(full, FMT_HDR, rt);
     gEmissive = vk.createImage(full, FMT_HDR, rt);
     gMotion = vk.createImage(full, FMT_HDR, rt);
-    gDepth = vk.createImage(full, VK_FORMAT_D32_SFLOAT, VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT);
+    gDepth = vk.createImage(full, VK_FORMAT_D32_SFLOAT,
+                            VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
+                                VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
+    if (opt.exportDepth) {
+        depthReadback = vk.createBuffer((VkDeviceSize)W * H * sizeof(float), VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                                        BufferMem::HostReadback, "buffers");
+    }
     uint32_t sm = (uint32_t)scene.shadowMapSize;
     shadowMap = vk.createImage({sm, sm, 1}, VK_FORMAT_D32_SFLOAT,
                                VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT);
@@ -427,7 +448,7 @@ Image& Renderer::texture(const std::string& path, bool srgb, Image& fallback) {
     fs::path p = fs::path(path).is_absolute() ? fs::path(path) : fs::path(opt.root) / path;
     if (p.extension() == ".ktx2") {   // BC7 KTX2 (colour space comes from the file's vkFormat)
         try {
-            return textures[key] = uploadKtx2(vk, p.string(), "material_textures");
+            return textures[key] = uploadKtx2(vk, p.string(), "material_textures", opt.maxTexSize);
         } catch (const std::exception& e) {
             std::fprintf(stderr, "[engine] warning: %s, using default\n", e.what());
             return fallback;
@@ -702,7 +723,7 @@ void Renderer::loadBgMatte() {
                                                                 : fs::path(opt.root) / scene.bgMatte.path;
         if (p.extension() == ".ktx2") {
             try {
-                bgMatteTex = uploadKtx2(vk, p.string(), "material_textures");
+                bgMatteTex = uploadKtx2(vk, p.string(), "material_textures", opt.maxTexSize);
                 bgMatteLoaded = true;
                 std::printf("[engine] bg_matte: %s (%ux%u, ktx2)\n", p.string().c_str(), bgMatteTex.extent.width,
                             bgMatteTex.extent.height);
@@ -989,16 +1010,66 @@ void Renderer::createPipelines() {
     volFogBlur.addSet(vk, {{UB, 0, 0, {}, ubo.buffer}, {CIS, volFogA.view, linearClamp}, {SI, volFogB.view}});
     volFogBlur.addSet(vk, {{UB, 0, 0, {}, ubo.buffer}, {CIS, volFogB.view, linearClamp}, {SI, volFogA.view}});
 
-    // Deferred PBR lighting (IBL cleanly in SHADER_READ_ONLY_OPTIMAL + blurred GTAO, volFog, & 2.5D bgMatteTex)
+    // Volumetric Clouds (SunshineClouds2), 3D Froxel Volumetric Grid, and Radiance Cascades GI
+    {
+        VolumetricClouds::InitInfo vci{};
+        vci.desc = &scene.clouds;
+        vci.width = W;
+        vci.height = H;
+        vci.uboBuffer = ubo.buffer;
+        vci.gDepthView = gDepth.view;
+        vci.nearestClamp = nearestClamp;
+        vci.linearClamp = linearClamp;
+        vci.linearRepeat = linearRepeat;
+        vci.shaderDir = opt.shaderDir;
+        volClouds.init(vk, vci);
+
+        FroxelFog::InitInfo fxi{};
+        fxi.desc = &scene.froxel;
+        fxi.uboBuffer = ubo.buffer;
+        fxi.shadowView = shadowMap.view;
+        fxi.shadowSampler = shadowSampler;
+        fxi.cloudShadowView = volClouds.shadowView();
+        fxi.linearClamp = linearClamp;
+        fxi.shaderDir = opt.shaderDir;
+        froxels.init(vk, fxi);
+
+        RadianceCascades::InitInfo rci{};
+        rci.desc = &scene.rc;
+        rci.width = W;
+        rci.height = H;
+        rci.uboBuffer = ubo.buffer;
+        rci.gAlbedoView = gAlbedo.view;
+        rci.gNormalView = gNormal.view;
+        rci.gEmissiveView = gEmissive.view;
+        rci.gDepthView = gDepth.view;
+        rci.aoView = aoRaw.view;
+        rci.hdrView = hdrA.view;
+        rci.shadowView = shadowMap.view;
+        rci.shadowSampler = shadowSampler;
+        rci.terrainView = terrainMap.view;
+        rci.cloudShadowView = volClouds.shadowView();
+        rci.envIrradView = ibl.irradiance.img.view;
+        rci.cubeSampler = ibl.cubeSampler;
+        rci.linearClamp = linearClamp;
+        rci.nearestClamp = nearestClamp;
+        rci.terrainParams = terrainParams;
+        rci.shaderDir = opt.shaderDir;
+        rc.init(vk, rci);
+    }
+
+    // Deferred PBR lighting (IBL cleanly in SHADER_READ_ONLY_OPTIMAL + blurred GTAO, volFog/Froxels, 4K PCSS, Clouds)
     lighting.create(vk, d + "lighting.comp.spv",
-                    {UB, CIS, CIS, CIS, CIS, CIS, CIS, SI, CIS, CIS, CIS, CIS, CIS, CIS, CIS});
+                    {UB, CIS, CIS, CIS, CIS, CIS, CIS, SI, CIS, CIS, CIS, CIS, CIS, CIS, CIS, CIS, CIS, CIS, CIS});
     lighting.addSet(vk, {{UB, 0, 0, {}, ubo.buffer}, {CIS, gAlbedo.view, nearestClamp}, {CIS, gNormal.view, nearestClamp},
                          {CIS, gEmissive.view, nearestClamp}, {CIS, gMotion.view, nearestClamp},
                          {CIS, gDepth.view, nearestClamp}, {CIS, shadowMap.view, shadowSampler}, {SI, hdrA.view},
                          {CIS, ibl.hdri.view, ibl.hdriSampler, RO}, {CIS, ibl.irradiance.img.view, ibl.cubeSampler, RO},
                          {CIS, ibl.prefiltered.img.view, ibl.cubeSampler, RO}, {CIS, ibl.brdfLut.view, ibl.lutSampler, RO},
                          {CIS, aoRaw.view, linearClamp}, {CIS, volFogA.view, linearClamp},
-                         {CIS, bgMatteTex.view, linearClamp, RO}});
+                         {CIS, bgMatteTex.view, linearClamp, RO}, {CIS, shadowMap.view, nearestClamp},
+                         {CIS, froxels.integratedView(), linearClamp}, {CIS, volClouds.shadowView(), linearClamp},
+                         {CIS, volClouds.colorView(), linearClamp}});
     volume.create(vk, d + "volume.comp.spv", {UB, CIS, CIS, SI, CIS, CIS});
     volume.addSet(vk, {{UB, 0, 0, {}, ubo.buffer}, {CIS, volumeDummy.view, linearClamp, RO},
                        {CIS, gDepth.view, nearestClamp}, {SI, hdrA.view},
@@ -1037,6 +1108,10 @@ void Renderer::createPipelines() {
     postTsushima.create(vk, d + "post_tsushima.comp.spv", {UB, CIS, CIS, CIS, SI});
     postTsushima.addSet(vk, {{UB, 0, 0, {}, ubo.buffer}, {CIS, hdrB.view, nearestClamp}, {CIS, gDepth.view, nearestClamp},
                              {CIS, gNormal.view, nearestClamp}, {SI, hdrA.view}});
+    // SeloSlav Stylized Paint Post-Process (subtle_gouache / impasto_oil toggle on isFinal, +0 MB VRAM)
+    stylizedPaint.create(vk, d + "stylized_paint.comp.spv", {UB, CIS, CIS, CIS, SI});
+    stylizedPaint.addSet(vk, {{UB, 0, 0, {}, ubo.buffer}, {CIS, hdrB.view, nearestClamp},
+                              {CIS, gDepth.view, nearestClamp}, {CIS, gNormal.view, nearestClamp}, {SI, hdrA.view}});
     // 13-tap Karis anti-firefly bloom down chain + 9-tap tent up chain (with anamorphic horizontal stretch)
     bloomDown.create(vk, d + "kawase_down.comp.spv", {UB, CIS, SI}, 16);
     for (int i = 0; i < BLOOM_LEVELS; ++i)
@@ -1188,9 +1263,82 @@ void Renderer::createPipelines() {
         fi.shadowSampler = shadowSampler;
         fi.irradianceView = ibl.irradiance.img.view;
         fi.cubeSampler = ibl.cubeSampler;
+        fi.gDepthView = gDepth.view;
+        fi.gNormalView = gNormal.view;
+        fi.froxelView = froxels.integratedView();
+        fi.nearestClamp = nearestClamp;
         fi.terrainParams = terrainParams;
         fi.shaderDir = opt.shaderDir;
         foliage.init(vk, fi);
+
+        if (scene.gaussianSplat.enabled) {
+            GaussianSplatDesc gsDesc = scene.gaussianSplat;
+            if (opt.profileName == "local_4gb") {
+                gsDesc.maxSplats = std::min(gsDesc.maxSplats, 350000);
+                gsDesc.maxShDegree = std::min(gsDesc.maxShDegree, 1);
+            } else if (opt.profileName == "local_overdrive") {
+                gsDesc.maxSplats = std::min(gsDesc.maxSplats, 750000);
+                gsDesc.maxShDegree = std::min(gsDesc.maxShDegree, 1);
+            }
+            GaussianSplatRenderer::InitInfo gsi{};
+            gsi.desc = &gsDesc;
+            gsi.root = opt.root;
+            gsi.shaderDir = opt.shaderDir;
+            gsi.hdrFormat = hdrA.format;
+            gsi.depthFormat = gDepth.format;
+            gsi.frameLayout = frameLayout;
+            gsi.frameSet = frameSet;
+            gsi.uboBuffer = ubo.buffer;
+            gsi.froxelView = froxels.integratedView();
+            gsi.linearClamp = linearClamp;
+            gsplat.init(vk, gsi);
+        }
+        if (scene.character25d.enabled) {
+            Character25DRenderer::InitInfo c25{};
+            c25.desc = &scene.character25d;
+            c25.root = opt.root;
+            c25.shaderDir = opt.shaderDir;
+            c25.maxTexSize = std::min(opt.maxTexSize, 2048u);
+            c25.gbufferFormats = gFormats;
+            c25.hdrFormat = hdrA.format;
+            c25.depthFormat = gDepth.format;
+            c25.frameLayout = frameLayout;
+            c25.frameSet = frameSet;
+            c25.shadowView = shadowMap.view;
+            c25.shadowSampler = shadowSampler;
+            c25.froxelView = froxels.integratedView();
+            c25.volFogView = volFogA.view;
+            c25.iblIrradView = ibl.irradiance.img.view;
+            c25.iblCubeSampler = ibl.cubeSampler;
+            c25.linearClamp = linearClamp;
+            char25d.init(vk, c25);
+        }
+        bool anyPyChar2d = scene.pyChar2d.enabled;
+        for (const auto& sh : scene.shots) {
+            if (sh.pyChar2dOverride.enabled) anyPyChar2d = true;
+        }
+        if (anyPyChar2d) {
+            PyChar2DRenderer::InitInfo p2d{};
+            p2d.scene = &scene;
+            p2d.root = opt.root;
+            p2d.shaderDir = opt.shaderDir;
+            p2d.maxTexSize = std::min(opt.maxTexSize, 2048u);
+            p2d.gbufferFormats = gFormats;
+            p2d.hdrFormat = hdrA.format;
+            p2d.depthFormat = gDepth.format;
+            p2d.frameLayout = frameLayout;
+            p2d.frameSet = frameSet;
+            p2d.shadowView = shadowMap.view;
+            p2d.shadowSampler = shadowSampler;
+            p2d.froxelView = froxels.integratedView();
+            p2d.volFogView = volFogA.view;
+            p2d.iblIrradView = ibl.irradiance.img.view;
+            p2d.iblCubeSampler = ibl.cubeSampler;
+            p2d.gDepthView = gDepth.view;
+            p2d.linearClamp = linearClamp;
+            p2d.nearestClamp = nearestClamp;
+            pyChar2d.init(vk, p2d);
+        }
     }
 }
 
@@ -1263,9 +1411,12 @@ void Renderer::writeReports() {
     fs::path dir = opt.reportDir.empty() ? fs::path(opt.outDir).parent_path() : fs::path(opt.reportDir);
     fs::create_directories(dir);
     VramTracker::get().printSummary();
+    const double avgMs = totalFrameSamples ? (totalFrameMs / (double)totalFrameSamples) : 0.0;
+    const double rcMs = rc.readLastPassMs(vk);
     VramTracker::get().writeReport((dir / "vram_report.json").string(), vk.props.deviceName, vk.enabledExtensions,
                                    vk.validationErrors.load(std::memory_order_relaxed),
-                                   vk.validationWarnings.load(std::memory_order_relaxed));
+                                   vk.validationWarnings.load(std::memory_order_relaxed),
+                                   &vk.caps, avgMs, rcMs, opt.profileName);
     destruction.writeStats(dir.string());
     if (heroes.empty() && impostors.empty()) return;
     std::ofstream f(dir / "cull_stats.json");
@@ -1671,8 +1822,8 @@ void Renderer::initMicroAndSparks(const ShotDesc& shot, uint32_t offset) {
 }
 
 void Renderer::stepGpuParticles(const ShotDesc& shot, float tSim, float dtSim, const glm::vec3& camPos,
-                                const glm::vec3& camFwd) {
-    if (microDebrisCount == 0 && sparkCount == 0 && !foliage.enabled()) return;
+                                const glm::vec3& camFwd, bool stepFoliage) {
+    if (microDebrisCount == 0 && sparkCount == 0 && (!foliage.enabled() || !stepFoliage)) return;
     vk.beginCommandBuffer(simCb);
     if (microDebrisCount > 0) {
         struct {
@@ -1697,9 +1848,9 @@ void Renderer::stepGpuParticles(const ShotDesc& shot, float tSim, float dtSim, c
         vkCmdPushConstants(simCb, sparkSim.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(spc), &spc);
         vkCmdDispatch(simCb, groups(sparkCount, 64), 1, 1);
     }
-    if (foliage.enabled()) {
+    if (foliage.enabled() && stepFoliage) {
         glm::vec3 fCam = (glm::dot(camPos, camPos) < 1e10f) ? camPos : evalCamera(shot, 0.f).pos;
-        foliage.step(simCb, tSim, dtSim, fCam, camFwd);
+        foliage.step(simCb, tSim, dtSim, fCam, camFwd, false);
     }
     VkCore::memoryBarrier(simCb, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_WRITE_BIT,
                           VK_PIPELINE_STAGE_2_HOST_BIT | VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT,
@@ -1734,6 +1885,60 @@ void Renderer::stepGpuParticles(const ShotDesc& shot, float tSim, float dtSim, c
         }
         ms->count = 0u;
     }
+}
+
+void Renderer::updateRcProxies(const ShotDesc& shot, const std::vector<DrawRuntime>& draws, float tSim) {
+    if (!rc.enabled()) return;
+    std::vector<RcProxyGPU> proxies;
+    proxies.reserve(256);
+    const auto* inst = (const InstanceGPU*)instances.mapped;
+
+    auto pushBox = [&](const glm::vec3& bminL, const glm::vec3& bmaxL, const glm::mat4& M,
+                       const std::string& matName, const glm::vec3& tintMul) {
+        if (proxies.size() >= 256u) return;
+        glm::vec3 c = 0.5f * (bminL + bmaxL);
+        glm::vec3 h = 0.5f * (bmaxL - bminL);
+        glm::vec3 wc = glm::vec3(M * glm::vec4(c, 1.f));
+        glm::vec3 wh = glm::abs(glm::vec3(M[0])) * h.x + glm::abs(glm::vec3(M[1])) * h.y + glm::abs(glm::vec3(M[2])) * h.z;
+        glm::vec3 alb(0.45f), emi(0.f);
+        auto mi = scene.materials.find(matName);
+        if (mi != scene.materials.end()) {
+            alb = mi->second.tint * tintMul;
+            emi = mi->second.emissive;
+        }
+        RcProxyGPU pr{};
+        pr.bminKind = glm::vec4(wc - wh, 0.f);
+        pr.bmaxRad = glm::vec4(wc + wh, 0.f);
+        pr.albedoOcc = glm::vec4(alb, 1.f);
+        pr.emissiveVal = glm::vec4(emi, 0.f);
+        proxies.push_back(pr);
+    };
+
+    for (const auto& r : draws) {
+        if (tSim < r.desc->visibleFrom || tSim >= r.desc->visibleUntil) continue;
+        auto meshIt = meshes.find(r.desc->mesh);
+        if (meshIt == meshes.end()) continue;
+        const GpuMesh& m = meshIt->second;
+        for (size_t i = 0; i < r.base.size() && proxies.size() < 256u; ++i) {
+            pushBox(m.bmin, m.bmax, inst[r.firstInstance + i].model, r.desc->material, glm::vec3(1.f));
+        }
+    }
+    for (const auto& h : heroes) {
+        glm::vec3 bminL, bmaxL;
+        if (h.meshlet) {
+            glm::vec3 sc = glm::vec3(h.gpu.cpu.sphere);
+            float sr = std::max(h.gpu.cpu.sphere.w, 0.5f);
+            bminL = sc - glm::vec3(sr);
+            bmaxL = sc + glm::vec3(sr);
+        } else {
+            bminL = h.plain.bmin;
+            bmaxL = h.plain.bmax;
+        }
+        for (uint32_t i = 0; i < h.instanceCount && proxies.size() < 256u; ++i) {
+            pushBox(bminL, bmaxL, inst[h.instanceBase + i].model, h.desc->material, h.desc->tint);
+        }
+    }
+    rc.updateProxies(scene, shot, {}, proxies);
 }
 
 void Renderer::stepCoastalShallow(VkCommandBuffer cb, const ShotDesc& shot, float simTime, float dtSim, bool isInit) {
@@ -2131,7 +2336,7 @@ void Renderer::renderAll() {
 
 void Renderer::stepSim(const ShotDesc& shot, int frame, std::vector<DrawRuntime>& draws, uint32_t debrisOffset,
                        float tSim, float dtSim, float tOcean, bool firstStep, bool recordStats, bool updateOcean,
-                       const glm::vec3& camPos, const glm::vec3& camFwd) {
+                       const glm::vec3& camPos, const glm::vec3& camFwd, bool stepFoliage) {
     if (shot.ocean.enabled && updateOcean) dispatchOcean(shot, tOcean, dtSim);
     if (firstStep && shot.simPrewarm <= 0.f) {
         for (auto& r : draws) r.prev = r.base;
@@ -2170,7 +2375,7 @@ void Renderer::stepSim(const ShotDesc& shot, int frame, std::vector<DrawRuntime>
             std::printf("[debris] t=%.2f active=%d air=%d water=%d meanY=%.2f\n", tSim, n, air, waterCnt, n ? ym / n : 0.0);
         }
     }
-    stepGpuParticles(shot, tSim, dtSim, camPos, camFwd);
+    stepGpuParticles(shot, tSim, dtSim, camPos, camFwd, stepFoliage);
     stepCameraSpring(shot, tSim, dtSim, camPos);
 }
 
@@ -2363,6 +2568,7 @@ void Renderer::renderFrame(const ShotDesc& shot, int frame, std::vector<DrawRunt
     }
 
     // ---------------------------------------------------------------- output frame: 1x legacy OR Nx shutter accumulation
+    auto tFrameStart = std::chrono::steady_clock::now();
     for (int s = 0; s < N; ++s) {
         const bool isFinal = (s == N - 1);
         float tCam = frameStartCam;
@@ -2389,7 +2595,7 @@ void Renderer::renderFrame(const ShotDesc& shot, int frame, std::vector<DrawRunt
         CameraState cam = evalCamSafe(tCam);
         glm::vec3 fwd = glm::normalize(cam.target - cam.pos);
         stepSim(shot, frame, draws, debrisOffset, tSim, dtSim, tOcean, first && s == 0, /*recordStats=*/isFinal,
-                /*updateOcean=*/false, cam.pos, fwd);
+                /*updateOcean=*/false, cam.pos, fwd, /*stepFoliage=*/false);
         applyCameraRig(shot, cam, tOcean);
         fwd = glm::normalize(cam.target - cam.pos);
 
@@ -2561,6 +2767,17 @@ void Renderer::renderFrame(const ShotDesc& shot, int frame, std::vector<DrawRunt
                                      scene.bgMatte.pitchMin, scene.bgMatte.pitchMax);
         u.bgMatteParamsB = glm::vec4(scene.bgMatte.intensity, scene.bgMatte.fogBlend,
                                      scene.bgMatte.yawSpan, 0.f);
+        u.rcParamsA = glm::vec4(rc.enabled() ? 1.f : 0.f, scene.rc.strength, (float)scene.rc.cascades,
+                                scene.rc.bounceFeedback);
+        u.rcVolMin = glm::vec4(scene.rc.volumeMin, scene.pcss ? 1.f : 0.f);
+        u.rcVolMax = glm::vec4(scene.rc.volumeMax, (float)scene.paintMode);
+        u.froxelParams = glm::vec4(froxels.enabled() ? 1.f : 0.f, scene.froxel.maxDist,
+                                   (float)froxels.gridDim().z, 0.5f);
+        u.cloudParamsA = glm::vec4(volClouds.enabled() ? 1.f : 0.f, scene.clouds.coverage, scene.clouds.baseAlt,
+                                   scene.clouds.topAlt);
+        u.cloudParamsB = glm::vec4((float)scene.clouds.steps, scene.clouds.density, scene.clouds.silverLining,
+                                   scene.clouds.shadowStrength);
+        if (rc.enabled() && s == 0) updateRcProxies(shot, draws, tSim);
         if (shot.ocean.enabled && shot.ocean.coastalShoreline && anyCoastal) {
             glm::vec2 cSpan = glm::max(shot.ocean.coastSpan, glm::vec2(16.f));
             glm::vec2 cMin = shot.ocean.coastCenter - cSpan * 0.5f;
@@ -2686,6 +2903,10 @@ void Renderer::renderFrame(const ShotDesc& shot, int frame, std::vector<DrawRunt
                 }
             }
         }
+        const PyChar2DDesc* py2dOv = shot.pyChar2dOverride.overridePresent ? &shot.pyChar2dOverride : nullptr;
+        if (pyChar2d.enabled()) {
+            pyChar2d.updateFrame(py2dOv, tSim, std::max(0.f, tSim - dtSim), cam.pos, vcacheSlot);
+        }
         VkCommandBuffer cb = outSlot ? outSlot->cb : simCb;
         VkFence fence = outSlot ? outSlot->fence : simFence;
         vk.beginCommandBuffer(cb);
@@ -2738,10 +2959,15 @@ void Renderer::renderFrame(const ShotDesc& shot, int frame, std::vector<DrawRunt
                     pc.emissive = glm::vec4(mi->second.emissive, matTag);
                     pc.pbrParams = glm::vec4(mi->second.roughnessScale, mi->second.metallicScale,
                                              mi->second.normalStrength, mi->second.subsurface);
+                    pc.pomParams = glm::vec4(mi->second.pomScale, 8.f, 20.f, 0.f);
+                    pc.procParams = glm::vec4((float)mi->second.proceduralMaterial, mi->second.procScale,
+                                              mi->second.procWeathering, mi->second.procStrength);
                 } else {
                     pc.tint = glm::vec4(tintMul, 0.f);
                     pc.emissive = glm::vec4(0.f);
                     pc.pbrParams = glm::vec4(0.784f, 0.f, 1.f, 0.f);
+                    pc.pomParams = glm::vec4(0.f, 8.f, 16.f, 0.f);
+                    pc.procParams = glm::vec4(0.f, 1.f, 0.5f, 1.f);
                 }
                 return pc;
             };
@@ -2750,6 +2976,8 @@ void Renderer::renderFrame(const ShotDesc& shot, int frame, std::vector<DrawRunt
                 pc.tint = glm::vec4(1.f, 1.f, 1.f, 0.f);
                 pc.emissive = glm::vec4(0.f);
                 pc.pbrParams = glm::vec4(0.784f, 0.f, 1.f, 0.f);
+                pc.pomParams = glm::vec4(0.f, 8.f, 16.f, 0.f);
+                pc.procParams = glm::vec4(0.f, 1.f, 0.5f, 1.f);
                 vkCmdPushConstants(cb, gfxLayout, gfxPcStages, 0, sizeof(GfxMaterialPC), &pc);
             };
             auto bindMaterial = [&](const std::string& material) {
@@ -2901,6 +3129,17 @@ void Renderer::renderFrame(const ShotDesc& shot, int frame, std::vector<DrawRunt
             if (!shadowPass && grass.enabled()) {
                 grass.draw(cb, tOcean, std::max(0.f, tOcean - dtSim));
             }
+            // Dedicated 360° turnable 2.5D character: CSM shadow caster + G-buffer depth/normal write
+            if (char25d.enabled()) {
+                const Character25DDesc* cOv = shot.character25dOverride.enabled ? &shot.character25dOverride : nullptr;
+                if (shadowPass) char25d.drawShadow(cb, cOv, tSim);
+                else char25d.drawGBuffer(cb, cOv, tSim);
+            }
+            // Pure-Python modular 2D character: alpha-tested CSM shadow caster + G-buffer depth/normal write
+            if (pyChar2d.enabled()) {
+                if (shadowPass) pyChar2d.drawShadow(cb, py2dOv);
+                else pyChar2d.drawGBuffer(cb, py2dOv);
+            }
             // octahedral impostors last: their pipeline layout differs, so set 0 is rebound here
             if (!impostors.empty()) {
                 vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, shadowPass ? impostorShadowPipe : impostorPipe);
@@ -2991,8 +3230,15 @@ void Renderer::renderFrame(const ShotDesc& shot, int frame, std::vector<DrawRunt
                 fullBarrier(cb);
             }
         }
-        // Half-res CSM volumetric sun shafts + 2-pass separable bilateral blur
-        {
+        // Volumetric clouds + dense 3D froxel volumetric grid (or legacy 2D half-res shafts)
+        if (volClouds.enabled()) {
+            volClouds.record(cb);
+            fullBarrier(cb);
+        }
+        if (froxels.enabled()) {
+            froxels.dispatch(cb);
+            fullBarrier(cb);
+        } else {
             uint32_t vw = volFogA.extent.width, vh = volFogA.extent.height;
             if (scene.renderStyle == 1) volumetricGodrays.bind(cb);
             else volFog.bind(cb);
@@ -3010,10 +3256,34 @@ void Renderer::renderFrame(const ShotDesc& shot, int frame, std::vector<DrawRunt
                 fullBarrier(cb);
             }
         }
+        // Step 4-layer GPU particles with current-frame G-buffer depth/normal collision & froxel light modulation
+        if (foliage.enabled()) {
+            foliage.step(cb, tSim, dtSim, cam.pos, fwd, true);
+            fullBarrier(cb);
+        }
         // Deferred PBR + Ocean lighting
         lighting.bind(cb);
         vkCmdDispatch(cb, groups(W, 8), groups(H, 8), 1);
         fullBarrier(cb);
+        // Native Vulkan 3DGS Pass (frustum cull, EWA proj, GPU bitonic sort, depth-tested HDR composite)
+        if (gsplat.enabled()) {
+            gsplat.sort(cb);
+            gsplat.draw(cb, hdrA.view, gDepth.view, W, H);
+            fullBarrier(cb);
+        }
+        // Dedicated 360° Turnable 2.5D Cel & Inverted-Hull Ink Outline Pass (depth-tested into hdrA)
+        if (char25d.enabled()) {
+            const Character25DDesc* cOv = shot.character25dOverride.enabled ? &shot.character25dOverride : nullptr;
+            char25d.drawCel(cb, hdrA.view, gDepth.view, W, H, cOv, tSim);
+            fullBarrier(cb);
+        }
+        // Pure-Python modular 2D character: 3D floor-projected contact shadow + env-lit depth-tested 2D body
+        if (pyChar2d.enabled()) {
+            pyChar2d.drawContactShadow(cb, hdrA.view, W, H, py2dOv);
+            fullBarrier(cb);
+            pyChar2d.drawBody(cb, hdrA.view, gDepth.view, W, H, py2dOv);
+            fullBarrier(cb);
+        }
         if (u.counts.z > 0) {
             volume.bind(cb);
             vkCmdDispatch(cb, groups(W, 8), groups(H, 8), 1);
@@ -3056,8 +3326,11 @@ void Renderer::renderFrame(const ShotDesc& shot, int frame, std::vector<DrawRunt
             foliage.draw(cb, hdrA.view, gDepth.view, W, H, tSim);
             fullBarrier(cb);
         }
-        // Module 3: 1-Bounce Stochastic SSGI (after Lighting + Volume + Smoke + Sparks so fire & embers bounce GI!)
-        if (K.ssgiStrength > 0.001f) {
+        // Indirect GI: Radiance Cascades 3D/Screen GI (Overdrive) or legacy 1-bounce stochastic SSGI
+        if (rc.enabled()) {
+            rc.record(cb, tSim, first && s == 0);
+            fullBarrier(cb);
+        } else if (K.ssgiStrength > 0.001f) {
             ssgiPass.bind(cb);
             vkCmdDispatch(cb, groups(ssgiRT.extent.width, 8), groups(ssgiRT.extent.height, 8), 1);
             fullBarrier(cb);
@@ -3133,8 +3406,18 @@ void Renderer::renderFrame(const ShotDesc& shot, int frame, std::vector<DrawRunt
                 vkCmdDispatch(cb, groups(W, 8), groups(H, 8), 1);
                 fullBarrier(cb);
             }
-            // Tsushima Module 5: Subtle silhouette-protected painterly finish (runs ONCE on isFinal, +0 MB VRAM)
-            if (scene.renderStyle == 1 && K.painterlyStrength > 0.01f) {
+            // SeloSlav Stylized Paint (subtle_gouache / impasto_oil) OR Tsushima Kuwahara finish (ONCE on isFinal)
+            if (scene.paintMode > 0) {
+                stylizedPaint.bind(cb);
+                vkCmdDispatch(cb, groups(W, 8), groups(H, 8), 1);
+                fullBarrier(cb);
+                VkImageCopy ic{};
+                ic.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+                ic.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+                ic.extent = {W, H, 1};
+                vkCmdCopyImage(cb, hdrA.image, VK_IMAGE_LAYOUT_GENERAL, hdrB.image, VK_IMAGE_LAYOUT_GENERAL, 1, &ic);
+                fullBarrier(cb);
+            } else if (scene.renderStyle == 1 && K.painterlyStrength > 0.01f) {
                 postTsushima.bind(cb);
                 vkCmdDispatch(cb, groups(W, 8), groups(H, 8), 1);
                 fullBarrier(cb);
@@ -3194,6 +3477,12 @@ void Renderer::renderFrame(const ShotDesc& shot, int frame, std::vector<DrawRunt
                 c.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
                 c.imageExtent = {W, H, 1};
                 vkCmdCopyImageToBuffer(cb, ldr.image, VK_IMAGE_LAYOUT_GENERAL, outSlot->staging.buffer, 1, &c);
+                if (opt.exportDepth && depthReadback.buffer) {
+                    VkBufferImageCopy dc{};
+                    dc.imageSubresource = {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 0, 1};
+                    dc.imageExtent = {W, H, 1};
+                    vkCmdCopyImageToBuffer(cb, gDepth.image, VK_IMAGE_LAYOUT_GENERAL, depthReadback.buffer, 1, &dc);
+                }
                 VkCore::memoryBarrier(cb, VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
                                       VK_PIPELINE_STAGE_2_HOST_BIT, VK_ACCESS_2_HOST_READ_BIT);
             }
@@ -3202,10 +3491,21 @@ void Renderer::renderFrame(const ShotDesc& shot, int frame, std::vector<DrawRunt
         // Wait fence before next sub-frame or frame mutates shared UBO/instances/RTs (zero race, coherent cullStats)
         vk.submitWithFence(cb, fence);
         vk.waitFence(fence);
+        if (isFinal) {
+            totalFrameMs += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tFrameStart).count();
+            ++totalFrameSamples;
+            if (rc.enabled()) rc.readLastPassMs(vk);
+        }
         if (outSlot) {
             char name[64];
             std::snprintf(name, sizeof(name), "frame_%05d.png", frame);
             frameWriter.enqueueEncode(outSlot->index, frame, (fs::path(opt.outDir) / name).string());
+            if (opt.exportDepth && depthReadback.mapped) {
+                char dname[64];
+                std::snprintf(dname, sizeof(dname), "depth_%05d.f32", frame);
+                std::ofstream df((fs::path(opt.outDir) / dname).string(), std::ios::binary);
+                if (df) df.write(reinterpret_cast<const char*>(depthReadback.mapped), (std::streamsize)((size_t)W * H * sizeof(float)));
+            }
         }
         prevViewProj = vpm;
         if (isFinal && (!heroes.empty() || !impostors.empty())) {

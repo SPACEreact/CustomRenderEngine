@@ -1,5 +1,6 @@
 // Minimal Vulkan 1.3 helper layer: headless device, buffers, images, compute pipelines.
 #pragma once
+#include "GpuCapabilities.hpp"
 #include <vulkan/vulkan.h>
 
 #include <atomic>
@@ -51,12 +52,14 @@ public:
     VkPhysicalDeviceProperties props{};
     VkDebugUtilsMessengerEXT messenger = VK_NULL_HANDLE;
     std::vector<std::string> enabledExtensions;   // device extensions actually enabled (logged + reported)
+    GpuCapabilities caps{};
     bool hasMemoryBudget = false, hasBC = false, hasAnisotropy = false, hasDemoteToHelper = false;
+    bool hasRayQuery = false;
     std::atomic<uint64_t> validationErrors{0};
     std::atomic<uint64_t> validationWarnings{0};
 
     static void listDevices();
-    void init(bool validation, int deviceIndex, const std::string& deviceNameFilter = "");
+    void init(bool validation, int deviceIndex, const std::string& deviceNameFilter = "", bool enableRayQuery = false);
     void destroy();
 
     uint32_t memoryType(uint32_t bits, VkMemoryPropertyFlags flags) const;

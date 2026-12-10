@@ -12,6 +12,8 @@ layout(push_constant) uniform PC {
     vec4 tint;       // rgb = albedo tint, w = windSway
     vec4 emissive;
     vec4 pbrParams;
+    vec4 pomParams;
+    vec4 procParams;
 } pc;
 
 void main() {

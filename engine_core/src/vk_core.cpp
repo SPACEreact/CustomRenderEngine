@@ -131,7 +131,7 @@ void VkCore::listDevices() {
     vkDestroyInstance(inst, nullptr);
 }
 
-void VkCore::init(bool validation, int deviceIndex, const std::string& deviceNameFilter) {
+void VkCore::init(bool validation, int deviceIndex, const std::string& deviceNameFilter, bool enableRayQuery) {
     validationErrors.store(0, std::memory_order_relaxed);
     validationWarnings.store(0, std::memory_order_relaxed);
     VkApplicationInfo app{VK_STRUCTURE_TYPE_APPLICATION_INFO};
@@ -210,20 +210,38 @@ void VkCore::init(bool validation, int deviceIndex, const std::string& deviceNam
         if ((qf[i].queueFlags & VK_QUEUE_GRAPHICS_BIT) && (qf[i].queueFlags & VK_QUEUE_COMPUTE_BIT)) { queueFamily = i; break; }
     if (queueFamily == UINT32_MAX) throw std::runtime_error("no graphics+compute queue");
 
+    caps = probeGpuCapabilities(phys, queueFamily);
+    logGpuCapabilities(caps);
+
     float prio = 1.f;
     VkDeviceQueueCreateInfo qci{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO};
     qci.queueFamilyIndex = queueFamily;
     qci.queueCount = 1;
     qci.pQueuePriorities = &prio;
 
-    // Device extensions: only VK_EXT_memory_budget (VRAM reporting). Ray tracing extensions are never
-    // requested: everything runs on standard rasterization + compute.
+    // Device extensions: only VK_EXT_memory_budget by default. Hardware RT extensions are NEVER
+    // enabled unless explicitly opted into (use_hw_rayquery_gi) AND supported on the GPU.
     std::vector<const char*> devExts;
     hasMemoryBudget = deviceSupportsExt(phys, VK_EXT_MEMORY_BUDGET_EXTENSION_NAME);
     if (hasMemoryBudget) devExts.push_back(VK_EXT_MEMORY_BUDGET_EXTENSION_NAME);
+
+    const bool wantRayQuery = enableRayQuery && caps.supportsRayQuery && caps.supportsAccelStruct &&
+                              deviceSupportsExt(phys, VK_KHR_DEFERRED_HOST_OPERATIONS_EXTENSION_NAME);
+    if (wantRayQuery) {
+        devExts.push_back(VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME);
+        devExts.push_back(VK_KHR_RAY_QUERY_EXTENSION_NAME);
+        devExts.push_back(VK_KHR_DEFERRED_HOST_OPERATIONS_EXTENSION_NAME);
+        hasRayQuery = true;
+    } else {
+        hasRayQuery = false;
+        if (enableRayQuery) {
+            std::printf("[gpu] hw ray_query requested but not supported; using pure-compute fallback\n");
+        }
+    }
+
     for (const char* e : devExts) {
-        if (std::strstr(e, "ray_tracing") || std::strstr(e, "acceleration_structure") || std::strstr(e, "ray_query"))
-            throw std::runtime_error("ray tracing extensions are not allowed");
+        if (!wantRayQuery && (std::strstr(e, "ray_tracing") || std::strstr(e, "acceleration_structure") || std::strstr(e, "ray_query")))
+            throw std::runtime_error("ray tracing extensions are not allowed without explicit opt-in");
         enabledExtensions.push_back(e);
     }
 
@@ -240,7 +258,16 @@ void VkCore::init(bool validation, int deviceIndex, const std::string& deviceNam
     // Required by SPIR-V 1.6 / Vulkan 1.3 shaders using discard (OpDemoteToHelperInvocation)
     f13.shaderDemoteToHelperInvocation = avail13.shaderDemoteToHelperInvocation;
     hasDemoteToHelper = avail13.shaderDemoteToHelperInvocation == VK_TRUE;
+    VkPhysicalDeviceRayQueryFeaturesKHR rqFeat{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_QUERY_FEATURES_KHR};
+    VkPhysicalDeviceAccelerationStructureFeaturesKHR asFeat{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_FEATURES_KHR};
+    if (hasRayQuery) {
+        rqFeat.rayQuery = VK_TRUE;
+        asFeat.accelerationStructure = VK_TRUE;
+        rqFeat.pNext = &asFeat;
+        f13.pNext = &rqFeat;
+    }
     VkPhysicalDeviceVulkan12Features f12{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES};
+    f12.shaderFloat16 = avail12.shaderFloat16;
     f12.pNext = &f13;
     VkPhysicalDeviceFeatures2 f2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
     f2.pNext = &f12;
@@ -274,10 +301,10 @@ void VkCore::init(bool validation, int deviceIndex, const std::string& deviceNam
     VK_CHECK(vkCreateCommandPool(device, &cpi, nullptr, &cmdPool));
 
     VkDescriptorPoolSize sizes[] = {
-        {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 512}, {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 2048},
-        {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 512}, {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 512}};
+        {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 512}, {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 4096},
+        {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1024}, {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1024}};
     VkDescriptorPoolCreateInfo dpi{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
-    dpi.maxSets = 1024;
+    dpi.maxSets = 2048;
     dpi.poolSizeCount = 4;
     dpi.pPoolSizes = sizes;
     VK_CHECK(vkCreateDescriptorPool(device, &dpi, nullptr, &descPool));

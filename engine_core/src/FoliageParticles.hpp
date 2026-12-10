@@ -22,6 +22,10 @@ public:
         VkSampler shadowSampler = VK_NULL_HANDLE;
         VkImageView irradianceView = VK_NULL_HANDLE;
         VkSampler cubeSampler = VK_NULL_HANDLE;
+        VkImageView gDepthView = VK_NULL_HANDLE;
+        VkImageView gNormalView = VK_NULL_HANDLE;
+        VkImageView froxelView = VK_NULL_HANDLE;
+        VkSampler nearestClamp = VK_NULL_HANDLE;
         glm::vec4 terrainParams{0.f, 0.f, 360.f, 0.f};
         std::string shaderDir;
     };
@@ -33,8 +37,9 @@ public:
     // Deterministic per-shot seed reset (called in setupShot so --workers 2 matches frame 60 identically).
     void reset(VkCore& vk, const glm::vec3& camPos, const glm::vec3& camFwd, uint32_t seed = 0x54535533u);
 
-    // Records compute advection step (foliage_particles.comp) into simCb during Renderer::stepSim().
-    void step(VkCommandBuffer cb, float tSim, float dtSim, const glm::vec3& camPos, const glm::vec3& camFwd) const;
+    // Records compute advection step (foliage_particles.comp).
+    void step(VkCommandBuffer cb, float tSim, float dtSim, const glm::vec3& camPos, const glm::vec3& camFwd,
+              bool allowDepthCollide = false) const;
 
     // Records depth-tested alpha-blended draw directly into hdrA (before SSGI + SSR + Accum).
     void draw(VkCommandBuffer cb, VkImageView hdrView, VkImageView depthView, uint32_t W, uint32_t H, float tSim) const;
@@ -46,7 +51,7 @@ private:
     FoliageParticlesDesc cfg{};
     glm::vec4 terrainParams{0.f, 0.f, 360.f, 0.f};
 
-    Buffer particleBuf;
+    Buffer particleBuf, visibleIdxBuf, indirectBuf;
     ComputePass simPass;
     VkDescriptorSetLayout drawSetLayout = VK_NULL_HANDLE;
     VkDescriptorSet drawSet = VK_NULL_HANDLE, frameSet = VK_NULL_HANDLE;

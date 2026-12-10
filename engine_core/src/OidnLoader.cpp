@@ -14,6 +14,8 @@
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
+#else
+#include <dlfcn.h>
 #endif
 
 namespace fs = std::filesystem;
@@ -131,6 +133,8 @@ void prependPathDir(const fs::path& dir) {
 struct OidnDenoiser::Impl {
 #ifdef _WIN32
     HMODULE mod = nullptr;
+#else
+    void* mod = nullptr;
 #endif
     FnNewDevice newDevice = nullptr;
     FnCommitDevice commitDevice = nullptr;
@@ -158,17 +162,31 @@ OidnDenoiser::~OidnDenoiser() { destroy(); }
 
 bool OidnDenoiser::init(uint32_t width, uint32_t height, bool useAux) {
     destroy();
-#ifndef _WIN32
-    (void)width;
-    (void)height;
-    (void)useAux;
-    std::fprintf(stderr, "[oidn] dynamic DLL loader is Windows-only; --denoise skipped\n");
-    return false;
-#else
     auto* im = new Impl();
+    std::string loaded;
+#ifndef _WIN32
+    const char* envLib = std::getenv("OIDN_LIB");
+    const char* candidates[] = {envLib ? envLib : "", "libOpenImageDenoise.so.2", "libOpenImageDenoise.so"};
+    for (const char* cand : candidates) {
+        if (!cand || !cand[0]) continue;
+        im->mod = dlopen(cand, RTLD_LAZY);
+        if (im->mod) {
+            loaded = cand;
+            break;
+        }
+    }
+    if (!im->mod) {
+        delete im;
+        std::fprintf(stderr, "[oidn] libOpenImageDenoise.so not found; --denoise skipped\n");
+        return false;
+    }
+    auto loadSym = [&](auto& dst, const char* name) -> bool {
+        dst = reinterpret_cast<std::remove_reference_t<decltype(dst)>>(dlsym(im->mod, name));
+        return dst != nullptr;
+    };
+#else
     // 1. Try default search path first, then discovered Blender/C4D locations
     HMODULE mod = LoadLibraryA("OpenImageDenoise.dll");
-    std::string loaded;
     if (mod) {
         char buf[MAX_PATH]{};
         if (GetModuleFileNameA(mod, buf, MAX_PATH)) loaded = buf;
@@ -196,6 +214,7 @@ bool OidnDenoiser::init(uint32_t width, uint32_t height, bool useAux) {
         dst = reinterpret_cast<std::remove_reference_t<decltype(dst)>>(GetProcAddress(mod, name));
         return dst != nullptr;
     };
+#endif
     bool symsOk = loadSym(im->newDevice, "oidnNewDevice") &&
                   loadSym(im->commitDevice, "oidnCommitDevice") &&
                   loadSym(im->releaseDevice, "oidnReleaseDevice") &&
@@ -211,7 +230,11 @@ bool OidnDenoiser::init(uint32_t width, uint32_t height, bool useAux) {
                   loadSym(im->executeFilter, "oidnExecuteFilter") &&
                   loadSym(im->releaseFilter, "oidnReleaseFilter");
     if (!symsOk) {
-        FreeLibrary(mod);
+#ifdef _WIN32
+        FreeLibrary(im->mod);
+#else
+        dlclose(im->mod);
+#endif
         delete im;
         std::fprintf(stderr, "[oidn] %s missing OIDN 2.x C API symbols; --denoise skipped\n", loaded.c_str());
         return false;
@@ -223,7 +246,11 @@ bool OidnDenoiser::init(uint32_t width, uint32_t height, bool useAux) {
     if (!im->device) {
         const char* err = nullptr;
         im->getDeviceError(nullptr, &err);
-        FreeLibrary(mod);
+#ifdef _WIN32
+        FreeLibrary(im->mod);
+#else
+        dlclose(im->mod);
+#endif
         delete im;
         std::fprintf(stderr, "[oidn] oidnNewDevice failed (%s); --denoise skipped\n", err ? err : "unknown");
         return false;
@@ -277,7 +304,6 @@ bool OidnDenoiser::init(uint32_t width, uint32_t height, bool useAux) {
     std::printf("[oidn] loaded %s (v%d.%d.%d, CPU AVX2, %ux%u HDR%s)\n", dllPath_.c_str(), version_ / 10000,
                 (version_ / 100) % 100, version_ % 100, width_, height_, useAux_ ? " + aux" : "");
     return true;
-#endif
 }
 
 bool OidnDenoiser::denoiseRGBA16F(uint16_t* rgba16f, const uint16_t* albedoRGBA16F, const uint16_t* normalRGBA16F) {
@@ -332,6 +358,8 @@ void OidnDenoiser::destroy() {
     if (impl_->device && impl_->releaseDevice) impl_->releaseDevice(impl_->device);
 #ifdef _WIN32
     if (impl_->mod) FreeLibrary(impl_->mod);
+#else
+    if (impl_->mod) dlclose(impl_->mod);
 #endif
     delete impl_;
     impl_ = nullptr;

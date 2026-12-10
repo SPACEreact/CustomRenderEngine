@@ -37,7 +37,7 @@ void GrassRenderer::init(VkCore& vk, const InitInfo& info) {
     cfg = *info.desc;
     terrainParams = info.terrainParams;
     frameSet = info.frameSet;
-    totalCount = (uint32_t)std::clamp(cfg.count, 1024, 500000);
+    totalCount = (uint32_t)std::clamp(cfg.count, 1024, 2000000);
 
     // Deterministic clumped pampas field distribution (natural 2x2 tufts with subtle variation)
     std::mt19937 rng(0x54535532u);
@@ -74,7 +74,10 @@ void GrassRenderer::init(VkCore& vk, const InitInfo& info) {
         float hNorm = std::clamp(0.45f * clumpH[ci] + 0.55f * std::pow(U(rng), 0.78f), 0.f, 1.f);
         uint32_t h16 = (uint32_t)std::clamp((int)std::lround(hNorm * 65535.f), 0, 65535);
 
-        uint32_t stiff8 = (uint32_t)std::clamp((int)std::lround(U(rng) * 255.f), 0, 255);
+        uint32_t stiff6 = (uint32_t)std::clamp((int)std::lround(U(rng) * 63.f), 0, 63);
+        // 4 species: 0=Pampas (64%), 1=Wild Fern/Clover (18%), 2=Mossy Pebble (6%), 3=Crimson Leaf Litter (12%)
+        float spR = U(rng);
+        uint32_t species = (spR < 0.64f) ? 0u : ((spR < 0.82f) ? 1u : ((spR < 0.88f) ? 2u : 3u));
         uint32_t tint8 = (uint32_t)std::clamp((int)std::lround((0.5f * clumpH[ci] + 0.5f * U(rng)) * 255.f), 0, 255);
         uint32_t lean8 = (uint32_t)std::clamp((int)std::lround(U(rng) * 255.f), 0, 255);
         uint32_t width8 = (uint32_t)std::clamp((int)std::lround(U(rng) * 255.f), 0, 255);
@@ -83,7 +86,7 @@ void GrassRenderer::init(VkCore& vk, const InitInfo& info) {
         g.x = x;
         g.z = z;
         g.packed0 = yaw16 | (h16 << 16u);
-        g.packed1 = stiff8 | (tint8 << 8u) | (lean8 << 16u) | (width8 << 24u);
+        g.packed1 = stiff6 | (species << 6u) | (tint8 << 8u) | (lean8 << 16u) | (width8 << 24u);
         seeds.push_back(g);
     }
 
@@ -186,8 +189,8 @@ void GrassRenderer::init(VkCore& vk, const InitInfo& info) {
     vkDestroyShaderModule(vk.device, fs, nullptr);
 
     active = true;
-    std::printf("[engine] grass: %u blades over %.0fx%.0fm (%.2f MB SSBOs, 5-vert tapered ribbons)\n",
-                totalCount, cfg.area, cfg.area, (double)(bufBytes * 2) / 1048576.0);
+    std::printf("[engine] multi-species foliage: %u instances (pampas + ferns + pebbles + leaf litter, %.2f MB SSBOs)\n",
+                totalCount, (double)(bufBytes * 2) / 1048576.0);
 }
 
 void GrassRenderer::destroy(VkCore& vk) {

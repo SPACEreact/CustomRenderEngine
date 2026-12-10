@@ -1,18 +1,21 @@
 #version 450
 #extension GL_GOOGLE_include_directive : require
 #include "common.glsl"
-// Tsushima Module 3: 3D Tumbling Leaves, Sunlit Pollen Motes, and Guiding Wind-Streak Quads Vertex Shader.
-// Vertex-pulled directly from FoliageParticle SSBO (0 VBO/IBO); depth-tested into hdrA pre-SSGI/Accum
-// so 8x sub-frame shutter blur & Halton thin-lens bokeh DoF naturally soften passing crimson leaves!
+// 4-Layer Particle Vertex Puller (reads indirect visible index list VIdx[] -> Particles P[]):
+//   kind 0: 3D tumbling crimson maple / ginkgo leaf
+//   kind 1: Sunbeam-modulated dust mote / pollen
+//   kind 2: Ground-skimming translucent mist ribbon
+//   kind 3: Wind-whipped grass seed / micro-fleck
 
 struct FoliageParticle {
-    vec4 posKind;   // xyz = world pos, w = kind (0=leaf, 1=pollen mote, 2=wind streak)
+    vec4 posKind;   // xyz = world pos, w = kind (0..3)
     vec4 velPhase;  // xyz = world vel, w = phase
-    vec4 rotSize;   // xyz = Euler (pitch, yaw, roll), w = world size (m)
+    vec4 rotSize;   // xyz = Euler (kind 0) OR (x, y, glow/gust, -); w = size (m)
     vec4 angSeed;   // xyz = angular vel, w = seed [0..1]
 };
 
 layout(set = 1, binding = 0, std430) readonly buffer Particles { FoliageParticle P[]; };
+layout(set = 1, binding = 3, std430) readonly buffer VisibleIdx { uint VIdx[]; };
 
 layout(push_constant) uniform PC {
     vec4 colorAType;   // rgb = colorA, w = leafType (0=maple, 1=ginkgo, 2=ash)
@@ -24,7 +27,7 @@ layout(push_constant) uniform PC {
 layout(location = 0) out vec2 vUV;       // [-1..1] local quad coordinates
 layout(location = 1) out vec3 vWorld;
 layout(location = 2) out vec3 vNormal;
-layout(location = 3) out vec4 vMeta;     // x = kind, y = seed, z = nearFade, w = speed
+layout(location = 3) out vec4 vMeta;     // x = kind, y = seed, z = nearFade, w = glowOrGust
 
 mat3 eulerRot(vec3 r) {
     float cx = cos(r.x), sx = sin(r.x);
@@ -37,18 +40,19 @@ mat3 eulerRot(vec3 r) {
 }
 
 void main() {
-    FoliageParticle fp = P[gl_InstanceIndex];
+    uint pidx = VIdx[gl_InstanceIndex];
+    FoliageParticle fp = P[pidx];
     vec3 center = fp.posKind.xyz;
     int kind = int(fp.posKind.w + 0.5);
     vec3 vel = fp.velPhase.xyz;
     float size = fp.rotSize.w;
     float seed = fp.angSeed.w;
+    float extraScalar = fp.rotSize.z;
 
     vec3 toCam = F.camPos.xyz - center;
     float dCam = length(toCam);
-    // Clean near-plane fade & far fade so no leaf abruptly clips the lens
-    float nearMin = (kind == 0) ? 0.65 : 0.90;
-    if (dCam < nearMin || dCam > 95.0) {
+    float nearMin = (kind == 0) ? 0.65 : ((kind == 2) ? 1.8 : 0.85);
+    if (dCam < nearMin || dCam > 92.0) {
         gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
         vUV = vec2(0.0); vWorld = center; vNormal = vec3(0, 1, 0); vMeta = vec4(0.0);
         return;
@@ -69,33 +73,38 @@ void main() {
     float spd = length(vel);
 
     if (kind == 0) {
-        // True 3D tumbling leaf card with slight grazing-edge stability so leaves never disappear edge-on
         mat3 R = eulerRot(fp.rotSize.xyz);
         vec3 ax = R[0];
         vec3 ay = R[1];
         vec3 az = R[2];
         float face = abs(dot(az, viewDir));
-        // Gentle blend toward camera billboard only when nearly edge-on
         ax = normalize(mix(camRight, ax, 0.25 + 0.75 * face));
         ay = normalize(mix(camUp, ay, 0.25 + 0.75 * face));
-        // Keep foreground/midground leaves crisp without inflating distant speckles over background forests
         float effSz = size * (1.0 + smoothstep(14.0, 42.0, dCam) * 0.15);
         worldPos = center + (ax * c.x + ay * c.y) * effSz;
         normal = normalize(cross(ax, ay));
         if (dot(normal, viewDir) < 0.0) normal = -normal;
     } else if (kind == 1) {
-        // Soft sunlit pollen / dust mote billboard
-        float effSz = size * (1.0 + smoothstep(12.0, 40.0, dCam) * 0.30);
+        float effSz = size * (1.0 + smoothstep(12.0, 40.0, dCam) * 0.35);
         worldPos = center + (camRight * c.x + camUp * c.y) * effSz;
         normal = viewDir;
+    } else if (kind == 2) {
+        // Horizontal ground-skimming translucent mist ribbon
+        vec3 wDir = spd > 0.1 ? vec3(vel.x, 0.0, vel.z) / max(length(vec2(vel.x, vel.z)), 1e-3)
+                              : normalize(vec3(F.windParamsA.x, 0.0, F.windParamsA.z) + vec3(1e-4));
+        vec3 side = normalize(cross(wDir, vec3(0.0, 1.0, 0.0)));
+        float halfLen = size * 2.2;
+        float halfW = size * 0.75;
+        worldPos = center + wDir * (c.x * halfLen) + mix(side, camUp * 0.35, 0.4) * (c.y * halfW);
+        normal = vec3(0.0, 1.0, 0.0);
     } else {
-        // Guiding wind-stream wisp stretched along velocity with quad width for curved silk-ribbon SDF
+        // Wind-whipped grass seed / micro-fleck stretched gently along breeze
         vec3 dir = spd > 0.15 ? (vel / spd) : normalize(F.windParamsA.xyz + vec3(1e-4));
         vec3 side = cross(dir, viewDir);
         float sLen = length(side);
         side = sLen > 1e-4 ? (side / sLen) : camUp;
-        float halfLen = clamp(spd * 0.09, 0.35, 1.05);
-        float halfW = size * 2.6 * (1.0 + smoothstep(15.0, 52.0, dCam) * 0.45);
+        float halfLen = clamp(spd * 0.045, 0.055, 0.28);
+        float halfW = size * 0.85 * (1.0 + smoothstep(15.0, 48.0, dCam) * 0.35);
         worldPos = center + dir * (c.x * halfLen) + side * (c.y * halfW);
         normal = viewDir;
     }
@@ -107,11 +116,11 @@ void main() {
         return;
     }
 
-    float farFade = (kind == 2) ? (1.0 - smoothstep(34.0, 58.0, dCam)) : (1.0 - smoothstep(26.0, 48.0, dCam));
+    float farFade = (kind == 2) ? (1.0 - smoothstep(40.0, 75.0, dCam)) : (1.0 - smoothstep(28.0, 56.0, dCam));
     float nearFade = smoothstep(nearMin, nearMin + 1.15, dCam) * farFade;
     vUV = c;
     vWorld = worldPos;
     vNormal = normal;
-    vMeta = vec4(float(kind), seed, nearFade, spd);
+    vMeta = vec4(float(kind), seed, nearFade, extraScalar);
     gl_Position = clip;
 }

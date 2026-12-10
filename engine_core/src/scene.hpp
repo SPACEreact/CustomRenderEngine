@@ -31,6 +31,11 @@ struct MaterialDesc {
     bool faceSdf = false;         // Character Module 2: pure-math 2D SDF face shader
     int faceSlot = 0;             // Character Module 2: faceParams[faceSlot] index (0..3)
     bool charShading = false;     // Phase 2: unified Tsushima 3-step painterly character shading + golden rim
+    float pomScale = 0.f;         // Parallax Occlusion Mapping depth scale (0 = off)
+    int proceduralMaterial = 0;   // 0=none, 1=peeling_paint, 2=layered_stone, 3=woven_cloth
+    float procScale = 1.f;
+    float procWeathering = 0.5f;
+    float procStrength = 1.f;
 };
 
 struct LookDesc {
@@ -235,6 +240,43 @@ struct FaceTrackDesc {
     std::vector<FaceKeyDesc> keys;
 };
 
+struct Character25DDesc {
+    bool enabled = false;
+    std::string modelPath;
+    glm::vec3 position{0.f, 0.f, 0.f};
+    glm::vec3 rotationDeg{0.f, 0.f, 0.f};
+    glm::vec3 scale{1.f, 1.f, 1.f};
+    std::string shaderPreset = "cel_25d";
+    float outlineThickness = 0.015f;
+    glm::vec3 outlineColor{0.12f, 0.08f, 0.06f};
+    float flatFaceStrength = 0.88f;
+    float flatTorsoStrength = 0.56f;
+    float rimStrength = 0.85f;
+    float grainStrength = 0.09f;
+    float alphaCutoff = 0.45f;
+    float turntableDegPerSec = 0.f;
+};
+
+struct PyChar2DDesc {
+    bool enabled = false;
+    bool overridePresent = false;
+    std::string preset = "traveler";
+    std::string animation = "idle";
+    std::string animPath;
+    std::string albedoPath;
+    std::string auxPath;
+    glm::vec3 position{0.f, 0.f, 0.f};
+    glm::vec3 velocity{0.f, 0.f, 0.f};
+    float scale = 1.f;
+    std::string facingMode = "camera_y"; // "camera_y" | "locked"
+    float rotationYDeg = 0.f;
+    float envLightingStrength = 0.85f;
+    float rimLightStrength = 0.60f;
+    float contactShadowStrength = 0.72f;
+    float alphaCutoff = 0.45f;
+    float frameOffset = 0.f;
+};
+
 struct ShotDesc {
     std::string id;
     int startFrame = 0, frameCount = 0;
@@ -270,6 +312,10 @@ struct ShotDesc {
     float oceanRollDeg = 0.f;    // low-frequency ocean-swell camera horizon roll amplitude (degrees)
     // Character Module 2: per-slot facial emotion keyframe tracks
     std::vector<FaceTrackDesc> faceEmotions;
+    // Optional per-shot transform/outline override for 2.5D turnable character
+    Character25DDesc character25dOverride;
+    // Optional per-shot animation/placement override for pure-Python modular 2D character
+    PyChar2DDesc pyChar2dOverride;
 };
 
 // Octahedral impostor asset (Task 1): baked BC7/KTX2 atlases + a packed instance file
@@ -336,8 +382,51 @@ struct BgMatteDesc {
     float yawSpan = 1.65f;
 };
 
+struct RadianceCascadesDesc {
+    bool enabled = false;
+    int cascades = 4;
+    glm::ivec3 volumeDim{128, 64, 128};
+    float strength = 1.0f;
+    float bounceFeedback = 0.55f;
+    glm::vec3 volumeMin{-48.f, -6.f, -64.f};
+    glm::vec3 volumeMax{48.f, 26.f, 32.f};
+    bool useHwRayQueryGi = false;
+};
+
+struct FroxelFogDesc {
+    bool enabled = false;
+    glm::ivec3 gridDim{160, 90, 128};
+    float maxDist = 220.f;
+    float temporalBlend = 0.0f;
+};
+
+struct VolumetricCloudsDesc {
+    bool enabled = false;
+    float coverage = 0.52f;
+    float baseAlt = 900.f;
+    float topAlt = 2400.f;
+    int steps = 64;
+    int noiseDim = 64;
+    float density = 0.045f;
+    float silverLining = 0.85f;
+    float shadowStrength = 0.55f;
+};
+
+struct GaussianSplatDesc {
+    bool enabled = false;
+    std::string path;
+    glm::vec3 position{0.f};
+    glm::vec3 rotationDeg{0.f};
+    glm::vec3 scale{1.f};
+    int maxShDegree = 1;
+    float opacityScale = 1.f;
+    int maxSplats = 350000;
+};
+
 struct SceneDesc {
     int width = 960, height = 540, fps = 24, totalFrames = 0, shadowMapSize = 2048;
+    bool pcss = false;
+    int paintMode = 0;               // 0 = off, 1 = subtle_gouache, 2 = impasto_oil
     std::string framesDir;
     std::map<std::string, std::string> meshes, volumes;
     std::map<std::string, MaterialDesc> materials;
@@ -359,6 +448,12 @@ struct SceneDesc {
     GrassDesc grass;
     FoliageParticlesDesc foliageParticles;
     BgMatteDesc bgMatte;
+    RadianceCascadesDesc rc;
+    FroxelFogDesc froxel;
+    VolumetricCloudsDesc clouds;
+    GaussianSplatDesc gaussianSplat;
+    Character25DDesc character25d;
+    PyChar2DDesc pyChar2d;
 };
 
 SceneDesc loadScene(const std::string& path);

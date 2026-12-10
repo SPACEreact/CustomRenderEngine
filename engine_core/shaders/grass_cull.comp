@@ -1,21 +1,22 @@
 #version 450
 #extension GL_GOOGLE_include_directive : require
 #include "common.glsl"
-// Tsushima Module 2: GPU Frustum, Density & Distance-Thinning Compute Cull for 196,608+ Pampas Grass Blades.
-// Samples the 512x512 RG16F terrainMap (R = worldY, G = grassDensity), frustum-culls with generous wind margin,
-// smoothly distance-thins 70..115m, and compacts surviving blades into Visible[] + atomic VkDrawIndirectCommand.
+// Multi-Species GPU Frustum, Footpath/Density, & Distance-Thinning Compute Cull (up to 2,000,000 instances):
+//   species 0: Tall Pampas Grass (dense meadow)
+//   species 1: Short Wild Ferns & Clover (shorter lush forest floor / meadow understory)
+//   species 2: Scattered Mossy Pebbles (path margins & stone banks)
+//   species 3: Fallen Crimson Leaf Litter (carpets dirt footpath + meadow floor)
 layout(local_size_x = 64) in;
 
 struct GrassSeed {
     float x;
     float z;
-    uint packed0; // low 16: yaw [0..65535 -> 0..2pi], high 16: heightNorm [0..65535 -> 0..1]
-    uint packed1; // bits 0..7: stiffness, 8..15: tintSeed, 16..23: restLean, 24..31: widthScale
+    uint packed0; // low 16: yaw, high 16: heightNorm
+    uint packed1; // bits 0..5: stiff, 6..7: species (0..3), 8..15: tint, 16..23: lean, 24..31: width
 };
 
-// binding 0 = FrameUBO (declared in common.glsl)
 layout(set = 0, binding = 1, std430) readonly buffer Seeds { GrassSeed S[]; };
-layout(set = 0, binding = 2, std430) writeonly buffer Visible { vec4 V[]; }; // xyz = rootPos, w = uintBitsToFloat(packedMeta)
+layout(set = 0, binding = 2, std430) writeonly buffer Visible { vec4 V[]; }; // xyz = rootPos, w = uintBitsToFloat(meta)
 layout(set = 0, binding = 3, std430) buffer Indirect {
     uint vertexCount;
     uint instanceCount;
@@ -26,7 +27,7 @@ layout(set = 0, binding = 4) uniform sampler2D terrainMap; // R = worldY, G = gr
 
 layout(push_constant) uniform PC {
     vec4 terrainParams; // xy = centerXZ, z = worldSize, w = hasMap
-    vec4 grassParams;   // x = totalCount, y = heightMax, z = fadeStart (70m), w = maxDist (115m)
+    vec4 grassParams;   // x = totalCount, y = heightMax, z = fadeStart, w = maxDist
 } pc;
 
 void main() {
@@ -36,8 +37,8 @@ void main() {
 
     GrassSeed s = S[i];
     vec2 xz = vec2(s.x, s.z);
+    uint species = (s.packed1 >> 6u) & 3u;
 
-    // Sample exact terrain height (R) and grass density mask (G)
     float y = 0.0;
     float density = 1.0;
     if (pc.terrainParams.w > 0.5) {
@@ -48,22 +49,33 @@ void main() {
         density = clamp(td.g, 0.0, 1.0);
     }
 
-    // Natural feathered rejection on footpaths & rocky clearings (zero hard geometric mask edges)
-    if (density < 0.05) return;
     float hRand = hash12(xz * 13.37 + vec2(float(i & 255u) * 0.013, 4.7));
-    if (hRand > density) return;
+    if (species == 3u) {
+        // Fallen crimson leaf litter: concentrates naturally along the footpath (density < 0.35) & forest edges!
+        float litterProb = mix(0.85, 0.25, smoothstep(0.0, 0.75, density));
+        if (hRand > litterProb) return;
+    } else if (species == 2u) {
+        // Mossy pebbles scatter mostly near path borders and mossy ground
+        float pebProb = mix(0.32, 0.14, smoothstep(0.05, 0.70, density));
+        if (hRand > pebProb) return;
+    } else {
+        // Tall pampas (0) & wild ferns/clover (1) thin out cleanly on bare dirt paths
+        if (density < 0.05) return;
+        if (hRand > density) return;
+    }
 
     vec3 root = vec3(xz.x, y, xz.y);
     float dist = length(root - F.camPos.xyz);
-    if (dist > pc.grassParams.w) return;
+    // Keep ground litter & pebbles compact (< 58m) while tall pampas spans full valley (115m)
+    float specMaxD = (species >= 2u) ? 58.0 : ((species == 1u) ? 80.0 : pc.grassParams.w);
+    if (dist > specMaxD) return;
 
-    // Smooth stochastic distance thinning between fadeStart (70m) and maxDist (115m)
-    if (dist > pc.grassParams.z) {
-        float keepProb = 1.0 - smoothstep(pc.grassParams.z, pc.grassParams.w, dist);
+    float specFadeS = (species >= 2u) ? 30.0 : ((species == 1u) ? 45.0 : pc.grassParams.z);
+    if (dist > specFadeS) {
+        float keepProb = 1.0 - smoothstep(specFadeS, specMaxD, dist);
         if (hash12(xz * 7.91 + vec2(19.3, 3.1)) > keepProb) return;
     }
 
-    // 6-plane frustum cull using Vulkan [0, 1] clip depth with generous +/-2.6m wind sway margin
     vec3 sphereC = root + vec3(0.0, pc.grassParams.y * 0.5, 0.0);
     float sphereR = pc.grassParams.y * 0.65 + 2.5;
     mat4 mt = transpose(F.viewProj);
@@ -79,15 +91,20 @@ void main() {
         if (l > 1e-6 && (dot(planes[p].xyz, sphereC) + planes[p].w) < -sphereR * l) return;
     }
 
-    // Pack per-blade metadata into 32-bit uint: [yaw:8 | heightNorm:8 | tintStiff:8 | leanWidth:8]
+    // Pack per-instance metadata:
+    //   bits 0..7   : yaw8
+    //   bits 8..15  : h8
+    //   bits 16..17 : species (0..3)
+    //   bits 18..23 : tint6
+    //   bits 24..31 : width8
     uint yaw8 = (s.packed0 >> 8u) & 255u;
     float hNorm = float(s.packed0 >> 16u) / 65535.0;
-    // Slightly shorter blades along footpath & rocky margins for organic ground transition
-    hNorm *= mix(0.45, 1.0, smoothstep(0.08, 0.72, density));
+    if (species == 0u) hNorm *= mix(0.45, 1.0, smoothstep(0.08, 0.72, density));
     uint h8 = clamp(uint(hNorm * 255.0 + 0.5), 0u, 255u);
     uint tint8 = (s.packed1 >> 8u) & 255u;
+    uint tintField = (tint8 & 0xFCu) | species;
     uint width8 = (s.packed1 >> 24u) & 255u;
-    uint meta = yaw8 | (h8 << 8u) | (tint8 << 16u) | (width8 << 24u);
+    uint meta = yaw8 | (h8 << 8u) | (tintField << 16u) | (width8 << 24u);
 
     uint dst = atomicAdd(cmd.instanceCount, 1u);
     if (dst < total) {

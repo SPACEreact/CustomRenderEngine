@@ -143,6 +143,67 @@ static LookDesc parseLook(const json& jl) {
     return lk;
 }
 
+static Character25DDesc parseCharacter25D(const json& jc, const Character25DDesc& base = Character25DDesc{}) {
+    Character25DDesc c = base;
+    if (!jc.is_object()) return c;
+    c.enabled = jc.value("enabled", c.enabled);
+    c.modelPath = optStr(jc, "model_path", c.modelPath);
+    if (jc.contains("position")) c.position = v3(jc["position"], c.position);
+    if (jc.contains("rotation")) c.rotationDeg = v3(jc["rotation"], c.rotationDeg);
+    else if (jc.contains("rotation_deg")) c.rotationDeg = v3(jc["rotation_deg"], c.rotationDeg);
+    if (jc.contains("scale")) {
+        if (jc["scale"].is_number()) {
+            float sc = std::max(1e-3f, jc["scale"].get<float>());
+            c.scale = glm::vec3(sc);
+        } else {
+            c.scale = glm::max(v3(jc["scale"], c.scale), glm::vec3(1e-3f));
+        }
+    }
+    c.shaderPreset = optStr(jc, "shader_preset", c.shaderPreset);
+    c.outlineThickness = std::clamp(optFloat(jc, "outline_thickness", c.outlineThickness), 0.f, 0.25f);
+    if (jc.contains("outline_color")) c.outlineColor = glm::clamp(v3(jc["outline_color"], c.outlineColor), glm::vec3(0.f), glm::vec3(1.f));
+    c.flatFaceStrength = std::clamp(optFloat(jc, "flat_face_strength", c.flatFaceStrength), 0.f, 1.f);
+    c.flatTorsoStrength = std::clamp(optFloat(jc, "flat_torso_strength", c.flatTorsoStrength), 0.f, 1.f);
+    c.rimStrength = std::clamp(optFloat(jc, "rim_strength", c.rimStrength), 0.f, 3.f);
+    c.grainStrength = std::clamp(optFloat(jc, "grain_strength", c.grainStrength), 0.f, 0.5f);
+    c.alphaCutoff = std::clamp(optFloat(jc, "alpha_cutoff", c.alphaCutoff), 0.05f, 0.95f);
+    c.turntableDegPerSec = optFloat(jc, "turntable_deg_per_sec", c.turntableDegPerSec);
+    return c;
+}
+
+static PyChar2DDesc parsePyChar2D(const json& jp, const PyChar2DDesc& base = PyChar2DDesc{}, bool isOverride = false) {
+    PyChar2DDesc c = base;
+    if (!jp.is_object()) return c;
+    c.overridePresent = isOverride;
+    c.enabled = jp.value("enabled", c.enabled);
+    c.preset = optStr(jp, "preset", c.preset);
+    c.animation = optStr(jp, "animation", c.animation);
+    c.animPath = optStr(jp, "anim_path", c.animPath);
+    c.albedoPath = optStr(jp, "albedo_path", c.albedoPath);
+    c.auxPath = optStr(jp, "aux_path", c.auxPath);
+    if (jp.contains("position")) c.position = v3(jp["position"], c.position);
+    if (jp.contains("velocity")) c.velocity = v3(jp["velocity"], c.velocity);
+    if (jp.contains("scale")) {
+        if (jp["scale"].is_number()) {
+            c.scale = std::max(1e-3f, jp["scale"].get<float>());
+        } else if (jp["scale"].is_array() && !jp["scale"].empty() && jp["scale"][0].is_number()) {
+            c.scale = std::max(1e-3f, jp["scale"][0].get<float>());
+        }
+    }
+    c.facingMode = optStr(jp, "facing_mode", c.facingMode);
+    if (jp.contains("rotation_y_deg") && jp["rotation_y_deg"].is_number()) {
+        c.rotationYDeg = jp["rotation_y_deg"].get<float>();
+    } else if (jp.contains("rotation") && jp["rotation"].is_array() && jp["rotation"].size() >= 2) {
+        c.rotationYDeg = jp["rotation"][1].get<float>();
+    }
+    c.envLightingStrength = std::clamp(optFloat(jp, "env_lighting_strength", c.envLightingStrength), 0.f, 1.f);
+    c.rimLightStrength = std::clamp(optFloat(jp, "rim_light_strength", c.rimLightStrength), 0.f, 3.f);
+    c.contactShadowStrength = std::clamp(optFloat(jp, "contact_shadow_strength", c.contactShadowStrength), 0.f, 1.f);
+    c.alphaCutoff = std::clamp(optFloat(jp, "alpha_cutoff", c.alphaCutoff), 0.05f, 0.95f);
+    c.frameOffset = optFloat(jp, "frame_offset", c.frameOffset);
+    return c;
+}
+
 SceneDesc loadScene(const std::string& path) {
     std::ifstream f(path);
     if (!f) throw std::runtime_error("cannot open scene " + path);
@@ -173,6 +234,19 @@ SceneDesc loadScene(const std::string& path) {
         m.faceSdf = v.value("face_sdf", false);
         m.faceSlot = std::clamp(optInt(v, "face_slot", 0), 0, 3);
         m.charShading = v.value("char_shading", false);
+        m.pomScale = std::clamp(optFloat(v, "pom_scale", 0.f), 0.f, 0.12f);
+        {
+            std::string pm = optStr(v, "procedural_material", "none");
+            if (pm == "peeling_paint") m.proceduralMaterial = 1;
+            else if (pm == "layered_stone") m.proceduralMaterial = 2;
+            else if (pm == "woven_cloth") m.proceduralMaterial = 3;
+            else if (v.contains("procedural_material") && v["procedural_material"].is_number_integer())
+                m.proceduralMaterial = std::clamp(v["procedural_material"].get<int>(), 0, 3);
+            else m.proceduralMaterial = 0;
+            m.procScale = std::clamp(optFloat(v, "proc_scale", 1.f), 0.05f, 32.f);
+            m.procWeathering = std::clamp(optFloat(v, "proc_weathering", 0.55f), 0.f, 1.f);
+            m.procStrength = std::clamp(optFloat(v, "proc_strength", 1.f), 0.f, 1.5f);
+        }
         s.materials[k] = m;
     }
     if (j.contains("look") && j["look"].is_object()) s.look = parseLook(j["look"]);
@@ -247,6 +321,100 @@ SceneDesc loadScene(const std::string& path) {
         s.bgMatte.intensity = std::max(0.f, optFloat(bm, "intensity", s.bgMatte.intensity));
         s.bgMatte.fogBlend = std::clamp(optFloat(bm, "fog_blend", s.bgMatte.fogBlend), 0.f, 1.f);
         s.bgMatte.yawSpan = std::clamp(optFloat(bm, "yaw_span", s.bgMatte.yawSpan), 0.6f, 6.2831853f);
+    }
+    auto parsePaintMode = [](const std::string& pm) -> int {
+        if (pm == "subtle_gouache") return 1;
+        if (pm == "impasto_oil") return 2;
+        if (pm == "two_ink_risograph") return 3;
+        if (pm == "halftone_1970s") return 4;
+        if (pm == "airbrushed_scifi") return 5;
+        if (pm == "cobalt_cathedral") return 6;
+        return 0;
+    };
+    s.pcss = j.value("pcss", false);
+    {
+        std::string pm = optStr(j, "paint_mode", "");
+        if (pm.empty() && j.contains("post") && j["post"].is_object()) pm = optStr(j["post"], "paint_mode", "");
+        s.paintMode = parsePaintMode(pm);
+        if (s.paintMode == 0) {
+            std::string rs = optStr(j, "render_style", "");
+            int rsPaint = parsePaintMode(rs);
+            if (rsPaint > 0) s.paintMode = rsPaint;
+        }
+    }
+    if (j.contains("radiance_cascades") && j["radiance_cascades"].is_object()) {
+        const auto& rc = j["radiance_cascades"];
+        s.rc.enabled = rc.value("enabled", false);
+        s.rc.cascades = std::clamp(optInt(rc, "cascades", s.rc.cascades), 3, 5);
+        s.rc.strength = std::clamp(optFloat(rc, "strength", s.rc.strength), 0.f, 4.f);
+        s.rc.bounceFeedback = std::clamp(optFloat(rc, "bounce_feedback", s.rc.bounceFeedback), 0.f, 0.9f);
+        if (rc.contains("volume_dim") && rc["volume_dim"].is_array() && rc["volume_dim"].size() >= 3) {
+            s.rc.volumeDim = {
+                std::clamp(rc["volume_dim"][0].get<int>(), 32, 256),
+                std::clamp(rc["volume_dim"][1].get<int>(), 32, 128),
+                std::clamp(rc["volume_dim"][2].get<int>(), 32, 256),
+            };
+        }
+        if (rc.contains("volume_min")) s.rc.volumeMin = v3(rc["volume_min"], s.rc.volumeMin);
+        if (rc.contains("volume_max")) s.rc.volumeMax = v3(rc["volume_max"], s.rc.volumeMax);
+        s.rc.useHwRayQueryGi = rc.value("use_hw_rayquery_gi", j.value("use_hw_rayquery_gi", false));
+    } else {
+        s.rc.useHwRayQueryGi = j.value("use_hw_rayquery_gi", false);
+    }
+    if (j.contains("froxel_fog") && j["froxel_fog"].is_object()) {
+        const auto& fx = j["froxel_fog"];
+        s.froxel.enabled = fx.value("enabled", false);
+        s.froxel.maxDist = std::clamp(optFloat(fx, "max_dist", s.froxel.maxDist), 40.f, 600.f);
+        if (fx.contains("grid_dim") && fx["grid_dim"].is_array() && fx["grid_dim"].size() >= 3) {
+            s.froxel.gridDim = {
+                std::clamp(fx["grid_dim"][0].get<int>(), 64, 320),
+                std::clamp(fx["grid_dim"][1].get<int>(), 36, 180),
+                std::clamp(fx["grid_dim"][2].get<int>(), 32, 256),
+            };
+        }
+    }
+    if (j.contains("gaussian_splat") && j["gaussian_splat"].is_object()) {
+        const auto& gs = j["gaussian_splat"];
+        s.gaussianSplat.enabled = gs.value("enabled", false);
+        s.gaussianSplat.path = optStr(gs, "path");
+        if (gs.contains("position")) s.gaussianSplat.position = v3(gs["position"], s.gaussianSplat.position);
+        if (gs.contains("rotation_deg")) s.gaussianSplat.rotationDeg = v3(gs["rotation_deg"], s.gaussianSplat.rotationDeg);
+        if (gs.contains("scale")) {
+            if (gs["scale"].is_number()) {
+                float sc = std::max(1e-3f, gs["scale"].get<float>());
+                s.gaussianSplat.scale = glm::vec3(sc);
+            } else {
+                s.gaussianSplat.scale = glm::max(v3(gs["scale"], s.gaussianSplat.scale), glm::vec3(1e-3f));
+            }
+        }
+        s.gaussianSplat.maxShDegree = std::clamp(optInt(gs, "max_sh_degree", s.gaussianSplat.maxShDegree), 0, 3);
+        s.gaussianSplat.opacityScale = std::clamp(optFloat(gs, "opacity_scale", s.gaussianSplat.opacityScale), 0.f, 4.f);
+        s.gaussianSplat.maxSplats = std::clamp(optInt(gs, "max_splats", s.gaussianSplat.maxSplats), 1, 4000000);
+    }
+    if (j.contains("character_25d") && j["character_25d"].is_object()) {
+        s.character25d = parseCharacter25D(j["character_25d"]);
+    }
+    if (j.contains("py_character_2d") && j["py_character_2d"].is_object()) {
+        s.pyChar2d = parsePyChar2D(j["py_character_2d"]);
+    }
+    if (j.contains("volumetric_clouds")) {
+        if (j["volumetric_clouds"].is_boolean()) {
+            s.clouds.enabled = j["volumetric_clouds"].get<bool>();
+        } else if (j["volumetric_clouds"].is_object()) {
+            const auto& vc = j["volumetric_clouds"];
+            s.clouds.enabled = vc.value("enabled", true);
+            s.clouds.coverage = std::clamp(optFloat(vc, "coverage", s.clouds.coverage), 0.f, 1.f);
+            s.clouds.baseAlt = std::max(100.f, optFloat(vc, "base_alt", s.clouds.baseAlt));
+            s.clouds.topAlt = std::max(s.clouds.baseAlt + 200.f, optFloat(vc, "top_alt", s.clouds.topAlt));
+            s.clouds.steps = std::clamp(optInt(vc, "steps", s.clouds.steps), 16, 160);
+            s.clouds.noiseDim = std::clamp(optInt(vc, "noise_dim", s.clouds.noiseDim), 32, 128);
+            s.clouds.density = std::clamp(optFloat(vc, "density", s.clouds.density), 0.002f, 0.25f);
+            s.clouds.silverLining = std::clamp(optFloat(vc, "silver_lining", s.clouds.silverLining), 0.f, 2.f);
+            s.clouds.shadowStrength = std::clamp(optFloat(vc, "shadow_strength", s.clouds.shadowStrength), 0.f, 1.f);
+        }
+    }
+    if (j.contains("cloud_coverage") && j["cloud_coverage"].is_number()) {
+        s.clouds.coverage = std::clamp(j["cloud_coverage"].get<float>(), 0.f, 1.f);
     }
     if (j.contains("fractured_assets") && j["fractured_assets"].is_object()) {
         for (auto& [k, v] : j["fractured_assets"].items()) {
@@ -583,6 +751,12 @@ SceneDesc loadScene(const std::string& path) {
             std::sort(tr.keys.begin(), tr.keys.end(),
                       [](const FaceKeyDesc& a, const FaceKeyDesc& b) { return a.t < b.t; });
             if (!tr.keys.empty()) sh.faceEmotions.push_back(std::move(tr));
+        }
+        if (js.contains("character_25d") && js["character_25d"].is_object()) {
+            sh.character25dOverride = parseCharacter25D(js["character_25d"], s.character25d);
+        }
+        if (js.contains("py_character_2d") && js["py_character_2d"].is_object()) {
+            sh.pyChar2dOverride = parsePyChar2D(js["py_character_2d"], s.pyChar2d, true);
         }
         s.shots.push_back(std::move(sh));
     }

@@ -69,8 +69,9 @@ static RGBA8Level halve(const RGBA8Level& s, bool srgb, bool isNormal = false) {
     return d;
 }
 
-static std::vector<RGBA8Level> mipChain(RGBA8Level base, bool srgb, uint32_t maxSize, bool isNormal = false) {
-    maxSize = std::min<uint32_t>(maxSize, KTX2_MAX_ATLAS_SIZE);
+static std::vector<RGBA8Level> mipChain(RGBA8Level base, bool srgb, uint32_t maxSize, bool isNormal = false,
+                                          uint32_t hardCap = KTX2_MAX_ATLAS_SIZE) {
+    maxSize = std::min<uint32_t>(maxSize, hardCap);
     while (base.width > maxSize || base.height > maxSize) base = halve(base, srgb, isNormal);
     std::vector<RGBA8Level> levels{std::move(base)};
     while (levels.back().width > 4 && levels.back().height > 4) levels.push_back(halve(levels.back(), srgb, isNormal));
@@ -108,9 +109,10 @@ static int encodeTexture(const AssetToolOptions& o) {
     } else if (!o.swizzle.empty()) {
         throw std::runtime_error("unknown --swizzle " + o.swizzle);
     }
-    auto levels = mipChain(std::move(base), o.srgb, (uint32_t)o.maxSize, isNormal);
+    uint32_t cap = std::min<uint32_t>((uint32_t)o.maxSize, KTX2_MAX_COLAB_SIZE);
+    auto levels = mipChain(std::move(base), o.srgb, (uint32_t)o.maxSize, isNormal, cap);
     fs::create_directories(fs::path(o.output).parent_path());
-    writeKtx2BC7(o.output, levels, o.srgb, o.srgb, 1);
+    writeKtx2BC7(o.output, levels, o.srgb, o.srgb, 1, cap);
     std::printf("[tools] %s -> %s (%ux%u, %zu mips, BC7 %s%s, u1)\n", o.input.c_str(), o.output.c_str(), levels[0].width,
                 levels[0].height, levels.size(), o.srgb ? "sRGB" : "linear", isNormal ? " normal-renorm" : "");
     return 0;
@@ -140,7 +142,7 @@ static int encodeHdri(const AssetToolOptions& o) {
         sw = dw;
         sh = dh;
     };
-    uint32_t cap = std::min<uint32_t>((uint32_t)o.maxSize, KTX2_MAX_ATLAS_SIZE);
+    uint32_t cap = std::min<uint32_t>((uint32_t)o.maxSize, KTX2_MAX_COLAB_SIZE);
     while (W > cap || H > cap) halveF(img, W, H);
     float peak = 0.f, sunU = 0.5f, sunV = 0.5f;
     double mean = 0.0, wsum = 0.0;
@@ -190,7 +192,7 @@ static int encodeHdri(const AssetToolOptions& o) {
         halveF(img, W, H);
     }
     fs::create_directories(fs::path(o.output).parent_path());
-    writeKtx2BC7(o.output, levels, false, false, 3);
+    writeKtx2BC7(o.output, levels, false, false, 3, cap);
     json meta = {{"source", fs::path(o.input).filename().string()}, {"encoding", "sqrt-global-u3"}, {"range", range},
                  {"width", levels[0].width}, {"height", levels[0].height}, {"levels", levels.size()}, {"peak", peak},
                  {"mean", mean}, {"sun_uv", {sunU, sunV}}};
