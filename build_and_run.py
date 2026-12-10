@@ -39,6 +39,7 @@ from orchestrator.parallel_runner import (  # noqa: E402
     runtime_env,
 )
 from orchestrator.post_production import compose  # noqa: E402
+from orchestrator.profiles import apply_profile_to_manifest, resolve_profile  # noqa: E402
 from orchestrator.scene_builder import SceneBuilder  # noqa: E402
 from orchestrator.scene_schema import slug  # noqa: E402
 from orchestrator.script_parser import parse_script  # noqa: E402
@@ -161,6 +162,13 @@ def _prepare_job(a, cfg: dict, script_override: str | None, exe: Path, env: dict
         manifest["render_style"] = a.render_style
     if a.biome and not manifest.get("biome"):
         manifest["biome"] = a.biome
+    if a.profile:
+        prof = resolve_profile(a.profile, res=a.res, subframes=a.subframes)
+        manifest = apply_profile_to_manifest(manifest, prof, override_res=bool(a.res))
+    if a.volumetric_clouds is not None:
+        manifest["volumetric_clouds"] = bool(a.volumetric_clouds)
+    if a.paint_mode:
+        manifest["paint_mode"] = a.paint_mode
     (out_dir / "render_scene.json").write_text(json.dumps(manifest, indent=1), encoding="utf-8")
     (out_dir / "events.json").write_text(json.dumps(events, indent=1), encoding="utf-8")
     timings["assets"] = time.time() - t
@@ -221,11 +229,15 @@ def _execute_render_and_post(a, cfg: dict, job: dict, exe: Path, env: dict[str, 
                 for stale in frames_dir.glob("frame_*.png"):
                     stale.unlink()
         frames_dir.mkdir(parents=True, exist_ok=True)
+        prof = resolve_profile(a.profile, res=a.res, subframes=a.subframes) if a.profile else None
+        hard_ceiling_mb = (float(prof["hard_vram_ceiling_gb"]) * 1024.0) if prof else HARD_VRAM_CEILING_MB
+        combined_cap_mb = (float(prof["combined_target_cap_gb"]) * 1024.0) if prof else 3072.0
         scale = 0.5 if a.preview else a.scale
-        vram_limit = a.vram_limit if a.vram_limit is not None else float(rcfg.get("vram_limit", 3.0))
-        if vram_limit * 1024.0 > HARD_VRAM_CEILING_MB:
-            raise SystemExit(f"--vram-limit {vram_limit} GB exceeds hard 3.2 GB ceiling")
-        workers = a.workers if a.workers is not None else rcfg.get("workers", 1)
+        default_vram = float(prof["vram_limit_gb"]) if prof else float(rcfg.get("vram_limit", 3.0))
+        vram_limit = a.vram_limit if a.vram_limit is not None else default_vram
+        if vram_limit * 1024.0 > hard_ceiling_mb:
+            raise SystemExit(f"--vram-limit {vram_limit} GB exceeds hard {hard_ceiling_mb / 1024.0:.2f} GB ceiling")
+        workers = a.workers if a.workers is not None else (prof["workers"] if prof else rcfg.get("workers", 1))
         writer_threads = a.writer_threads if a.writer_threads is not None else int(rcfg.get("writer_threads", 0))
         readback_slots = a.readback_slots if a.readback_slots is not None else int(rcfg.get("readback_slots", 4))
         png_level = a.png_level if a.png_level is not None else int(rcfg.get("png_level", 3))
@@ -233,7 +245,7 @@ def _execute_render_and_post(a, cfg: dict, job: dict, exe: Path, env: dict[str, 
         device_name = a.device_name if a.device_name is not None else (rcfg.get("device_name") or "")
         validation = a.validation or bool(rcfg.get("validation", False))
         fail_val = a.fail_on_validation_error or bool(rcfg.get("fail_on_validation_error", False))
-        subframes = a.subframes if a.subframes is not None else int(rcfg.get("subframes", 0))
+        subframes = a.subframes if a.subframes is not None else (int(prof["subframes"]) if prof else int(rcfg.get("subframes", 0)))
         shutter_angle = a.shutter_angle if a.shutter_angle is not None else float(rcfg.get("shutter_angle", 180.0))
 
         base_cmd = [
@@ -242,6 +254,8 @@ def _execute_render_and_post(a, cfg: dict, job: dict, exe: Path, env: dict[str, 
             "--writer-threads", str(writer_threads), "--readback-slots", str(readback_slots),
             "--png-level", str(png_level),
         ]
+        if prof:
+            base_cmd += ["--profile", prof["name"], "--max-tex-size", str(prof["max_tex_size"])]
         if subframes > 0:
             base_cmd += ["--subframes", str(subframes)]
         if a.shutter_angle is not None or abs(shutter_angle - 180.0) > 1e-3:
@@ -270,6 +284,7 @@ def _execute_render_and_post(a, cfg: dict, job: dict, exe: Path, env: dict[str, 
             exe=exe, manifest=manifest, out_dir=out_dir, base_cmd=base_cmd,
             workers=workers, vram_limit_gb=vram_limit, first_frame=first_f, last_frame=last_f,
             scale=scale, readback_slots=readback_slots, env=env, log=log,
+            hard_ceiling_mb=hard_ceiling_mb, combined_target_mb=combined_cap_mb,
         )
         timings["render"] = time.time() - t
         if vr:
@@ -279,8 +294,8 @@ def _execute_render_and_post(a, cfg: dict, job: dict, exe: Path, env: dict[str, 
                 f"driver {vr.get('driver_heap_usage_peak_mb', 0.0):.1f} MB) -> {report.relative_to(ROOT)}")
             if vr["peak_mb"] > vram_limit * 1024.0:
                 raise SystemExit(f"peak VRAM {vr['peak_mb']:.1f} MB exceeds --vram-limit {vram_limit} GB")
-            if vr["peak_mb"] > HARD_VRAM_CEILING_MB or vr.get("driver_heap_usage_peak_mb", 0.0) > HARD_VRAM_CEILING_MB:
-                raise SystemExit(f"VRAM exceeded hard 3.2 GB ceiling (peak={vr['peak_mb']:.1f} MB)")
+            if vr["peak_mb"] > hard_ceiling_mb or vr.get("driver_heap_usage_peak_mb", 0.0) > hard_ceiling_mb:
+                raise SystemExit(f"VRAM exceeded hard {hard_ceiling_mb / 1024.0:.2f} GB ceiling (peak={vr['peak_mb']:.1f} MB)")
         # Verify exact contiguous frame completeness for [first_f, last_f] (zero gaps/empty PNGs)
         expected_n = last_f - first_f + 1
         missing = [f for f in range(first_f, last_f + 1)
@@ -388,6 +403,15 @@ def main():
     ap.add_argument("--height", type=int, help="output height (overrides the script)")
     ap.add_argument("--fps", type=int, help="frame rate (overrides the script)")
     ap.add_argument("--out-name", help="write frames to output/<name>/ and the video to output/<name>.mp4")
+    ap.add_argument("--profile", choices=["auto", "local_4gb", "local_overdrive", "colab_overdrive"], default=None,
+                    help="hardware profile (auto | local_4gb | local_overdrive | colab_overdrive)")
+    ap.add_argument("--res", choices=["720p", "1080p", "4k"], default=None, help="output resolution preset")
+    ap.add_argument("--volumetric-clouds", dest="volumetric_clouds", action="store_true", default=None,
+                    help="enable volumetric raymarched clouds")
+    ap.add_argument("--no-volumetric-clouds", dest="volumetric_clouds", action="store_false",
+                    help="disable volumetric raymarched clouds")
+    ap.add_argument("--paint-mode", choices=["off", "subtle_gouache", "impasto_oil"], default=None,
+                    help="stylized paint post-process mode")
     a = ap.parse_args()
     t_all = time.time()
     cfg = load_project_defaults(ROOT, Path(a.config) if a.config else None)

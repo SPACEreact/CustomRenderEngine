@@ -6,3 +6,6 @@ assets/volumes/
 assets/downloads/
 assets/.cache.json
 __pycache__/
+tmp_refs/
+
+_archive/

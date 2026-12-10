@@ -37,6 +37,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from orchestrator.asset_pipeline.manager import AssetManager, check_ktx2_bc7
+from orchestrator.parallel_runner import engine_binary_path
 from orchestrator.char_rig import glb_total_vertices, read_vcache_header
 from orchestrator.char_sdf_kit import (
     Clip,
@@ -218,7 +219,7 @@ def main() -> int:
     lookdev_tex = ROOT / "output" / "film_01" / "01_lookdev" / "tex_fabric_painterly.png"
     if lookdev_tex.exists():
         am = AssetManager(ROOT, lambda _m: None)
-        am.engine = ROOT / "engine_core" / "build" / "engine_core.exe"
+        am.engine = engine_binary_path(ROOT / "engine_core" / "build") or (ROOT / "engine_core" / "build" / "engine_core")
         am.shader_dir = ROOT / "engine_core" / "build" / "shaders"
         cloth_glb = cache_dir / "film01_cloth.glb"
         fab = am.ronin_fabric_materials(lookdev_tex, ronin_glb=char_glb,

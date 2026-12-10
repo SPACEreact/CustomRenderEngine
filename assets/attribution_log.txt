@@ -1,4 +1,4 @@
-# Third-party assets used by the render pipeline (generated 2026-12-07)
+# Third-party assets used by the render pipeline (generated 2026-12-08)
 
 code-built-character-skill (Pure-NumPy SDF Character Sculpting, Thick Sheet/Braid Kit, Soft 2-Bone IK & CIE L* Curvature Gates) (code_built_character_skill)
   author:  luccacerfz
@@ -23,6 +23,18 @@ Dutch Ship Medium (dutch_ship_medium)
   license: CC0 1.0
   source:  Poly Haven - https://polyhaven.com/a/dutch_ship_medium
   file:    overhaul_assets\ships\dutch_ship_medium
+
+ez-tree (Procedural 3D Curved Trees -> Headless Hero Maple .glb Export) (ez_tree)
+  author:  Daniel Greenheck
+  license: MIT License
+  source:  GitHub - https://github.com/dgreenheck/ez-tree
+  file:    orchestrator\ez_tree_export.mjs, orchestrator\tree_gen.py, orchestrator\asset_pipeline\manager.py
+
+Mixkit: Aggressive monster beast roar (mixkit_aggressive_monster_beast_roar_14)
+  author:  Mixkit Sound Effects
+  license: Mixkit Sound Effects Free License
+  source:  Mixkit - https://mixkit.co/free-sound-effects/monster/
+  file:    assets\audio\mixkit\mixkit-aggressive-monster-beast-roar-14.wav
 
 Mixkit: Cinematic mystery heartbeat transition (mixkit_cinematic_mystery_heartbeat_transition_492)
   author:  Mixkit Sound Effects
@@ -60,6 +72,12 @@ Mixkit: Forest Mist Whispers (mixkit_forest_mist_whispers_148)
   source:  Mixkit - https://mixkit.co/free-stock-music/ambient/
   file:    assets\audio\mixkit\mixkit-forest-mist-whispers-148.mp3
 
+Mixkit: Horror impact (mixkit_horror_impact_773)
+  author:  Mixkit Sound Effects
+  license: Mixkit Sound Effects Free License
+  source:  Mixkit - https://mixkit.co/free-sound-effects/horror/
+  file:    assets\audio\mixkit\mixkit-horror-impact-773.wav
+
 Mixkit: Movie trailer whoosh hit (mixkit_movie_trailer_whoosh_hit_2919)
   author:  Mixkit Sound Effects
   license: Mixkit Sound Effects Free License
@@ -84,17 +102,47 @@ Mixkit: Strong wild wind in a storm (mixkit_strong_wild_wind_in_a_storm_2407)
   source:  Mixkit - https://mixkit.co/free-sound-effects/storm/
   file:    assets\audio\mixkit\mixkit-strong-wild-wind-in-a-storm-2407.wav
 
+Mixkit: Tree branch brake (mixkit_tree_branch_brake_2943)
+  author:  Mixkit Sound Effects
+  license: Mixkit Sound Effects Free License
+  source:  Mixkit - https://mixkit.co/free-sound-effects/discover/branch/
+  file:    assets\audio\mixkit\mixkit-tree-branch-brake-2943.wav
+
 Mixkit: Wind blowing ambience (mixkit_wind_blowing_ambience_2658)
   author:  Mixkit Sound Effects
   license: Mixkit Sound Effects Free License
   source:  Mixkit - https://mixkit.co/free-sound-effects/wind/
   file:    assets\audio\mixkit\mixkit-wind-blowing-ambience-2658.wav
 
+Mixkit: Zombie monster growl (mixkit_zombie_monster_growl_1973)
+  author:  Mixkit Sound Effects
+  license: Mixkit Sound Effects Free License
+  source:  Mixkit - https://mixkit.co/free-sound-effects/monster/
+  file:    assets\audio\mixkit\mixkit-zombie-monster-growl-1973.wav
+
+NeDO (Native Linux CUDA 12 Neural Cloth Solver Integration & .vcache Baker) (nedo_cloth)
+  author:  zhojyu
+  license: Apache License 2.0
+  source:  GitHub - https://github.com/zhojyu/nedo
+  file:    orchestrator\nedo_cloth_baker.py, colab\setup_colab.sh, colab\overdrive_runner.ipynb
+
 NeuralSpecOcean (Coastal 512x256 FP16 Swash/Foam Solver, Boulder Deflection & Bio-Optical Shaders) (neuralspecocean)
   author:  bgbg108555 and NeuralSpecOcean Contributors
   license: MIT License
   source:  GitHub - https://github.com/bgbg108555/NeuralSpecOcean
   file:    engine_core\shaders\coastal_common.glsl, coastal_shallow_water.comp, ocean.{vert,frag}, lighting.comp
+
+threejs-stylized-paint-shader (Temporally Stable Triplanar Bristle Comb, Impasto Oil & Gouache Post Pass) (stylized_paint_shader)
+  author:  SeloSlav
+  license: MIT License
+  source:  GitHub - https://github.com/SeloSlav/threejs-stylized-paint-shader
+  file:    engine_core\shaders\stylized_paint.comp
+
+SunshineClouds2 (Compute Volumetric Cloud Noise Bake, Sun-Angle Color Shifting & Ground Shadow Map) (sunshine_clouds2)
+  author:  Bonkahe
+  license: MIT License
+  source:  GitHub - https://github.com/Bonkahe/SunshineClouds2
+  file:    engine_core\src\VolumetricClouds.{hpp,cpp}, engine_core\shaders\{cloud_noise_bake,cloud_shadow,volumetric_clouds}.comp
 
 The Sky Is On Fire (the_sky_is_on_fire)
   author:  Greg Zaal, Rico Cilliers
