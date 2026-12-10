@@ -7,6 +7,7 @@ the audio synthesiser and the post-production layer so picture and sound stay in
 """
 from __future__ import annotations
 
+import copy
 import math
 import re
 from pathlib import Path
@@ -86,7 +87,9 @@ def _is_subsurface_mat(name: str, preset: str = "") -> bool:
 
 def _mat_entry(mat: dict, name: str = "", tint=None, emissive=None, roughness_scale=None, metallic_scale=None,
                normal_strength: float = 1.0, subsurface: float | None = None, wind_sway: float = 0.0,
-               face_sdf: bool = False, face_slot: int = 0, char_shading: bool = False) -> dict:
+               face_sdf: bool = False, face_slot: int = 0, char_shading: bool = False,
+               pom_scale: float | None = None, procedural_material: str = "none",
+               proc_scale: float = 1.0, proc_weathering: float = 0.55, proc_strength: float = 1.0) -> dict:
     has_orm = bool(mat.get("orm"))
     if roughness_scale is None:
         roughness_scale = 1.0 if has_orm else float(mat.get("roughness", 0.784))
@@ -94,6 +97,9 @@ def _mat_entry(mat: dict, name: str = "", tint=None, emissive=None, roughness_sc
         metallic_scale = 1.0 if has_orm else float(mat.get("metallic", 0.0))
     if subsurface is None:
         subsurface = 0.6 if _is_subsurface_mat(name, mat.get("preset", "")) else 0.0
+    if pom_scale is None:
+        s_low = (name + " " + mat.get("preset", "")).lower()
+        pom_scale = 0.028 if any(k in s_low for k in ("torii", "bark", "stone", "rock", "lantern", "cliff")) else 0.0
     entry = {
         "albedo": mat.get("albedo", ""), "normal": mat.get("normal", ""), "orm": mat.get("orm", ""),
         "tint": list(tint) if tint is not None else [1, 1, 1],
@@ -104,6 +110,13 @@ def _mat_entry(mat: dict, name: str = "", tint=None, emissive=None, roughness_sc
         "subsurface": round(float(subsurface), 4),
         "wind_sway": round(float(wind_sway), 4),
     }
+    if pom_scale > 0.0:
+        entry["pom_scale"] = round(float(pom_scale), 4)
+    if procedural_material and procedural_material != "none":
+        entry["procedural_material"] = str(procedural_material)
+        entry["proc_scale"] = round(float(proc_scale), 4)
+        entry["proc_weathering"] = round(float(proc_weathering), 4)
+        entry["proc_strength"] = round(float(proc_strength), 4)
     if face_sdf:
         entry["face_sdf"] = True
         entry["face_slot"] = int(face_slot)
@@ -171,6 +184,9 @@ class SceneBuilder:
         no_overlays = bool(scene.get("post", {}).get("no_overlays", False) or self.is_tsushima)
         manifest = {"width": scene["width"], "height": scene["height"], "fps": fps,
                     "render_style": self.render_style, "biome": self.biome,
+                    "volumetric_clouds": bool(scene.get("volumetric_clouds", False)),
+                    "cloud_coverage": float(scene.get("cloud_coverage", 0.52)),
+                    "paint_mode": str(scene.get("paint_mode", "off")),
                     "frames_dir": str((out_dir / "frames").relative_to(self.root)),
                     "shadow_map_size": shadow_size, "meshes": {}, "materials": {}, "volumes": {}, "shots": [],
                     "impostors": [], "hero_meshes": [], "fractured_assets": {}, "lod_error_pixels": 1.0,
@@ -243,7 +259,7 @@ class SceneBuilder:
             wind_cfg["dir"] = [round(float(x), 4) for x in wdir]
             grass_cfg = {"enabled": True, **bcfg["grass"]}
             if ts_ov.get("grass_count"):
-                grass_cfg["count"] = max(1000, min(int(ts_ov["grass_count"]), 500000))
+                grass_cfg["count"] = max(1000, min(int(ts_ov["grass_count"]), 2000000))
             mh_y, _ = tsushima_terrain_field(4.2, -26.2)
             fol_cfg = {
                 "enabled": True, **bcfg["foliage_particles"],
@@ -251,7 +267,7 @@ class SceneBuilder:
                 "canopy_radius": 9.5,
             }
             if ts_ov.get("leaf_count"):
-                fol_cfg["count"] = max(512, min(int(ts_ov["leaf_count"]), 65536))
+                fol_cfg["count"] = max(512, min(int(ts_ov["leaf_count"]), 1000000))
             manifest["wind"] = wind_cfg
             manifest["grass"] = grass_cfg
             manifest["foliage_particles"] = fol_cfg
@@ -323,6 +339,7 @@ class SceneBuilder:
                     manifest["materials"][f"{mid}#{pi}"] = _mat_entry(
                         part, name=part["name"], tint=part["tint"],
                         subsurface=part["subsurface"], wind_sway=part["wind_sway"],
+                        pom_scale=0.030 if pi == 0 else 0.0,
                     )
                 manifest["materials"][mid] = manifest["materials"][f"{mid}#0"]
                 self.bounds[mid] = (np.array(mh["bounds"]["min"]), np.array(mh["bounds"]["max"]))
@@ -357,6 +374,12 @@ class SceneBuilder:
             t_global += n / fps
         manifest["total_frames"] = frame
         manifest["duration"] = t_global
+        if isinstance(scene.get("character_25d"), dict):
+            manifest["character_25d"] = copy.deepcopy(scene["character_25d"])
+        if isinstance(scene.get("py_character_2d"), dict) and scene["py_character_2d"].get("enabled"):
+            from .py_char_2d import prepare_py_character_2d_for_manifest
+            manifest["py_character_2d"] = copy.deepcopy(scene["py_character_2d"])
+            manifest = prepare_py_character_2d_for_manifest(manifest, root=self.root)
         self.assets.save()
         return {"manifest": manifest, "events": events}
 

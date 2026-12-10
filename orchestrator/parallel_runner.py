@@ -343,8 +343,8 @@ def estimate_scene_vram_mb(manifest: dict, scale: float = 1.0, readback_slots: i
 
 
 def compute_safe_workers(requested: str | int, est_worker_mb: float, vram_limit_gb: float,
-                         max_jobs: int, log=print) -> int:
-    """Determine safe concurrent GPU worker count keeping combined VRAM strictly < 3.0 GB (incl. 200 MB/proc WDDM)."""
+                         max_jobs: int, log=print, combined_target_mb: float = COMBINED_TARGET_CAP_MB) -> int:
+    """Determine safe concurrent GPU worker count keeping combined VRAM within the active profile cap."""
     if max_jobs <= 1:
         return 1
     is_auto = isinstance(requested, str) and requested.strip().lower() == "auto"
@@ -352,18 +352,20 @@ def compute_safe_workers(requested: str | int, est_worker_mb: float, vram_limit_
     if req_n <= 1:
         return 1
 
-    combined_cap_mb = min(vram_limit_gb * 1024.0, COMBINED_TARGET_CAP_MB)
-    effective_per_worker = est_worker_mb + WDDM_DRIVER_OVERHEAD_MB
+    combined_cap_mb = min(vram_limit_gb * 1024.0, combined_target_mb)
+    driver_overhead = WDDM_DRIVER_OVERHEAD_MB if platform.system() == "Windows" else 256.0
+    effective_per_worker = est_worker_mb + driver_overhead
     live = query_gpu_vram()
     live_cap_mb = combined_cap_mb
     if live is not None:
         live_cap_mb = max(effective_per_worker, live["free_mb"] - LIVE_FREE_MARGIN_MB)
     usable_mb = min(combined_cap_mb, live_cap_mb)
     max_safe = max(1, int(usable_mb // effective_per_worker))
-    chosen = min(req_n, max_jobs, max_safe, 3 if is_auto else max_jobs)
+    auto_cap = 3 if (is_auto and combined_cap_mb <= 4096.0) else (8 if is_auto else max_jobs)
+    chosen = min(req_n, max_jobs, max_safe, auto_cap)
 
     gpu_note = f", live free {live['free_mb']:.0f} MB" if live else ""
-    log(f"[parallel] VRAM governor: est {est_worker_mb:.0f} MB + {WDDM_DRIVER_OVERHEAD_MB:.0f} MB WDDM/worker, "
+    log(f"[parallel] VRAM governor: est {est_worker_mb:.0f} MB + {driver_overhead:.0f} MB driver/worker, "
         f"cap {usable_mb:.0f} MB{gpu_note} -> {chosen} GPU worker(s) (requested={requested})")
     return chosen
 
@@ -433,7 +435,8 @@ def split_frame_chunks(manifest: dict, first_frame: int, last_frame: int, n_work
     return chunks
 
 
-def _merge_vram_reports(reports: list[dict], limit_mb: float, workers: int) -> dict:
+def _merge_vram_reports(reports: list[dict], limit_mb: float, workers: int,
+                        hard_ceiling_mb: float = HARD_VRAM_CEILING_MB) -> dict:
     base = copy.deepcopy(reports[0])
     sum_peak = sum(float(r.get("peak_mb", 0.0)) for r in reports)
     max_peak = max(float(r.get("peak_mb", 0.0)) for r in reports)
@@ -441,12 +444,14 @@ def _merge_vram_reports(reports: list[dict], limit_mb: float, workers: int) -> d
     max_driver = max(float(r.get("driver_heap_usage_peak_mb", 0.0)) for r in reports)
     sum_val_err = sum(int(r.get("validation_errors", 0)) for r in reports)
     sum_val_warn = sum(int(r.get("validation_warnings", 0)) for r in reports)
+    avg_ms_vals = [float(r["avg_frame_ms"]) for r in reports if r.get("avg_frame_ms")]
+    rc_ms_vals = [float(r["rc_pass_ms"]) for r in reports if r.get("rc_pass_ms")]
     by_cat: dict[str, float] = {}
     for r in reports:
         for k, v in (r.get("by_category_peak_mb") or {}).items():
             by_cat[k] = round(by_cat.get(k, 0.0) + float(v), 3)
 
-    combined_ok = (sum_peak <= limit_mb) and (sum_peak <= HARD_VRAM_CEILING_MB) and (max_driver <= HARD_VRAM_CEILING_MB)
+    combined_ok = (sum_peak <= limit_mb) and (sum_peak <= hard_ceiling_mb) and (max_driver <= hard_ceiling_mb)
     base.update({
         "limit_mb": limit_mb,
         "peak_mb": round(sum_peak, 3),
@@ -461,6 +466,10 @@ def _merge_vram_reports(reports: list[dict], limit_mb: float, workers: int) -> d
         "validation_warnings": sum_val_warn,
         "by_category_peak_mb": by_cat,
     })
+    if avg_ms_vals:
+        base["avg_frame_ms"] = round(sum(avg_ms_vals) / len(avg_ms_vals), 3)
+    if rc_ms_vals:
+        base["rc_pass_ms"] = round(sum(rc_ms_vals) / len(rc_ms_vals), 3)
     return base
 
 
@@ -537,12 +546,15 @@ def run_parallel_render(
     readback_slots: int,
     env: dict[str, str],
     log=print,
+    hard_ceiling_mb: float = HARD_VRAM_CEILING_MB,
+    combined_target_mb: float = COMBINED_TARGET_CAP_MB,
 ) -> dict | None:
     """Run single or multi-worker VRAM-governed GPU rendering and return merged vram_report dict."""
     total_frames = last_frame - first_frame + 1
     est_mb = estimate_scene_vram_mb(manifest, scale=scale, readback_slots=readback_slots,
                                     prev_report=out_dir / "vram_report.json")
-    n_workers = compute_safe_workers(workers, est_mb, vram_limit_gb, max_jobs=max(1, total_frames // 4), log=log)
+    n_workers = compute_safe_workers(workers, est_mb, vram_limit_gb, max_jobs=max(1, total_frames // 4),
+                                     log=log, combined_target_mb=combined_target_mb)
     chunks = split_frame_chunks(manifest, first_frame, last_frame, n_workers)
 
     if len(chunks) == 1:
@@ -558,9 +570,10 @@ def run_parallel_render(
     assert chunks[0][0] == first_frame and chunks[-1][1] == last_frame
     assert all(chunks[i][1] + 1 == chunks[i + 1][0] for i in range(len(chunks) - 1))
 
-    # Multi-worker parallel render: enforce per-worker cap so sum + WDDM overhead stays < 3.0 GB
-    combined_cap_mb = min(vram_limit_gb * 1024.0, COMBINED_TARGET_CAP_MB)
-    per_worker_gb = max(0.5, (combined_cap_mb - WDDM_DRIVER_OVERHEAD_MB * len(chunks)) / (len(chunks) * 1024.0))
+    # Multi-worker parallel render: enforce per-worker cap so sum + driver overhead stays within profile cap
+    combined_cap_mb = min(vram_limit_gb * 1024.0, combined_target_mb)
+    driver_overhead = WDDM_DRIVER_OVERHEAD_MB if platform.system() == "Windows" else 256.0
+    per_worker_gb = max(0.5, (combined_cap_mb - driver_overhead * len(chunks)) / (len(chunks) * 1024.0))
     worker_base = _adjust_worker_threads(base_cmd, len(chunks))
     log(f"[parallel] launching {len(chunks)} GPU workers: "
         + ", ".join(f"w{i}=[{a}:{b}]" for i, (a, b) in enumerate(chunks))
@@ -622,7 +635,8 @@ def run_parallel_render(
     _merge_destruction_stats(worker_dirs, out_dir)
     merged = None
     if reports:
-        merged = _merge_vram_reports(reports, limit_mb=vram_limit_gb * 1024.0, workers=len(chunks))
+        merged = _merge_vram_reports(reports, limit_mb=vram_limit_gb * 1024.0, workers=len(chunks),
+                                     hard_ceiling_mb=hard_ceiling_mb)
         (out_dir / "vram_report.json").write_text(json.dumps(merged, indent=2) + "\n", encoding="utf-8")
     for wd in worker_dirs:
         shutil.rmtree(wd, ignore_errors=True)

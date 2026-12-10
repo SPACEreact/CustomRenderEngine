@@ -21,8 +21,10 @@ import hashlib
 import json
 import math
 import os
+import platform
 import shutil
 import subprocess
+import sys
 from pathlib import Path
 
 import numpy as np
@@ -66,6 +68,50 @@ def detect_nedo_wsl(nedo_dir: str | None = None) -> dict:
         return {"available": False, "reason": f"NeDO repo or Linux CUDA torch unavailable at {repo}"}
     except Exception as exc:  # noqa: BLE001
         return {"available": False, "reason": f"NeDO WSL check failed: {exc}"}
+
+
+def detect_nedo_linux_cuda(nedo_dir: str | None = None) -> dict:
+    """Read-only probe for native Linux + CUDA 12 + zhojyu/nedo (Colab Pro+ L4/A100/G4)."""
+    if platform.system() != "Linux":
+        return {"available": False, "reason": f"host OS is {platform.system()} (native nedo-cuda requires Linux)"}
+
+    candidates = [
+        nedo_dir,
+        os.environ.get("NEDO_REPO", ""),
+        str(Path.cwd() / "third_party" / "nedo"),
+        str(Path.cwd() / "tmp_refs" / "nedo"),
+        "/content/nedo",
+        "/opt/nedo",
+    ]
+    repo_path = next((Path(p) for p in candidates if p and (Path(p) / "rollout.py").exists()), None)
+    if repo_path is None:
+        return {"available": False, "reason": "zhojyu/nedo repository with rollout.py not found"}
+
+    cuda_ok = False
+    cuda_info = ""
+    try:
+        r = subprocess.run(["nvidia-smi", "--query-gpu=name,driver_version", "--format=csv,noheader"],
+                           capture_output=True, text=True, timeout=4)
+        if r.returncode == 0 and r.stdout.strip():
+            cuda_ok = True
+            cuda_info = r.stdout.strip().splitlines()[0]
+    except Exception:  # noqa: BLE001
+        pass
+
+    if not cuda_ok:
+        return {"available": False, "reason": "CUDA GPU not visible via nvidia-smi"}
+
+    try:
+        chk = subprocess.run(
+            [sys.executable, "-c", "import torch; assert torch.cuda.is_available(), torch.__version__"],
+            capture_output=True, text=True, timeout=8,
+        )
+        if chk.returncode != 0:
+            return {"available": False, "reason": f"PyTorch CUDA unavailable: {(chk.stderr or chk.stdout).strip()}"}
+    except Exception as exc:  # noqa: BLE001
+        return {"available": False, "reason": f"PyTorch CUDA probe failed: {exc}"}
+
+    return {"available": True, "repo": str(repo_path), "gpu": cuda_info}
 
 
 # ------------------------------------------- samurai cloak + scarf rest mesh
@@ -493,10 +539,18 @@ def bake_cloth(out_dir: Path, colliders_path: Path, wind_cfg: dict | None = None
     fps = float(coll["fps"])
     frame_count = int(len(coll["joint_pos"]))
 
+    probe_cuda = detect_nedo_linux_cuda(nedo_dir)
     probe = detect_nedo_wsl(nedo_dir)
     chosen = backend.lower()
     if chosen == "auto":
-        chosen = "nedo-wsl" if probe["available"] else "verlet"
+        if probe_cuda["available"]:
+            chosen = "nedo-cuda"
+        elif probe["available"]:
+            chosen = "nedo-wsl"
+        else:
+            chosen = "verlet"
+    elif chosen == "nedo-cuda" and not probe_cuda["available"]:
+        raise RuntimeError(f"Requested backend='nedo-cuda', but probe failed: {probe_cuda['reason']}")
     elif chosen == "nedo-wsl" and not probe["available"]:
         chosen = "verlet"
 
@@ -540,7 +594,14 @@ def bake_cloth(out_dir: Path, colliders_path: Path, wind_cfg: dict | None = None
         bdir = Path(export_colab_dir) if export_colab_dir else (out_dir / "nedo_colab_bundle")
         export_nedo_colab_bundle(bdir, glb_prims, colliders_path, wind_cfg, fps)
 
-    if chosen == "nedo-wsl" and probe["available"]:
+    if chosen == "nedo-cuda" and probe_cuda["available"]:
+        bdir = out_dir / f"nedo_cuda_work_{name}"
+        export_nedo_colab_bundle(bdir, glb_prims, colliders_path, wind_cfg, fps)
+        subprocess.run(
+            [sys.executable, "run_nedo_bake.py", "--nedo-dir", probe_cuda["repo"], "--out", str(vcache_path)],
+            cwd=str(bdir), check=True,
+        )
+    elif chosen == "nedo-wsl" and probe["available"]:
         bdir = out_dir / "nedo_wsl_work"
         export_nedo_colab_bundle(bdir, glb_prims, colliders_path, wind_cfg, fps)
         wsl_path = subprocess.check_output([probe["wsl"], "wslpath", "-u", str(bdir.resolve())], text=True).strip()
@@ -550,7 +611,7 @@ def bake_cloth(out_dir: Path, colliders_path: Path, wind_cfg: dict | None = None
         shutil.copy2(bdir / "cloth_sim.vcache", vcache_path)
     else:
         frames_pos = _bake_verlet_cloth(rest_pos, tris, sim_meta, coll, wind_cfg, fps)
-        write_vcache(vcache_path, frames_pos, fps=fps, flags=0)
+        write_vcache(vcache_path, frames_pos, flags=0)
 
     hdr = read_vcache_header(vcache_path)
     if hdr["vertex_count"] != glb_v:
@@ -715,10 +776,18 @@ def bake_ronin_scarf(out_dir: Path, colliders_path: Path, wind_cfg: dict | None 
     coll = np.load(colliders_path)
     fps = float(coll["fps"])
 
+    probe_cuda = detect_nedo_linux_cuda(nedo_dir)
     probe = detect_nedo_wsl(nedo_dir)
     chosen = backend.lower()
     if chosen == "auto":
-        chosen = "nedo-wsl" if probe["available"] else "verlet"
+        if probe_cuda["available"]:
+            chosen = "nedo-cuda"
+        elif probe["available"]:
+            chosen = "nedo-wsl"
+        else:
+            chosen = "verlet"
+    elif chosen == "nedo-cuda" and not probe_cuda["available"]:
+        raise RuntimeError(f"Requested backend='nedo-cuda', but probe failed: {probe_cuda['reason']}")
     elif chosen == "nedo-wsl" and not probe["available"]:
         chosen = "verlet"
 
@@ -747,9 +816,21 @@ def bake_ronin_scarf(out_dir: Path, colliders_path: Path, wind_cfg: dict | None 
     if glb_v != total_verts:
         raise RuntimeError(f"ronin_scarf vertex mismatch: python={total_verts} vs glb={glb_v}")
 
-    # Run vectorized XPBD Verlet cloth solver (keep collar & chest lapel serene, billow rear tails strongly!)
-    frames_pos = _bake_verlet_cloth(p0["pos"], p0["idx"], sim_meta, coll, wind_cfg, fps)
-    write_vcache(vcache_path, frames_pos, fps=fps, flags=0)
+    if chosen == "nedo-cuda" and probe_cuda["available"]:
+        bdir = out_dir / f"nedo_cuda_work_{name}"
+        export_nedo_colab_bundle(
+            bdir,
+            [{"pos": p0["pos"], "nrm": nrm, "uv": p0["uv"], "idx": p0["idx"], "material": 0}],
+            colliders_path, wind_cfg, fps,
+        )
+        subprocess.run(
+            [sys.executable, "run_nedo_bake.py", "--nedo-dir", probe_cuda["repo"], "--out", str(vcache_path)],
+            cwd=str(bdir), check=True,
+        )
+    else:
+        # Run vectorized XPBD Verlet cloth solver (keep collar & chest lapel serene, billow rear tails strongly!)
+        frames_pos = _bake_verlet_cloth(p0["pos"], p0["idx"], sim_meta, coll, wind_cfg, fps)
+        write_vcache(vcache_path, frames_pos, fps=fps, flags=0)
 
     hdr = read_vcache_header(vcache_path)
     if hdr["vertex_count"] != glb_v:
@@ -773,19 +854,60 @@ def bake_ronin_scarf(out_dir: Path, colliders_path: Path, wind_cfg: dict | None 
     return meta
 
 
+def bake_storyboard_cloth(storyboard_path: Path, out_dir: Path, backend: str = "auto",
+                          nedo_dir: str | None = None, force: bool = False) -> list[dict]:
+    """Batch-bake cloth .vcache caches for every shot referenced in a storyboard JSON."""
+    sb = json.loads(Path(storyboard_path).read_text(encoding="utf-8"))
+    out_dir = Path(out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    wind_cfg = sb.get("wind") or {"dir": [0.92, 0.0, 0.38], "speed": 9.5, "gust_speed": 14.0, "gust_strength": 1.4}
+    results = []
+    seen_pairs: set[tuple[str, str]] = set()
+    shots = sb.get("shots") or [{"id": "default_shot"}]
+    for idx, sh in enumerate(shots):
+        coll_cand = Path(sh.get("colliders") or (out_dir / "char_colliders.npz"))
+        if not coll_cand.exists():
+            alt = out_dir / "film01_colliders.npz"
+            if alt.exists():
+                coll_cand = alt
+            else:
+                continue
+        cname = str(sh.get("cloth_name") or (f"shot_{idx + 1:02d}_cloth" if sh.get("colliders") else "film01_cloth"))
+        key = (str(coll_cand.resolve()), cname)
+        if key in seen_pairs:
+            continue
+        seen_pairs.add(key)
+        res = bake_ronin_scarf(
+            out_dir, coll_cand, wind_cfg=sh.get("wind") or wind_cfg,
+            backend=backend, nedo_dir=nedo_dir, name=cname, force=force,
+        )
+        results.append(res)
+    if not results:
+        default_coll = out_dir / "char_colliders.npz"
+        if default_coll.exists():
+            results.append(bake_cloth(out_dir, default_coll, wind_cfg=wind_cfg,
+                                      backend=backend, nedo_dir=nedo_dir, force=force))
+    return results
+
+
 if __name__ == "__main__":
     import argparse
     ap = argparse.ArgumentParser(description="Offline NeDO / XPBD Verlet cloth .vcache baker")
     ap.add_argument("--colliders", default="assets/cache/char_colliders.npz")
     ap.add_argument("--out", default="assets/cache")
-    ap.add_argument("--backend", default="auto", choices=["auto", "nedo-wsl", "verlet", "colab-bundle"])
+    ap.add_argument("--backend", default="auto", choices=["auto", "nedo-cuda", "nedo-wsl", "verlet", "colab-bundle"])
     ap.add_argument("--nedo-dir", default=None)
     ap.add_argument("--export-colab-bundle", default=None)
+    ap.add_argument("--storyboard", default=None, help="Batch bake all shots from storyboard.json")
     ap.add_argument("--force", action="store_true")
     args = ap.parse_args()
-    res = bake_cloth(
-        Path(args.out), Path(args.colliders), backend=args.backend, nedo_dir=args.nedo_dir,
-        export_colab_dir=Path(args.export_colab_bundle) if args.export_colab_bundle else None,
-        force=args.force,
-    )
+    if args.storyboard:
+        res = bake_storyboard_cloth(Path(args.storyboard), Path(args.out), backend=args.backend,
+                                    nedo_dir=args.nedo_dir, force=args.force)
+    else:
+        res = bake_cloth(
+            Path(args.out), Path(args.colliders), backend=args.backend, nedo_dir=args.nedo_dir,
+            export_colab_dir=Path(args.export_colab_bundle) if args.export_colab_bundle else None,
+            force=args.force,
+        )
     print(json.dumps(res, indent=2))

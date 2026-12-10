@@ -32,6 +32,7 @@ from .custom_char import CHAR_CONFIG, bake_custom_ronin
 from .emotions import get_preset
 from .look_presets import resolve_look
 from .nedo_cloth_baker import bake_ronin_scarf
+from .parallel_runner import engine_binary_path
 from .scene_builder import BIOME_CONFIGS, _mat_entry, trs
 
 
@@ -185,14 +186,15 @@ def _build_base_tsushima_env(root: Path, out_assets: Path, assets: AssetManager,
 
     materials = {
         "tsushima_terrain_mat": _mat_entry(terrain_mat, name="tsushima_terrain"),
-        "torii_mat":            _mat_entry(torii_mat, name="torii"),
-        "rock_mat":             _mat_entry(rock_mat, name="rock"),
+        "torii_mat":            _mat_entry(torii_mat, name="torii", pom_scale=0.032),
+        "rock_mat":             _mat_entry(rock_mat, name="rock", pom_scale=0.036),
         "maple":                _mat_entry(maple["parts"][0], name="maple_bark", tint=maple["parts"][0]["tint"],
-                                           subsurface=0.0, wind_sway=0.10),
+                                           subsurface=0.0, wind_sway=0.10, pom_scale=0.030),
     }
     for pi, part in enumerate(maple["parts"]):
         materials[f"maple#{pi}"] = _mat_entry(part, name=part["name"], tint=part["tint"],
-                                              subsurface=part["subsurface"], wind_sway=part["wind_sway"])
+                                              subsurface=part["subsurface"], wind_sway=part["wind_sway"],
+                                              pom_scale=0.030 if pi == 0 else 0.0)
 
     wind_cfg = {**bcfg["wind"], "dir": [0.96, 0.0, 0.28], "speed": 9.2, "gust_strength": 1.40}
     manifest = {
@@ -341,7 +343,7 @@ def stage_phase2(root: Path, log=print) -> dict:
     man_dir.mkdir(parents=True, exist_ok=True)
 
     assets = AssetManager(root, log)
-    assets.engine = root / "engine_core" / "build" / "engine_core.exe"
+    assets.engine = engine_binary_path(root / "engine_core" / "build") or (root / "engine_core" / "build" / "engine_core")
     assets.shader_dir = root / "engine_core" / "build" / "shaders"
 
     look = resolve_look(root, "crimson_autumn", {"render_style": "tsushima", "biome": "crimson_autumn"})

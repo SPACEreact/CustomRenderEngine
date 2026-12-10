@@ -72,6 +72,8 @@ from .nedo_cloth_baker import (
     _build_ronin_scarf_rest,
     _project_capsules,
 )
+from .parallel_runner import engine_binary_path, find_toolchain, run_parallel_render, runtime_env
+from .profiles import apply_profile_to_manifest, resolve_profile
 from .scene_builder import trs
 from .stage_film01_phase2 import (
     _add_ronin_materials,
@@ -526,9 +528,20 @@ def _build_shot_camera(shot: dict, s02_helpers: dict | None = None) -> tuple[dic
 
 
 # -------------------------------------------------------------- main p4 stager
-def stage_film01_phase4(root: Path, force_bake: bool = False, log=print) -> dict:
+def stage_film01_phase4(
+    root: Path,
+    force_bake: bool = False,
+    profile_name: str | None = None,
+    res: str | None = None,
+    subframes: int | None = None,
+    volumetric_clouds: bool | None = None,
+    paint_mode: str | None = None,
+    use_ez_tree: bool = False,
+    log=print,
+) -> dict:
     """Bake full-length per-shot animated `.vcache`s and stage `output/film_01/04_renders/manifests/shot_01..10.json`."""
     root = Path(root).resolve()
+    prof = resolve_profile(profile_name, res=res, subframes=subframes) if (profile_name or res or subframes) else None
     sb_path = root / "output" / "film_01" / "03_storyboard" / "storyboard.json"
     if not sb_path.exists():
         raise FileNotFoundError(f"Missing Phase 3 storyboard: {sb_path}")
@@ -586,14 +599,32 @@ def stage_film01_phase4(root: Path, force_bake: bool = False, log=print) -> dict
     log(f"[phase4] shared base GLBs ready: ronin={ronin_verts}v scarf={scarf_verts}v (solid+brow gates PASS)")
 
     # 2. Build shared Tsushima world, cleared heightmaps, and CIE L* curvature-baked fabrics (0 MB extra VRAM!)
-    assets = AssetManager(root, log)
-    assets.engine = root / "engine_core" / "build" / "engine_core.exe"
+    max_atlas = int(prof["max_tex_size"]) if prof else 2048
+    assets = AssetManager(root, log, max_atlas=max_atlas)
+    assets.engine = engine_binary_path(root / "engine_core" / "build") or (root / "engine_core" / "build" / "engine_core")
     assets.shader_dir = root / "engine_core" / "build" / "shaders"
     look = resolve_look(root, "crimson_autumn", {"render_style": "tsushima", "biome": "crimson_autumn"})
     bg_matte_ktx = assets.bg_matte(lookdev_dir / "bg_matte_far.png")
     base = _build_base_tsushima_env(root, root / "output" / "film_01" / "02_assets", assets, look, bg_matte_ktx)
     base_draws = base.pop("_base_draws")
     base_lighting = base.pop("_base_lighting")
+    if use_ez_tree:
+        try:
+            ez = assets.ez_tree_hero({"id": "tsushima_maple", "preset": "tsushima_maple", "seed": 19},
+                                     biome="crimson_autumn", max_tex_size=max_atlas)
+            base["meshes"]["maple"] = ez["glb"]
+            base["materials"]["maple"] = _mat_entry(
+                ez["parts"][0], name="maple_bark", tint=ez["parts"][0]["tint"],
+                subsurface=0.0, wind_sway=0.10, pom_scale=0.032,
+            )
+            for pi, part in enumerate(ez["parts"]):
+                base["materials"][f"maple#{pi}"] = _mat_entry(
+                    part, name=part["name"], tint=part["tint"],
+                    subsurface=part["subsurface"], wind_sway=part["wind_sway"],
+                    pom_scale=0.032 if pi == 0 else 0.0,
+                )
+        except Exception as exc:  # noqa: BLE001
+            log(f"[phase4] ez-tree fallback to spline maple ({exc})")
     base_wind = base["wind"]
 
     hx, hz = 1.40, -18.50
@@ -944,6 +975,13 @@ def stage_film01_phase4(root: Path, force_bake: bool = False, log=print) -> dict
             sh_entry["face_emotions"] = face_emotions
 
         m["shots"] = [sh_entry]
+        if volumetric_clouds is not None:
+            m["volumetric_clouds"] = bool(volumetric_clouds)
+            m["cloud_coverage"] = float(m.get("cloud_coverage", 0.52))
+        if paint_mode:
+            m["paint_mode"] = paint_mode
+        if prof is not None:
+            m = apply_profile_to_manifest(m, prof, override_res=bool(res or prof["name"] == "colab_overdrive"))
         mp = man_dir / f"{file_stem}.json"
         mp.write_text(json.dumps(m, indent=2), encoding="utf-8")
         written_manifests[file_stem] = _rel(mp, root)
@@ -966,10 +1004,125 @@ def stage_film01_phase4(root: Path, force_bake: bool = False, log=print) -> dict
     return index_data
 
 
+def render_film01_phase4(
+    root: Path,
+    index_data: dict,
+    profile_name: str | None = None,
+    res: str | None = None,
+    subframes: int | None = None,
+    workers: str | None = None,
+    validation: bool = False,
+    log=print,
+) -> dict:
+    """Render all 10 staged Film 01 shots via active profile, mux Mixkit audio, and export final MP4."""
+    import json as _json
+    import subprocess as _sp
+
+    root = Path(root).resolve()
+    prof = resolve_profile(profile_name or "auto", res=res, subframes=subframes)
+    exe = engine_binary_path(root / "engine_core" / "build")
+    if not exe:
+        raise RuntimeError("engine_core binary not found; build engine_core before rendering")
+    tc = find_toolchain()
+    env = runtime_env(tc)
+    out_p4 = root / "output" / "film_01" / "04_renders"
+    rep_dir = out_p4 / "reports"
+    rep_dir.mkdir(parents=True, exist_ok=True)
+
+    shot_reports = {}
+    eff_workers = workers if workers is not None else prof["workers"]
+    for stem, rel_man in sorted(index_data["manifests"].items()):
+        man_path = root / rel_man
+        manifest = _json.loads(man_path.read_text(encoding="utf-8"))
+        shot_out = root / manifest["frames_dir"]
+        shot_out.mkdir(parents=True, exist_ok=True)
+        shot_rep = rep_dir / stem
+        shot_rep.mkdir(parents=True, exist_ok=True)
+        nf = int(manifest["total_frames"])
+        base_cmd = [
+            str(exe), "--scene", str(man_path), "--root", str(root),
+            "--shaders", str(root / "engine_core" / "build" / "shaders"),
+            "--out", str(shot_out),
+            "--subframes", str(prof["subframes"]),
+            "--shutter-angle", "180",
+            "--profile", prof["name"],
+            "--max-tex-size", str(prof["max_tex_size"]),
+        ]
+        if validation:
+            base_cmd += ["--validation", "--fail-on-validation-error"]
+        vr = run_parallel_render(
+            exe=exe, manifest=manifest, out_dir=shot_rep, base_cmd=base_cmd,
+            workers=eff_workers, vram_limit_gb=float(prof["vram_limit_gb"]),
+            first_frame=0, last_frame=nf - 1, scale=1.0, readback_slots=4, env=env, log=log,
+            hard_ceiling_mb=float(prof["hard_vram_ceiling_gb"]) * 1024.0,
+            combined_target_mb=float(prof["combined_target_cap_gb"]) * 1024.0,
+        )
+        shot_reports[stem] = vr or {}
+
+    # Concat rendered frames + mux Mixkit audio master
+    concat_txt = out_p4 / "concat_1440.txt"
+    lines = []
+    for stem in sorted(index_data["manifests"].keys()):
+        man = _json.loads((root / index_data["manifests"][stem]).read_text(encoding="utf-8"))
+        sdir = (root / man["frames_dir"]).resolve()
+        for f in range(int(man["total_frames"])):
+            fp = (sdir / f"frame_{f:05d}.png").as_posix()
+            lines.append(f"file '{fp}'\nduration {1.0 / FPS:.8f}\n")
+    if lines:
+        lines.append(lines[-1].splitlines()[0] + "\n")
+    concat_txt.write_text("".join(lines), encoding="utf-8")
+
+    audio_wav = out_p4 / "film01_mixkit_audio.wav"
+    if not audio_wav.exists():
+        try:
+            from .film01_audio_mix import build_film01_audio
+            build_film01_audio(root)
+        except Exception as exc:  # noqa: BLE001
+            log(f"[phase4] warning: Mixkit audio mix skipped ({exc})")
+
+    w_out, h_out = prof["output_res"]
+    final_mp4 = root / "output" / "film_01" / f"final_short_film_60s_{prof['name']}.mp4"
+    ff_cmd = ["ffmpeg", "-y", "-f", "concat", "-safe", "0", "-i", str(concat_txt)]
+    if audio_wav.exists():
+        ff_cmd += ["-i", str(audio_wav)]
+    ff_cmd += [
+        "-vf", f"scale={w_out}:{h_out}:flags=lanczos,cas=strength=0.22,fade=t=in:st=0:d=0.4,fade=t=out:st=58.8:d=1.2,format=yuv420p",
+        "-c:v", "libx264", "-preset", "slow", "-crf", "16",
+        "-color_primaries", "bt709", "-color_trc", "bt709", "-colorspace", "bt709",
+    ]
+    if audio_wav.exists():
+        ff_cmd += ["-c:a", "aac", "-b:a", "256k", "-ar", "48000", "-ac", "2", "-shortest"]
+    ff_cmd += ["-movflags", "+faststart", str(final_mp4)]
+    _sp.run(ff_cmd, check=True)
+    log(f"[phase4] final master encoded -> {final_mp4}")
+    return {"profile": prof["name"], "final_mp4": str(final_mp4), "reports": shot_reports}
+
+
 if __name__ == "__main__":
     import argparse
     ap = argparse.ArgumentParser(description="Film 01 Phase 4 Full-Length Animation Baker & Manifest Stager")
     ap.add_argument("--root", default=".")
     ap.add_argument("--force", action="store_true", help="Force re-bake of all .vcache files")
+    ap.add_argument("--profile", choices=["auto", "local_4gb", "local_overdrive", "colab_overdrive"], default=None)
+    ap.add_argument("--res", choices=["720p", "1080p", "4k"], default=None)
+    ap.add_argument("--subframes", type=int, default=None)
+    ap.add_argument("--workers", default=None)
+    ap.add_argument("--volumetric-clouds", dest="volumetric_clouds", action="store_true", default=None)
+    ap.add_argument("--paint-mode", choices=["off", "subtle_gouache", "impasto_oil"], default=None)
+    ap.add_argument("--ez-tree", action="store_true", help="Use ez-tree hero maple GLB when available")
+    ap.add_argument("--render", action="store_true", help="Execute full 10-shot render + Mixkit audio mux")
+    ap.add_argument("--validation", action="store_true")
     args = ap.parse_args()
-    print(json.dumps(stage_film01_phase4(Path(args.root), force_bake=args.force), indent=2))
+    idx_data = stage_film01_phase4(
+        Path(args.root), force_bake=args.force, profile_name=args.profile,
+        res=args.res, subframes=args.subframes, volumetric_clouds=args.volumetric_clouds,
+        paint_mode=args.paint_mode, use_ez_tree=args.ez_tree,
+    )
+    if args.render:
+        render_res = render_film01_phase4(
+            Path(args.root), idx_data, profile_name=args.profile, res=args.res,
+            subframes=args.subframes, workers=args.workers, validation=args.validation,
+        )
+        print(json.dumps(render_res, indent=2))
+    else:
+        print(json.dumps(idx_data, indent=2))

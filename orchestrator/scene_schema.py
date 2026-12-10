@@ -18,6 +18,7 @@ CAMERA_MOVES = ["static", "dolly_in", "dolly_out", "orbit", "crane_up", "crane_d
                 "pampas_glide", "portrait_push"]
 RENDER_STYLES = ["realistic", "tsushima"]
 BIOMES = ["", "crimson_autumn", "golden_temple", "storm_duel"]
+PAINT_MODES = ["off", "subtle_gouache", "impasto_oil"]
 
 
 @lru_cache(maxsize=1)
@@ -63,6 +64,9 @@ SCENE_SCHEMA = _obj({
     "title": _str,
     "render_style": _enum(RENDER_STYLES),
     "biome": _enum(BIOMES),
+    "volumetric_clouds": _bool,
+    "cloud_coverage": _num,
+    "paint_mode": _enum(PAINT_MODES),
     "fps": _int,
     "width": _int,
     "height": _int,
@@ -138,6 +142,7 @@ DEFAULT_SHOT = {
 }
 DEFAULT_SCENE = {
     "title": "untitled", "render_style": "realistic", "biome": "",
+    "volumetric_clouds": False, "cloud_coverage": 0.52, "paint_mode": "off",
     "fps": 24, "width": 960, "height": 540, "shots": [], "assets": [],
     "audio": {"mood": "ominous", "beds": [], "user_file": ""},
     "post": {"grade": "teal_orange", "look": "", "vignette": 0.35, "grain": 0.04, "letterbox": True,
@@ -179,6 +184,9 @@ def normalize_scene(scene: dict) -> dict:
     out = _merge(DEFAULT_SCENE, scene)
     out["render_style"] = _pick(out.get("render_style"), RENDER_STYLES, "realistic")
     out["biome"] = _pick(out.get("biome"), BIOMES, "")
+    out["volumetric_clouds"] = bool(out.get("volumetric_clouds", False))
+    out["cloud_coverage"] = max(0.0, min(1.0, float(out.get("cloud_coverage", 0.52))))
+    out["paint_mode"] = _pick(out.get("paint_mode"), PAINT_MODES, "off")
     if out["render_style"] == "tsushima" and not out["biome"]:
         out["biome"] = "crimson_autumn"
     out["fps"] = max(1, min(out["fps"], 120))
@@ -361,7 +369,7 @@ def normalize_scene(scene: dict) -> dict:
     out["assets"] = list(assets.values())
     if isinstance(scene.get("look"), dict):
         out["look"] = copy.deepcopy(scene["look"])
-    for extra_k in ("tsushima_overrides",):
+    for extra_k in ("tsushima_overrides", "character_25d", "py_character_2d"):
         if isinstance(scene.get(extra_k), dict):
             out[extra_k] = copy.deepcopy(scene[extra_k])
     return out
