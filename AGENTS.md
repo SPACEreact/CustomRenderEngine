@@ -22,11 +22,15 @@ This repository (`C:\Users\lenovo\Downloads\video-kit\CustomRenderEngine`) is a 
    - Film 01 single-process baseline peak: **190.67 MB** (~381 MB 2-wide parallel << 3.2 GB).
 3. **Zero Vulkan Validation Errors**: Always render and verify with `--validation --fail-on-validation-error`; `0` errors and `0` warnings required.
 4. **Zero Overlays / Watermarks / HUD Text**: Always pass `--no-overlays` to `build_and_run.py` and set `"no_overlays": true` in manifests (`engine_core.exe` itself never renders HUD/overlays and does not accept `--no-overlays`). On contact sheets (`storyboard_contact_sheet.png`), place captions **only** in dark footer bars outside the rendered frame tiles.
-5. **NO Ugly 3D Bodies (Mandatory 3-Layer Hybrid Pipeline)**:
-   - Never ship raw primitive/blobby characters or exposed joint seams.
-   - **Layer 1 (Look-Dev Art)**: Generate 2.5D parallax far background matte (`bg_matte_far.png` -> KTX2), painterly fabric tile (`tex_fabric_painterly.png`), and character turnaround sheet (`char_design_sheet.png`).
-   - **Layer 2 (Hero Character & Cloth)**: Editable H-normalized `CHAR_CONFIG` in `orchestrator/custom_char.py` + `orchestrator/char_sdf_kit.py`: closed beveled garments (`sheet()`, `0` open edges & positive signed volume on `char_skin` & `char_haori`), `flat_capsule` SDF hair crown (`0` brow hits), braided cords (`braid()`), soft 2-bone leg IK (`floor >= -5 mm`), CIE `L*` curvature-baked `1024^2` BC7 fabric crease maps, 24-frame pre-rolled Verlet hair & scarlet scarf (`orchestrator/nedo_cloth_baker.py`) baked into binary `VCAC` `.vcache`s, plus pure-GLSL 2D SDF facial emotion shader (`engine_core/shaders/face_sdf.frag` + `orchestrator/emotions.py` 48 Hz blinks/saccades).
-   - **Layer 3 (Unified Rendering)**: Ghost of Tsushima 3-step character toon/painterly shading (`char_shading: true`, warm terminator + directional nose shadow + golden Fresnel rim), 196k GPU grass, 16k GPU maple leaves, spline maple (`gen_maple_hero` v3), and physical **8x sub-frame 180-deg shutter** (`subframes: 8`, `motion_blur.enabled: false`).
+5. **Studio Quality Bar — Ghost-of-Tsushima 3D Worlds + Maximum-Acting Characters (Mandatory 3-Layer Hybrid Pipeline)**:
+   - **Never drop below Film 01's benchmark** (`output/film_01/03_storyboard/storyboard_contact_sheet.png`, `output/film_01/02_assets/env_wide.png`) or the project's own Gate 1 look-dev (`env_lookdev.png`, `char_design_sheet.png`).
+   - **ZERO Untextured Placeholder Boxes**: NEVER pass empty `{}` texture dicts to `_mat_entry(...)` for architectural, interior, or environment meshes. Every visible surface (walls, plazas, corridors, wood, concrete, stone, glass, metal, fabrics) MUST carry real `<= 2K` BC7 PBR `albedo + normal + ORM` maps (`assets.material_ktx2(assets.material(...))` or high-craft multi-scale procedural PBR with `pom_scale`). Every world MUST layer foreground/midground/background depth, atmospheric fog/volumetric shafts, and — for exterior/park/nature/advanced-sci-fi spaces — full engine capabilities: spline hero trees (`gen_maple_hero`), GPU wind-swept grass (`grass.enabled: true` on cleared `.hmap`), drifting GPU particles (`foliage_particles.enabled: true`), and octahedral impostors.
+   - **ZERO Ugly 3D Primitives, ZERO Crude Clipart Polygons, ZERO Frozen Statue Poses**:
+     - **Layer 1 (Look-Dev Art)**: Generate 2.5D parallax far background matte (`bg_matte_far.png` -> KTX2), painterly fabric tile (`tex_fabric_painterly.png`), and studio-illustrated character turnaround sheet (`char_design_sheet.png`).
+     - **Layer 2A (2D Studio-Illustrated Acting Characters in 3D Vulkan — Preferred for Maximum Acting)**: Use genuine theatrical-anime studio-illustrated 2D character plates matching `char_design_sheet.png` (NEVER raw OpenCV `cv2.fillPoly` stick-figure polygons, and NEVER the same frozen arms-at-sides pose across shots!). Every shot MUST carry dynamic acting poses (walking mid-stride, recoiling, slumped, leaning, intimate close-up) cleanly alpha-keyed in Python (spill suppression + 12 px RGB edge bleed + convex `distance_transform_edt` 2D-to-3D normal map -> `<= 2K` RGBA BC7 `.ktx2`) on camera-facing `alpha_mask: true`, `char_shading: true` 3D cards that receive real Vulkan directional lighting, Fresnel rim light, atmospheric mist, and cast shadows.
+     - **Layer 2B (3D Procedural Hero Character & Cloth — Proven Film 01 Pipeline)**: When 3D characters are requested, use editable H-normalized `CHAR_CONFIG` in `orchestrator/custom_char.py` + `orchestrator/char_sdf_kit.py`: closed beveled garments (`sheet()`, `0` open edges & positive signed volume on `char_skin` & `char_haori`), `flat_capsule` SDF hair crown (`0` brow hits), braided cords (`braid()`), soft 2-bone leg IK (`floor >= -5 mm`), CIE `L*` curvature-baked `1024^2` BC7 fabric crease maps, 24-frame pre-rolled Verlet hair & cloth (`orchestrator/nedo_cloth_baker.py`) baked into binary `VCAC` `.vcache`s, plus pure-GLSL 2D SDF facial emotion shader (`engine_core/shaders/face_sdf.frag` + `orchestrator/emotions.py` 48 Hz blinks/saccades).
+     - **Layer 3 (Unified Vulkan 1.3 Cinema Rendering)**: Ghost of Tsushima 3-step character toon/painterly shading (`char_shading: true`, warm terminator + directional nose shadow + golden Fresnel rim), `cinema_overhaul_v2` ACES Filmic look (cool-teal/warm-amber split-toning, Kodak halation, anamorphic bloom, 1-bounce SSGI, GTAO, contact shadows), 196k GPU grass, 16k GPU particles, spline trees, and physical **8x sub-frame 180-deg shutter** (`subframes: 8`, `motion_blur.enabled: false`).
+   - **Mandatory Benchmark Self-QA Before Every Gate**: Before showing Gate 2 or Gate 3 renders to the user, inspect rendered PNGs side-by-side against `output/film_01/03_storyboard/storyboard_contact_sheet.png` and the current film's `01_lookdev/env_lookdev.png` & `char_design_sheet.png`. Reject and rebuild immediately if any set looks flat/untextured/boxy or any character looks stiff/off-model/clipart.
 6. **Mandatory 3 Approval Gates (Never Skip!)**:
    - **Gate 1 (Look-Dev)**: Present environment look-dev, `bg_matte_far.png`, `tex_fabric_painterly.png`, and `char_design_sheet.png`. **STOP & wait for user approval.**
    - **Gate 2 (Asset Assembly & Still Previews)**: Render & visually inspect `env_wide.png`, `char_closeup_front_34.png`, `char_emotions_2x2.png`, `char_in_env.png` (`--subframes 8 --no-overlays`). **STOP & wait for user approval.**
@@ -38,6 +42,11 @@ This repository (`C:\Users\lenovo\Downloads\video-kit\CustomRenderEngine`) is a 
 8. **Safety & Git Hygiene**:
    - Ask explicit user approval before deleting files, installing system software, spending money, or publishing externally.
    - **NEVER run `git add -A`**. Keep `assets/audio/`, `assets/cache/`, `assets/library/`, `assets/sources/`, `assets/asset_index.json`, `tmp_refs/`, and `output/` unstaged/untracked. Stage only clean source, skill, preset, test, and attribution files.
+9. **3D Multi-View AI Texturing & UV Projection Standard (`multiview_texturing/` + Inbuilt Neon Banana)**:
+   - **Decompose & Unwrap**: Load `.glb`/`.gltf`/`.obj`/`.fbx` scenes via `multiview_texturing/scene_decomposer.py` into `HERO_PROP` vs `TERRAIN_SURFACE` (preserving world transforms) or generate rigged humanoids via `character_builder.py`; unwrap missing/overlapping UVs on CPU with `xatlas` (always remapping `JOINTS_0`/`WEIGHTS_0`).
+   - **Headless Clay & Depth**: Render 6-view (`FRONT`, `BACK`, `LEFT`, `RIGHT`, `TOP_FRONT_3Q`, `TOP_BACK_3Q`) + optional `3.0x`-weighted `CLOSEUP` `#808080` matte-clay/SSAO 3×2 contact sheets (`1536x1024`, 4 px black borders) and exact linear Z-buffers (`R32F`) via `clay_renderer.py` (`--dry-run-clay`).
+   - **Paint & Normals via Inbuilt Neon Banana**: Use Antigravity's inbuilt `image-generator` subagent (Neon Banana) for Pass A (flat shadow-free diffuse albedo 3×2 sheet + `CLOSEUP` + seamless `1:1` terrain) and Pass B (1:1 pixel-aligned `#8080FF` OpenGL normal maps), staging outputs as `.png` under `<paint_dir>/<asset_name>/` and feeding `--paint-dir` (or using `NanoBananaPainter` / `gemini-nano-banana-3` when a billed `GEMINI_API_KEY` is configured).
+   - **Bake, Pack & Inspect**: Project multi-view paints back onto `<= 2K` (`2048px` hero / `1024px` minor/terrain) UV atlases via `uv_baker.py` (Z-buffer occlusion test + `(dot(-view_dir, N)^2) * priority_weight` + `>= 16px` `distance_transform_edt` seam dilation), export PBR `.glb` via `glb_assembler.py`, and visually verify with `render_textured_preview_sheet()`.
 
 ---
 
@@ -82,6 +91,14 @@ ffmpeg -y -f concat -safe 0 -i output/film_01/04_renders/concat_1440.txt `
   output/film_01/final_short_film_60s.mp4
 ```
 
+### Multi-View AI Texturing (`multiview_texturing/` + Neon Banana)
+```powershell
+python multiview_texturing/tests/test_pipeline.py
+python multiview_texturing/main.py --mode character --dry-run-clay --out multiview_texturing/out/hero_dry.glb
+python multiview_texturing/main.py --mode character --paint-dir multiview_texturing/out/neon_banana_paints/hero_character --out multiview_texturing/out/hero_neon_banana.glb
+python multiview_texturing/main.py --mode set --input raw_set.glb --paint-dir multiview_texturing/out/neon_banana_paints --out multiview_texturing/out/textured_set.glb
+```
+
 ---
 
 ## 4. Concise Repository Map
@@ -102,3 +119,26 @@ ffmpeg -y -f concat -safe 0 -i output/film_01/04_renders/concat_1440.txt `
 | `orchestrator/film01_audio_mix.py` | 100% real Mixkit 11-track beat-synced mixer & 2-pass EBU R128 mastering engine |
 | `presets/looks/` | Look presets (`crimson_autumn.yaml`, `golden_temple.yaml`, `storm_duel.yaml`, `cinema_overhaul_v2.yaml`, `bullet_time_cinema.yaml`, etc.) |
 | `assets/attribution_log.txt` | Persistent CC0 Poly Haven + MIT + Mixkit third-party attribution ledger |
+| `multiview_texturing/` | Headless Python/ModernGL/xatlas multi-view clay rendering, Neon Banana (`--paint-dir` / `gemini-nano-banana-3`) albedo+normal projection, UV baking, and `.glb` exporter |
+| `scene_char_pipeline/` | Scene + character concept → 3D stage, 5 gated phases (`python -m scene_char_pipeline --phase N`); runbook in its `README.md`, skill `.agents/skills/scene-char-pipeline/` |
+| `_archive/` | Moved-aside unused files (never deleted); each dated folder has a `MANIFEST.md` with restore commands |
+
+---
+
+## 5. Scene + Character Pipeline (`scene_char_pipeline/`)
+
+- **Phases**:
+  1. gflow perception passes.
+  2. Sculta environment + props and the clay → paint → bake loop (`multiview_texturing`).
+  3. Rigged, animated character on Google Colab (`colab/phase3_character.ipynb`).
+  4. Clay Graph OpenUSD stage + C# behaviours.
+  5. WebGPU lighting + debug overlay.
+- **Approval gate after every phase**: present `output/scene_char_pipeline/phaseN/phaseN_contact.png` and **STOP** until the user approves.
+- **Images 1K only, never upscale.** Every gflow generation spends credits, so confirm first. Harvest timed-out Flow i2i jobs from the project page (`scene_char_pipeline/common/harvest_flow_project.py`).
+- **Textures ≤ 1K** with BC7 `.ktx2` copies; contact-sheet captions only in dark footer bars.
+- **Tools**:
+  - gflow MCP (Flow images);
+  - Sculta MCP (props);
+  - Clay Graph MCP (needs the app open);
+  - Google Colab for Phase 3: A100 or L4, never T4; needs an `HF_TOKEN` Colab secret with access to the gated DINOv3 model. The user must click the Drive popup and file pickers.
+- Outputs stay in `output/scene_char_pipeline/` (untracked).
